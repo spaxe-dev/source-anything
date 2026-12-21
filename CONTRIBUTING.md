@@ -7,7 +7,7 @@ Thanks for helping make Source Anything better. The goal is a small, trustworthy
 - **Missing sources.** A league, club, federation, archive, press room, museum, launch event or niche library that belongs in the directory. Especially under-covered regions, women's competitions and non-English-language sport.
 - **Tested recipes.** A query pattern, API call, `sa.py` or `yt-dlp` command that reliably finds or fetches something hard, with one line on what it returns.
 - **Corrections.** Dead links, changed domains, changed licences, changed platform filters, or a claim that was too generous.
-- **Tool improvements.** Better research, verification, open search, embedded extraction, downloads, licence signals or provenance in `skills/source-anything/scripts/` (`sa.py`, `research.py`, `verify.py`, `embed.py`, `browser_fetch.py`, `licensing.py`, `scout.py`), with no new runtime dependencies (stdlib only; `yt-dlp` optional and SHA-256-verified auto-provisioned, `ffmpeg` optional and never auto-installed, browser render backends strictly user-installed and opt-in).
+- **Tool improvements.** Better research, verification, open search, embedded extraction, downloads, partial section transfer, licence signals or provenance in `skills/source-anything/scripts/` (`sa.py`, `research.py`, `verify.py`, `embed.py`, `browser_fetch.py`, `licensing.py`, `partial.py`, `scout.py`), with no new runtime dependencies (stdlib only; `yt-dlp` optional and SHA-256-verified auto-provisioned, `ffmpeg` optional and never auto-installed, browser render backends strictly user-installed and opt-in).
 - **Tests and evals.** Coverage for the bundled scripts under `tests/`, or realistic cases and fixtures under `evals/` (no copyrighted media or real downloads in the repo).
 
 ## What does not fit
@@ -48,7 +48,7 @@ The scripts use only the Python standard library (Python 3.9+). Run the unit tes
 python3 -m unittest discover -s tests -v
 
 # Syntax check: bundled scripts plus repo tooling
-python3 -m py_compile skills/source-anything/scripts/sa.py skills/source-anything/scripts/research.py skills/source-anything/scripts/verify.py skills/source-anything/scripts/embed.py skills/source-anything/scripts/browser_fetch.py skills/source-anything/scripts/licensing.py skills/source-anything/scripts/scout.py scripts/run_evals.py scripts/check_docs.py
+python3 -m py_compile skills/source-anything/scripts/sa.py skills/source-anything/scripts/research.py skills/source-anything/scripts/verify.py skills/source-anything/scripts/embed.py skills/source-anything/scripts/browser_fetch.py skills/source-anything/scripts/licensing.py skills/source-anything/scripts/partial.py skills/source-anything/scripts/scout.py scripts/run_evals.py scripts/check_docs.py
 
 # Docs consistency: relative links, identical DISCLAIMER copies, versions,
 # SKILL frontmatter, CLI --help flag coverage, no gatekeeping policy phrases

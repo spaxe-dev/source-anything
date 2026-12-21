@@ -11,7 +11,7 @@ How `sa.py download` and `sa.py find --download` fetch files without leaving bro
 | `--max-height N` | `1080` | `1080` | Cap for yt-dlp video selection (clamped to 144–4320). Same default on both commands. |
 | `--max-mb N` | `0` (off) | `0` (off) | Reject files larger than N MB on every path (direct and yt-dlp); remove output and partials. Same default on both commands; `0` = unlimited. |
 | `--max-duration SECONDS` | `0` (off) | `1800` | Reject videos longer than this; remove output and partials. `0` disables the limit. The defaults differ on purpose (see below). |
-| `--section START-END` | off | off | Clip a range with yt-dlp + ffmpeg; needs ffmpeg. `--max-duration` then checks the clip length. |
+| `--section START-END` | off | off | Fetch only a time range. Native partial engines cover progressive MP4/MOV, HLS VOD and static DASH SegmentTemplate; other formats use yt-dlp + ffmpeg. `--max-duration` checks the clip length. |
 | `--transcode h264` | off | off | Re-encode a downloaded video to H.264/AAC MP4 when it is not already editor-ready; needs ffmpeg and ffprobe. |
 | `--embedded` | off | — | Parse page HTML for embedded/direct media instead of letting yt-dlp handle the page first. |
 | `--limit N` | `1` | — | With `--embedded`, download up to N candidates. |
@@ -21,7 +21,7 @@ How `sa.py download` and `sa.py find --download` fetch files without leaving bro
 
 **Why the duration defaults differ.** `find` downloads a batch automatically, so it defaults to an 1800 s guardrail to avoid pulling multi-hour streams unattended. `download` takes an explicit URL, so its duration limit is off (`0`) by default: changing that default would download-then-delete, or reject before download, normal full-length files that a user explicitly asked for. Both commands accept `--max-duration 0` (unlimited) or any explicit value, so you can align them per run: `find ... --max-duration 0` or `download ... --max-duration 1800`. `--max-height` (1080) and `--max-mb` (0 = unlimited) are identical on both commands.
 
-`find` skips YouTube/open/research candidates whose listed duration is already over `--max-duration` and falls through to the next candidate; skipped candidates are reported (see section 10), never silently dropped. `download` takes an explicit URL, so its duration limit is off unless you set it.
+`find` skips YouTube/open/research candidates whose listed duration is already over `--max-duration` and falls through to the next candidate; skipped candidates are reported (see section 11), never silently dropped. `download` takes an explicit URL, so its duration limit is off unless you set it.
 
 ```bash
 # Editor-ready 1080p YouTube download with a 10 minute guardrail
@@ -47,7 +47,7 @@ The chain is a safe fallback: if a site has no H.264/AAC formats, yt-dlp moves t
 
 **Trade-off:** H.264 is preferred over resolution. A site that only offers H.264 at 360p while VP9/AV1 goes to 2160p will yield the H.264 format up to `--max-height`, because that is what most editors can cut without a proxy. If you need the higher-resolution source instead, convert it afterwards with `--transcode h264` or re-encode it in your editor.
 
-**Without `ffmpeg`:** the selector is unchanged from v0.2.1: `b[height<=H][ext=mp4]/b[height<=H]/b`. yt-dlp picks one progressive file up to the height cap; it cannot merge separate video and audio, cannot prefer H.264, cannot use `--section` and cannot transcode. Many sites only offer 720p as a single MP4; higher resolutions are often adaptive-only.
+**Without `ffmpeg`:** the selector is unchanged from v0.2.1: `b[height<=H][ext=mp4]/b[height<=H]/b`. yt-dlp picks one progressive file up to the height cap; it cannot merge separate video and audio, cannot prefer H.264, cannot use `--section` on the yt-dlp path and cannot transcode. Native partial MP4/MOV and HLS engines still work with keyframe/segment-aligned output (see section 6). Many sites only offer 720p as a single MP4; higher resolutions are often adaptive-only.
 
 ## 3. Codec reporting and the manifest
 
@@ -155,7 +155,35 @@ A failed direct download removes its `.part` file for non-retryable HTTP errors,
 - `--max-mb` is checked against `Content-Length` before writing, against `Content-Range` total and `existing-part-size + Content-Length` when resuming, and against bytes actually written for chunked responses with no length. The cap always counts the whole file, including already-resumed bytes. Any violation raises `DirectDownloadError` and cleans partials.
 - `--max-duration` on a direct URL is enforced with `ffprobe` after the file is assembled: if the media duration exceeds the limit, the file is removed and `DurationLimitError` is raised. Without `ffprobe`, direct duration cannot be measured before or after download, so the direct limit is not enforced (the download still succeeds and the manifest has no codec/duration fields).
 
-## 6. yt-dlp guardrails: `--max-duration` and `--max-mb`
+## 6. Native partial section downloads (`--section`)
+
+`sa.py download URL --section START-END` first tries the native time-range engines in `scripts/partial.py` for direct media URLs and HLS/DASH manifests. They fetch only the bytes/segments needed for the interval instead of downloading the full source first; yt-dlp + ffmpeg remain the fallback for other formats and for profiles the native engines do not support. No cookies, logins, DRM keys or access-control bypasses are used.
+
+| Input | Native engine | What is fetched | Output |
+|---|---|---|---|
+| Progressive MP4/MOV (`.mp4`, `.m4v`, `.mov`), HTTP Range supported | `native-mp4` | HTTP Range preflight, top-level box scan, `ftyp` + `moov` (at start or end), and only the selected video/audio sample byte ranges. Sample tables (`stts`, `ctts`, `stss`, `stsc`, `stsz`, `stco`/`co64`) drive time-to-byte mapping; simple one-entry edit lists are mapped, complex edit lists fall back. | Rebuilt valid MP4 containing only selected samples (`--transcode h264` / exact trim can re-encode with ffmpeg). |
+| HLS VOD playlist (`.m3u8`) | `native-hls` | Playlist (master variant selection honours `--max-height`), one `EXT-X-MAP` init segment when present, and only segments overlapping the section (including `BYTERANGE` slices). | Concatenated fMP4/TS; with ffmpeg, remuxed/exactly trimmed MP4. Without ffmpeg, segment-aligned raw `.ts`/`.mp4`. |
+| Static single-Period DASH MPD (`.mpd`) | `native-dash` | MPD, selected video/audio `SegmentTemplate` init and only overlapping segments (SegmentTimeline or `@duration` templates; `$Number$`, `$Time$`, `$RepresentationID$`, `$Bandwidth$`, optional `%0Nd`). | ffmpeg muxes/trims selected tracks into MP4 (ffmpeg required for DASH). |
+| Other direct containers (WebM, MKV, `.ts`, …), fragmented progressive MP4, no HTTP Range, HLS live/encrypted playlists, DASH dynamic/SegmentBase/SegmentList/DRM, complex edit lists | legacy yt-dlp + ffmpeg fallback (or clear error) | Falls back to the existing yt-dlp path, which may transfer more data. | yt-dlp output as before. |
+
+**Keyframe/segment alignment vs exact cuts.** Native MP4 selection starts at the video sync sample at or before the requested start (audio is trimmed to that timeline); native HLS selection includes whole overlapping segments; native DASH includes whole overlapping segment boundaries. With `ffmpeg` available, an exact re-encode (`libx264`/`AAC`, fast preset) trims the already-fetched partial clip to the requested start/end when boundaries differ by more than 0.01 s (MP4/start or end; HLS/DASH segment alignment); when the boundaries already align, the clip is kept/remuxed without re-encoding. Without `ffmpeg`, MP4/HLS clips are keyframe/segment-aligned with pre-roll recorded and a `section_warning`. HLS fMP4/TS output without ffmpeg is raw segment concatenation and may retain original timestamps; install ffmpeg for a normalized MP4.
+
+**Manifest fields added for partial downloads:**
+
+| Field | Meaning |
+|---|---|
+| `section_engine` | `native-mp4`, `native-hls` or `native-dash`. yt-dlp fallback entries keep `method: "yt-dlp"` and do not set this field. |
+| `method` | `partial-mp4`, `partial-hls` or `partial-dash` for native downloads. |
+| `section_bytes_transferred` / `section_requests` | Actual payload bytes received and HTTP requests made by the native engine (includes manifests, init segments, moov and selected ranges). |
+| `section_aligned_start` / `section_aligned_end` | Actual source-time boundaries of the delivered clip (requested boundaries when exact). |
+| `section_exact` | `true` when the clip matches the requested interval within tolerance or was exactly trimmed; `false` for keyframe/segment-aligned output. |
+| `section_keyframe_aligned` / `section_pre_roll` | `true` / seconds of included pre-roll when a clip is aligned to a keyframe or segment boundary. |
+| `section_warning` | Present when ffmpeg was unavailable for a non-aligned request or exact trimming/remuxing failed and the aligned clip was kept. |
+| `hls_variant`, `hls_segments_selected`, `hls_segments_total` / `dash_representations`, `dash_segments_selected`, `dash_segments_total` | Engine-specific selection details. |
+
+**Safety/limits:** DRM/encrypted media (`encv`/`enca`/`sinf`/`pssh`, HLS `EXT-X-KEY`/`SESSION-KEY` with `METHOD != NONE`, DASH `ContentProtection`) raises a clear error and is never bypassed or passed to a key/cookie path. Server Rate limits use bounded retries with short `Retry-After`; long waits stop. `--max-mb` acts as a transfer cap while partial fetching and is re-checked on the output; `--max-duration` checks the final clip (probed duration or engine estimate). A failed native attempt cleans its temporary files; `--section` still rejects HTML/text/JSON error bodies and never fetches HLS/DASH manifests through the direct downloader.
+
+## 7. yt-dlp guardrails: `--max-duration` and `--max-mb`
 
 **`--max-duration`**:
 
@@ -171,24 +199,24 @@ A failed direct download removes its `.part` file for non-retryable HTTP errors,
 
 **Codecs:** yt-dlp downloads are probed with `ffprobe` after completion; see section 3. If the chosen fallback file is not H.264/AAC MP4, it is kept (the user asked for the download) with a warning and accurate manifest fields.
 
-## 7. What still works without ffmpeg or ffprobe
+## 8. What still works without ffmpeg or ffprobe
 
 | Tool state | Behaviour |
 |---|---|
-| `ffmpeg` absent, `ffprobe` present | Single-file yt-dlp selector only (no merge, no H.264 preference, no `--section`, no `--transcode`). Direct resume/retries/caps work. Codec fields and the not-H.264/AAC warning still work; direct `--max-duration` and yt-dlp post-check still work. |
-| `ffprobe` absent, `ffmpeg` present | Merged H.264/AAC preference still runs; no codec fields or codec warnings; direct `--max-duration` and `--transcode h264` unavailable; yt-dlp `--max-duration` still works from metadata/filter (not for `--section` clips). |
-| Both absent | Direct downloads, resume, retries, `--max-mb` and yt-dlp single-file downloads work. No `--section`, no H.264 preference, no codec manifest fields, no direct duration check; yt-dlp `--max-duration` uses metadata/filter only. |
+| `ffmpeg` absent, `ffprobe` present | Single-file yt-dlp selector only (no merge, no H.264 preference, no yt-dlp `--section`, no `--transcode`). Native `--section` MP4/MOV and HLS still work with keyframe/segment-aligned output; native DASH and exact re-encode need ffmpeg. Direct resume/retries/caps work. Codec fields and the not-H.264/AAC warning still work; direct `--max-duration` and yt-dlp post-check still work. |
+| `ffprobe` absent, `ffmpeg` present | Merged H.264/AAC preference still runs; no codec fields or codec warnings; direct `--max-duration` and `--transcode h264` unavailable; yt-dlp `--max-duration` still works from metadata/filter (not for `--section` clips). Native `--section` engines use estimated clip duration for `--max-duration`. |
+| Both absent | Direct downloads, resume, retries, `--max-mb`, yt-dlp single-file downloads and native `--section` MP4/MOV/HLS aligned clips work. No yt-dlp `--section`, no exact re-encode/DASH mux, no H.264 preference, no codec manifest fields, no direct duration check; yt-dlp `--max-duration` uses metadata/filter only. |
 
 `ffmpeg` and `ffprobe` are never auto-installed. Check what is available with `sa.py doctor --json`.
 
-## 8. Safety caps and limits
+## 9. Safety caps and limits
 
 - `--max-mb` and `--max-duration` are guardrails against huge or runaway downloads, not a substitute for judgement; they apply to direct, embedded, open-source and yt-dlp paths, including limits checked after download and on the final merged file.
 - Limit errors are hard stops: partial files and oversized outputs are cleaned up, and auto mode does not fall through to yt-dlp or embedded extraction to fetch the same oversized media by another route.
 - If a download fails on a DRM-protected, login-gated or challenged item, stop there and use another source. `sa.py` has no cookie extraction, client spoofing or challenge solving.
 - None of these mechanics grant reuse rights. Record licence signals in `sources.json`, verify them at the source, and let the user decide on clearance and intended use.
 
-## 9. Quick verification
+## 10. Quick verification
 
 ```bash
 # Codec and container check after a download
@@ -204,7 +232,7 @@ python3 -c 'import json; print({k: v for k, v in json.load(open("footage/clip/so
 python3 -m unittest discover -s tests -v
 ```
 
-## 10. Retries, error summaries, limit reporting and login URLs
+## 11. Retries, error summaries, limit reporting and login URLs
 
 ### yt-dlp transient retry
 

@@ -57,6 +57,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import browser_fetch  # noqa: E402  (optional render backend; imports no third-party packages at module load)
 import embed  # noqa: E402  (local module next to this script)
 import licensing  # noqa: E402
+import partial  # noqa: E402
 import research  # noqa: E402
 import scout  # noqa: E402
 import verify  # noqa: E402
@@ -3296,6 +3297,165 @@ def _enrich_page_license(entry: dict, page_url: str) -> None:
     _append_secondary_license_note(entry)
 
 
+def _section_filename_base(url: str, title: Optional[str], page_title: Optional[str], section: str) -> str:
+    base = _direct_name_base(url, title or page_title or None).rstrip(".")
+    tag = section.replace(":", ".")
+    return f"{base} [{tag}]"
+
+
+def _download_partial_native(
+    url: str,
+    out_dir: Any,
+    section: str,
+    *,
+    max_mb: int = 0,
+    max_duration: int = 0,
+    max_height: int = DEFAULT_MAX_HEIGHT,
+    transcode: Optional[str] = None,
+    title: Optional[str] = None,
+    publisher: Optional[str] = None,
+    creator: Optional[str] = None,
+    origin_page: Optional[str] = None,
+    page_title: Optional[str] = None,
+    angle: Optional[str] = None,
+    shot: Optional[str] = None,
+) -> dict:
+    """Download only the requested section with the native partial engines.
+
+    Raises ``partial.PartialFallback`` when the URL/container is not supported
+    so the caller can use the legacy yt-dlp + ffmpeg path.
+    """
+    target_dir = Path(out_dir).expanduser().resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    cap = int(max_mb) * 1024 * 1024 if max_mb and int(max_mb) > 0 else 0
+    ffmpeg = find_ffmpeg()
+    if transcode == "h264" and (not ffmpeg or not shutil.which("ffprobe")):
+        raise RuntimeError("--transcode h264 needs both ffmpeg and ffprobe on PATH")
+    filename_base = _section_filename_base(url, title, page_title, section)
+    try:
+        result = partial.partial_download(
+            url,
+            target_dir,
+            section,
+            filename_base=filename_base,
+            title=title,
+            max_bytes=cap,
+            ffmpeg=ffmpeg,
+            user_agent=_effective_media_ua(),
+            timeout=30,
+            retries=2,
+            max_height=max_height,
+        )
+    except partial.PartialLimitError as exc:
+        raise DownloadLimitError(
+            f"partial download stopped by --max-mb {max_mb}: {exc}. {_size_limit_guidance()}"
+        ) from exc
+    file_path = Path(result["path"])
+    try:
+        probe = _probe_media(file_path)
+        limit = max(0, int(max_duration or 0))
+        if limit:
+            actual_duration = probe.get("duration")
+            if actual_duration is None:
+                estimated = result.get("duration_estimate")
+                if isinstance(estimated, (int, float)):
+                    actual_duration = float(estimated)
+            if isinstance(actual_duration, (int, float)) and actual_duration > limit:
+                _unlink_quiet(file_path)
+                raise DurationLimitError(
+                    f"downloaded media is {float(actual_duration):.1f}s, longer than --max-duration {limit}s; "
+                    f"removed it. {_duration_limit_guidance(limit, actual_duration)}"
+                )
+        if cap and file_path.stat().st_size > cap:
+            _unlink_quiet(file_path)
+            raise DownloadLimitError(
+                f"downloaded file is larger than --max-mb {max_mb}; removed it. {_size_limit_guidance()}"
+            )
+        transcode_fields: dict[str, Any] = {}
+        if transcode == "h264" and probe.get("video_codec") and not probe.get("editor_ready"):
+            if not ffmpeg or not shutil.which("ffprobe"):
+                raise RuntimeError("--transcode h264 needs both ffmpeg and ffprobe on PATH")
+            source_codecs = {
+                key: probe.get(key) for key in ("video_codec", "audio_codec", "container") if probe.get(key)
+            }
+            try:
+                old_path = file_path
+                file_path = _transcode_to_h264(file_path, ffmpeg)
+            except Exception as exc:  # noqa: BLE001
+                eprint(f"[sa] warning: transcode to H.264 failed ({exc}); keeping {file_path.name}")
+                transcode_fields = {"transcode": "h264", "transcode_failed": str(exc)[:240]}
+            else:
+                new_probe = _probe_media(file_path)
+                if new_probe.get("video_codec"):
+                    probe = new_probe
+                transcode_fields = {"transcode": "h264", "transcode_source": source_codecs}
+                eprint(f"[sa] transcoded {old_path.name} -> {file_path.name} (H.264/AAC MP4)")
+        _warn_if_not_editor_ready(file_path, probe)
+        duration = probe.get("duration")
+        if duration is None:
+            duration = result.get("duration_estimate")
+        origin = origin_page if _is_http_url(str(origin_page or "")) else None
+        page = origin or url
+        resolved_publisher = _normalize_publisher(publisher, page) or _readable_publisher(page, url)
+        resolved_creator = _normalize_publisher(creator, page) or resolved_publisher
+        resolved_title = _readable_media_title(title, page, fallback=file_path.stem)
+        entry = {
+            "file": file_path.name,
+            "source_url": url,
+            "direct_url": url,
+            "title": resolved_title,
+            "publisher": resolved_publisher,
+            "creator": resolved_creator,
+            "license": NO_LICENSE,
+            "license_url": None,
+            "rights_note": RIGHTS_NOTE,
+            "section": section,
+            "method": result.get("method") or "partial",
+            "downloaded_at": utc_now(),
+            "bytes": file_path.stat().st_size,
+            "duration": duration,
+            "source_duration": result.get("source_duration"),
+            "angle": angle,
+            "shot": shot,
+            "section_engine": result.get("section_engine"),
+            "section_aligned_start": result.get("section_aligned_start"),
+            "section_aligned_end": result.get("section_aligned_end"),
+            "section_exact": result.get("section_exact"),
+            "section_keyframe_aligned": result.get("section_keyframe_aligned"),
+            "section_pre_roll": result.get("section_pre_roll"),
+            "section_bytes_transferred": result.get("bytes_transferred"),
+            "section_requests": result.get("requests"),
+        }
+        if result.get("section_warning"):
+            entry["section_warning"] = result["section_warning"]
+        for key in (
+            "hls_variant",
+            "hls_segments_selected",
+            "hls_segments_total",
+            "dash_representations",
+            "dash_segments_selected",
+            "dash_segments_total",
+        ):
+            if result.get(key) is not None:
+                entry[key] = result[key]
+        if origin:
+            entry["origin_page"] = origin
+        if page_title:
+            entry["page_title"] = _one_line(page_title, 200)
+        if result.get("source_duration_start") is not None:
+            entry["section_source_start"] = result.get("source_duration_start")
+        entry.update(_media_manifest_fields(probe))
+        if not entry.get("container") and result.get("container"):
+            entry["container"] = result["container"]
+        entry.update(transcode_fields)
+        entry.update(licensing.entry_fields(None))
+        return {"entry": entry, "path": str(file_path)}
+    except Exception:
+        # Never leave an unmanifested partial output behind when this wrapper fails.
+        _unlink_quiet(file_path)
+        raise
+
+
 def download_any(
     url: str,
     out_dir: Any,
@@ -3400,6 +3560,40 @@ def download_any(
                 f"URL is not an HTML page ({exc.content_type or 'unknown content type'}); "
                 "use auto mode for direct media"
             ) from exc
+
+    if section and (_looks_direct(url) or _looks_stream(url)):
+        try:
+            return [
+                _download_partial_native(
+                    url,
+                    out_dir,
+                    section,
+                    max_mb=max_mb,
+                    max_duration=max_duration,
+                    max_height=max_height,
+                    transcode=transcode,
+                    title=title,
+                    publisher=publisher,
+                    creator=creator,
+                    origin_page=origin_page,
+                    page_title=page_title,
+                    angle=angle,
+                    shot=shot,
+                )
+            ]
+        except partial.PartialFallback as exc:
+            eprint(
+                f"[sa] native partial engine not applicable ({exc}); "
+                "falling back to yt-dlp + ffmpeg (may transfer more data) ..."
+            )
+        except partial.PartialDRMError as exc:
+            raise RuntimeError(f"partial download stopped: {exc}") from exc
+        except partial.PartialLimitError as exc:
+            raise DownloadLimitError(f"partial download stopped: {exc}. {_size_limit_guidance()}") from exc
+        except partial.PartialRangeError as exc:
+            raise RuntimeError(f"section: {exc}") from exc
+        except partial.PartialError as exc:
+            raise RuntimeError(f"partial download failed: {exc}") from exc
 
     if _looks_direct(url) and not section:
         try:

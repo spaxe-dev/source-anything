@@ -32,7 +32,7 @@ jobs:
         run: python -m unittest discover -s tests -v
 
       - name: Syntax check all scripts
-        run: python -m py_compile skills/source-anything/scripts/sa.py skills/source-anything/scripts/embed.py skills/source-anything/scripts/scout.py skills/source-anything/scripts/licensing.py skills/source-anything/scripts/verify.py skills/source-anything/scripts/research.py skills/source-anything/scripts/browser_fetch.py scripts/run_evals.py scripts/check_docs.py
+        run: python -m py_compile skills/source-anything/scripts/sa.py skills/source-anything/scripts/embed.py skills/source-anything/scripts/scout.py skills/source-anything/scripts/licensing.py skills/source-anything/scripts/partial.py skills/source-anything/scripts/verify.py skills/source-anything/scripts/research.py skills/source-anything/scripts/browser_fetch.py scripts/run_evals.py scripts/check_docs.py
 
       - name: Documentation and CLI consistency
         run: python scripts/check_docs.py
