@@ -807,7 +807,11 @@ class DeepEvidenceTests(unittest.TestCase):
         no_hit = dict(rich, matches=[], subject_mentioned=False, year_confirmed=False)
         dropped = verify.apply_lookup(base, intent, no_hit)
         self.assertIn("deep_no_match", codes(dropped))
-        self.assertLess(dropped["confidence"], base["confidence"])
+        self.assertEqual(dropped["deep_delta"], 0.0)
+        self.assertEqual(dropped["score"], base["score"])
+        self.assertEqual(dropped["confidence"], base["confidence"])
+        no_match_signal = next(s for s in dropped["signals"] if s["code"] == "deep_no_match")
+        self.assertEqual(no_match_signal["weight"], 0.0)
 
         unchanged_cases = (
             ({"ok": False, "error": "yt-dlp timed out after 3s"}, "deep_unavailable"),
@@ -976,7 +980,7 @@ class FindIntegrationTests(unittest.TestCase):
             "Lewis Hamilton onboard": [
                 {
                     "id": "good0000001", "title": "Lewis Hamilton Onboard Pole Lap | Monaco 2019",
-                    "channel": "FORMULA 1", "verified": True, "duration": 180, "views": 1_000_000,
+                    "channel": "Racing Channel", "verified": True, "duration": 180, "views": 1_000_000,
                     "url": "https://www.youtube.com/watch?v=good0000001",
                 },
                 {
@@ -1000,7 +1004,7 @@ class FindIntegrationTests(unittest.TestCase):
                     "url": "https://www.youtube.com/watch?v=shared00001",
                 },
                 {
-                    "id": "good0000002", "title": "Lewis Hamilton Onboard Telemetry Explained",
+                    "id": "good0000002", "title": "Lewis Hamilton Onboard Telemetry",
                     "channel": "F1 Tech", "verified": False, "duration": 240, "views": 5_000,
                     "url": "https://www.youtube.com/watch?v=good0000002",
                 },
@@ -1225,12 +1229,21 @@ class FindIntegrationTests(unittest.TestCase):
         self.assertIn("moments: unavailable (yt-dlp timed out after 45s)", sa.render_find_markdown(error_payload))
 
     def test_cli_find_flags_are_wired_to_run_find(self) -> None:
-        args = sa.build_parser().parse_args(
-            ["find", "Lewis Hamilton", "--deep", "--words", "not soccer", "--per-angle", "2", "--json"]
+        parser = sa.build_parser()
+        defaults = parser.parse_args(["find", "Lewis Hamilton"])
+        self.assertAlmostEqual(defaults.min_confidence, 0.6)
+        self.assertEqual(defaults.min_height, 1080)
+        args = parser.parse_args(
+            [
+                "find", "Lewis Hamilton", "--deep", "--words", "not soccer", "--per-angle", "2",
+                "--min-confidence", "0.75", "--min-height", "720", "--json",
+            ]
         )
         self.assertTrue(args.deep)
         self.assertEqual(args.words, "not soccer")
         self.assertEqual(args.per_angle, 2)
+        self.assertAlmostEqual(args.min_confidence, 0.75)
+        self.assertEqual(args.min_height, 720)
         fake_payload = {
             "subject": "Lewis Hamilton",
             "pack": None,
@@ -1249,7 +1262,796 @@ class FindIntegrationTests(unittest.TestCase):
         kwargs = runner.call_args.kwargs
         self.assertTrue(kwargs["deep"])
         self.assertEqual(kwargs["user_words"], "not soccer")
+        self.assertAlmostEqual(kwargs["min_confidence"], 0.75)
+        self.assertEqual(kwargs["min_height"], 720)
         self.assertEqual(json.loads(stdout.getvalue())["subject"], "Lewis Hamilton")
+
+
+class IntentClassificationTests(unittest.TestCase):
+    def test_news_event_vs_entity_vs_generic_classification(self) -> None:
+        kerch = verify.parse_intent("Kerch Bridge strike December 2026")
+        self.assertEqual(kerch.kind, "event")
+        self.assertEqual(kerch.domain, "news")
+        self.assertEqual(kerch.subject_tokens, ["kerch", "bridge"])
+        self.assertEqual(kerch.soft_tokens, ["strike"])
+        self.assertEqual(kerch.date_tokens, ["december"])
+        self.assertEqual(kerch.years, [2026])
+        self.assertEqual(kerch.core_subject, "kerch bridge")
+
+        tel = verify.parse_intent("Tel Aviv protests December 2026")
+        self.assertEqual(tel.kind, "event")
+        self.assertEqual(tel.subject_tokens, ["tel", "aviv"])
+        self.assertEqual(tel.soft_tokens, ["protests"])
+        self.assertEqual(tel.date_tokens, ["december"])
+        self.assertEqual(tel.years, [2026])
+
+        france = verify.parse_intent("France cost-of-living protests December 2026")
+        self.assertEqual(france.kind, "event")
+        self.assertEqual(france.subject_tokens, ["france"])
+        self.assertEqual(france.soft_tokens, ["cost", "living", "protests"])
+        self.assertEqual(france.date_tokens, ["december"])
+        self.assertEqual(france.years, [2026])
+
+        generic = verify.parse_intent("rainy city street at night b-roll")
+        self.assertEqual(generic.kind, "generic")
+        self.assertEqual(generic.subject_tokens, ["rainy", "city", "street", "night"])
+        self.assertEqual(generic.soft_tokens, ["b", "roll"])
+        self.assertEqual(generic.date_tokens, [])
+
+        product = verify.parse_intent("humanoid robots 2026")
+        self.assertEqual(product.kind, "entity")
+        self.assertEqual(product.domain, "product_tech")
+        self.assertEqual(product.subject_tokens, ["humanoid", "robots"])
+        self.assertEqual(product.years, [2026])
+        self.assertEqual(product.soft_tokens, [])
+
+        entity = verify.parse_intent("India vs Australia 2023 World Cup final")
+        self.assertEqual(entity.kind, "entity")
+        self.assertIsNone(entity.domain)
+        self.assertEqual(entity.soft_tokens, [])
+
+        # Custom/generic angle packs must not disable event classification;
+        # only built-in sport packs (e.g. football) suppress news/event terms.
+        custom = verify.parse_intent("Kerch Bridge strike December 2026", "explosion", pack="custom")
+        self.assertEqual(custom.kind, "event")
+        self.assertEqual(custom.subject_tokens, ["kerch", "bridge"])
+        generic_pack = verify.parse_intent("Tel Aviv protests December 2026", "crowd", pack="generic")
+        self.assertEqual(generic_pack.kind, "event")
+        sport_pack = verify.parse_intent("football strike December 2026", "goals", pack="football")
+        self.assertEqual(sport_pack.kind, "entity")
+        self.assertIn("strike", sport_pack.subject_tokens)
+
+    def test_explicit_words_stay_hard_while_subject_event_words_are_soft(self) -> None:
+        explicit = verify.parse_intent("Tel Aviv", None, "protests, 2026")
+        self.assertEqual(explicit.kind, "entity")
+        self.assertIn("protests", explicit.subject_tokens)
+        self.assertEqual(explicit.soft_tokens, [])
+        self.assertEqual(explicit.years, [2026])
+
+        overridden = verify.parse_intent("Tel Aviv protests", None, "protests")
+        self.assertIn("protests", overridden.subject_tokens)
+        self.assertEqual(overridden.soft_tokens, [])
+
+        constrained = verify.parse_intent("France cost-of-living protests", None, "not gaza, 2026")
+        self.assertEqual(constrained.exclusions, [["gaza"]])
+        self.assertEqual(constrained.years, [2026])
+        self.assertIn("france", constrained.subject_tokens)
+
+
+class NewsCalibrationTests(unittest.TestCase):
+    def test_tel_aviv_event_relevant_clips_above_commentary_and_generic(self) -> None:
+        intent = verify.parse_intent("Tel Aviv protests December 2026")
+        relevant = verify.verify_candidate(
+            make_candidate(
+                "Tel Aviv protests: thousands rally against government", id="rel",
+                channel="Reuters", verified=True, duration=120,
+            ),
+            intent,
+        )
+        clashes = verify.verify_candidate(
+            make_candidate(
+                "Tel Aviv clashes erupt as police disperse crowds", id="clash",
+                channel="BBC News", verified=True, duration=180,
+            ),
+            intent,
+        )
+        commentary = verify.verify_candidate(
+            make_candidate(
+                "Tel Aviv Protests Explained: What Really Happened | Commentary", id="comm",
+                channel="Geopolitics Explained", verified=False, duration=600,
+            ),
+            intent,
+        )
+        city_guide = verify.verify_candidate(
+            make_candidate("Tel Aviv city guide 2026", id="city", channel="Random Vlogs", duration=180),
+            intent,
+        )
+        self.assertIn("subject_exact", codes(relevant))
+        self.assertIn("event_term_match", codes(relevant))
+        self.assertIn("news_agency_channel", codes(relevant))
+        self.assertGreaterEqual(relevant["confidence"], 0.8)
+        self.assertGreaterEqual(clashes["confidence"], 0.8)
+        self.assertIn("event_term_match", codes(clashes))
+        self.assertGreater(relevant["confidence"], commentary["confidence"] + 0.15)
+        self.assertGreater(relevant["confidence"], city_guide["confidence"])
+        self.assertIn("low_value_title", codes(commentary))
+        self.assertIn("event_terms_missing", codes(city_guide))
+        self.assertNotIn("subject_partial", codes(relevant))
+        # Missing event year is soft for news/event requests: neutral weight.
+        year_signal = next(s for s in relevant["signals"] if s["code"] == "year_unverified")
+        self.assertEqual(year_signal["weight"], 0.0)
+        date_signal = next(s for s in relevant["signals"] if s["code"] == "date_unverified")
+        self.assertEqual(date_signal["weight"], 0.0)
+
+    def test_kerch_bridge_news_beats_commentary_and_year_mismatch(self) -> None:
+        intent = verify.parse_intent("Kerch Bridge strike December 2026")
+        news = verify.verify_candidate(
+            make_candidate(
+                "New Images Reveal Kerch Bridge Damage", id="news",
+                channel="Reuters", verified=True, duration=180,
+            ),
+            intent,
+        )
+        commentary = verify.verify_candidate(
+            make_candidate(
+                "Kerch Bridge - December 18, 2026 Attack", id="comm",
+                channel="Military Commentary", verified=False, duration=300,
+            ),
+            intent,
+        )
+        wrong_year = verify.verify_candidate(
+            make_candidate(
+                "Kerch Bridge attack 2024", id="old", channel="Some News", duration=180,
+            ),
+            intent,
+        )
+        self.assertGreaterEqual(news["confidence"], 0.85)
+        self.assertIn("event_term_match", codes(news))
+        self.assertIn("news_agency_channel", codes(news))
+        self.assertIn("low_value_title", codes(commentary))
+        self.assertGreater(news["confidence"], commentary["confidence"])
+        self.assertIn("year_mismatch", codes(wrong_year))
+        self.assertLessEqual(wrong_year["confidence"], verify.HARD_MISMATCH_CAP)
+        self.assertGreater(news["confidence"], wrong_year["confidence"])
+
+    def test_france_cost_of_living_demonym_and_soft_terms(self) -> None:
+        intent = verify.parse_intent("France cost-of-living protests December 2026")
+        outlet = verify.verify_candidate(
+            make_candidate(
+                "French protests over cost of living: What we know", id="fr",
+                channel="France 24", verified=True, duration=180,
+            ),
+            intent,
+        )
+        generic = verify.verify_candidate(
+            make_candidate("France football match highlights", id="fb", channel="Random Sports", duration=180),
+            intent,
+        )
+        self.assertIn("subject_alias", codes(outlet))
+        self.assertGreaterEqual(outlet["confidence"], 0.85)
+        event_matches = [s for s in outlet["signals"] if s["code"] == "event_term_match"]
+        self.assertGreaterEqual(len(event_matches), 2)
+        self.assertIn("event_terms_missing", codes(generic))
+        self.assertGreater(outlet["confidence"], generic["confidence"] + 0.1)
+
+    def test_verified_news_agency_and_official_channels_rewarded(self) -> None:
+        intent = verify.parse_intent("Tel Aviv protests December 2026")
+        title = "Tel Aviv protests continue for third night"
+        reuters = verify.verify_candidate(
+            make_candidate(title, id="r", channel="Reuters", verified=True, duration=180), intent
+        )
+        random_verified = verify.verify_candidate(
+            make_candidate(title, id="v", channel="Local Channel", verified=True, duration=180), intent
+        )
+        random_unverified = verify.verify_candidate(
+            make_candidate(title, id="u", channel="Small Channel", verified=False, duration=180), intent
+        )
+        unverified_outlet = verify.verify_candidate(
+            make_candidate(title, id="o", channel="Al Jazeera", verified=False, duration=180), intent
+        )
+        self.assertIn("news_agency_channel", codes(reuters))
+        self.assertIn("verified_channel", codes(reuters))
+        self.assertGreater(reuters["confidence"], random_verified["confidence"])
+        self.assertGreater(random_verified["confidence"], random_unverified["confidence"])
+        self.assertIn("news_agency_channel", codes(unverified_outlet))
+        self.assertGreater(unverified_outlet["confidence"], random_unverified["confidence"])
+
+    def test_product_tech_favors_official_brand_channels(self) -> None:
+        intent = verify.parse_intent("humanoid robots 2026")
+        figure = verify.verify_candidate(
+            make_candidate(
+                "Figure 03 Humanoid Robot", id="fig", channel="Figure", verified=False, duration=120,
+            ),
+            intent,
+        )
+        tesla = verify.verify_candidate(
+            make_candidate(
+                "Tesla Optimus Humanoid Robot", id="tes", channel="Tesla", verified=True, duration=120,
+            ),
+            intent,
+        )
+        ubtech = verify.verify_candidate(
+            make_candidate(
+                "UBTECH Humanoid Robot Walker", id="ubt", channel="UBTECH Robotics", verified=False, duration=120,
+            ),
+            intent,
+        )
+        news = verify.verify_candidate(
+            make_candidate(
+                "Humanoid Robots in 2026: Figure, Tesla, UBTECH", id="news",
+                channel="TechCrunch", verified=True, duration=120,
+            ),
+            intent,
+        )
+        blog = verify.verify_candidate(
+            make_candidate(
+                "Humanoid Robots 2026: The Future Is Here", id="blog",
+                channel="Robot Blog", verified=False, duration=120,
+            ),
+            intent,
+        )
+        for brand in (figure, tesla, ubtech):
+            self.assertIn("official_brand_channel", codes(brand))
+            self.assertGreater(brand["confidence"], news["confidence"])
+            self.assertGreater(brand["confidence"], blog["confidence"])
+        self.assertIn("third_party_news_channel", codes(news))
+        self.assertIn("third_party_news_channel", codes(blog))
+        # Missing year in title is neutral for product/tech requests.
+        year_signal = next(s for s in figure["signals"] if s["code"] == "year_unverified")
+        self.assertEqual(year_signal["weight"], 0.0)
+        pixel = verify.parse_intent("Google Pixel 10")
+        self.assertEqual(pixel.domain, "product_tech")
+        official = verify.verify_candidate(
+            make_candidate("Pixel 10 Pro official look", id="pix", channel="Google", verified=True, duration=90),
+            pixel,
+        )
+        self.assertIn("official_channel", codes(official))
+
+    def test_quality_flags_resolution_signals_and_misleading_claims(self) -> None:
+        flagged_cases = {
+            "Max Verstappen Podium Explained | Commentary": {"commentary", "explainer"},
+            "Apollo 11 Infographic Breakdown": {"infographic", "explainer"},
+            "F1 Race Blurred To Avoid Copyright Issues": {"blurred"},
+            "F1 Highlights Reaction": {"reaction"},
+            "Rain B-roll Like & Share | Stay Tuned": {"end_card"},
+            "Apollo 11 Static Card Slideshow": {"static_card"},
+        }
+        intent = verify.parse_intent("Lewis Hamilton")
+        clean = verify.verify_candidate(
+            make_candidate("Lewis Hamilton Onboard Pole Lap", id="clean", channel="FORMULA 1", verified=True, duration=180),
+            intent,
+        )
+        for title, expected in flagged_cases.items():
+            quality = verify.quality_info(make_candidate(title, id="q"))
+            self.assertTrue(expected <= set(quality["flags"]), f"{title}: {quality['flags']}")
+            result = verify.verify_candidate(
+                make_candidate(title, id="q", channel="Some Channel", duration=180), intent
+            )
+            self.assertIn("low_value_title", codes(result))
+            self.assertLess(result["confidence"], clean["confidence"])
+
+        # A flag is skipped when the user explicitly asked for that concept.
+        explicit = verify.detect_low_value_flags(
+            make_candidate("Explained: the evidence", id="e"), verify.parse_intent("Explained")
+        )
+        self.assertNotIn("explainer", {flag["code"] for flag in explicit})
+
+        hd_src = {"width": 1920, "height": 1080}
+        uhd_src = {"width": 3840, "height": 2160}
+        low_src = {"width": 640, "height": 360}
+        hd = verify.verify_candidate(
+            make_candidate("Lewis Hamilton Onboard Pole Lap", id="hd", verified=True, duration=180, **hd_src), intent
+        )
+        uhd = verify.verify_candidate(
+            make_candidate("Lewis Hamilton Onboard Pole Lap", id="uhd", verified=True, duration=180, **uhd_src), intent
+        )
+        low = verify.verify_candidate(
+            make_candidate("Lewis Hamilton Onboard Pole Lap", id="low", verified=True, duration=180, **low_src), intent
+        )
+        unknown = verify.verify_candidate(
+            make_candidate("Lewis Hamilton Onboard Pole Lap", id="unk", verified=True, duration=180), intent
+        )
+        self.assertIn("resolution_1080p", codes(hd))
+        self.assertIn("resolution_uhd", codes(uhd))
+        self.assertIn("low_resolution", codes(low))
+        self.assertNotIn("low_resolution", codes(unknown))
+        self.assertGreater(uhd["confidence"], hd["confidence"])
+        self.assertGreater(hd["confidence"], low["confidence"])
+        self.assertGreater(hd["confidence"], unknown["confidence"])
+        hd_quality = verify.quality_info(make_candidate("Lewis Hamilton 4K", id="q", **hd_src))
+        self.assertEqual(hd_quality["resolution"]["label"], "1920x1080")
+        self.assertEqual(hd_quality["resolution"]["source"], "search metadata")
+        self.assertEqual(hd_quality["resolution"]["claimed"], "4K")
+        self.assertTrue(hd_quality["resolution"]["misleading_claim"])
+        self.assertIn("misleading_resolution", hd_quality["flags"])
+        res_string = verify.quality_info(make_candidate("Hamilton", id="rs", resolution="1280x720"))
+        self.assertEqual(res_string["resolution"]["label"], "1280x720")
+        res_nested = verify.quality_info(
+            make_candidate("Hamilton", id="rn", resolution={"width": 640, "height": 360, "source": "search metadata"})
+        )
+        self.assertEqual(res_nested["resolution"]["label"], "640x360")
+        self.assertEqual(res_nested["resolution"]["height"], 360)
+
+        misleading = verify.verify_candidate(
+            make_candidate(
+                "Lewis Hamilton Onboard Pole Lap 4K", id="claim", verified=True, duration=180,
+                width=1280, height=720,
+            ),
+            intent,
+        )
+        honest_720 = verify.verify_candidate(
+            make_candidate(
+                "Lewis Hamilton Onboard Pole Lap", id="honest", verified=True, duration=180,
+                width=1280, height=720,
+            ),
+            intent,
+        )
+        self.assertIn("misleading_resolution", codes(misleading))
+        self.assertIn("resolution_720p", codes(misleading))
+        self.assertLess(misleading["confidence"], honest_720["confidence"] - 0.05)
+
+        # Candidates with low-value flags are still ranked/listed, just lower.
+        seen: set[str] = set()
+        picked = sa.rank_candidates(
+            [
+                make_candidate("Hamilton Commentary", id="flagged", channel="Random", duration=180),
+                make_candidate("Hamilton Highlights", id="cleaner", channel="Random", duration=180),
+            ],
+            "Hamilton",
+            "highlights",
+            5,
+            seen,
+        )
+        self.assertEqual({item["id"] for item in picked}, {"flagged", "cleaner"})
+        self.assertEqual(picked[0]["id"], "cleaner")
+        self.assertIn("quality", picked[0])
+
+        # First-person commentary wording in a news/event description is
+        # flagged and skipped by auto-download, while product/tech official
+        # descriptions are not.
+        event_intent = verify.parse_intent("Kerch Bridge strike December 2026", "bridge damage")
+        commentary_desc = make_candidate(
+            "Kerch Bridge - December 18, 2026 Attack", id="desc",
+            channel="Casey Jones - Professional Engineer", verified=False, duration=386,
+            width=1920, height=1080,
+            description="In this video, I break down the latest Ukraine attack on the Kerch Bridge.",
+        )
+        desc_result = verify.verify_candidate(commentary_desc, event_intent)
+        desc_quality = verify.quality_info(commentary_desc, event_intent)
+        self.assertIn("commentary", desc_quality["flags"])
+        self.assertIn("low_value_title", codes(desc_result))
+        desc_gate = sa._auto_download_gate(
+            {**commentary_desc, "confidence": desc_result["confidence"], "quality": desc_quality},
+            min_confidence=0.6, min_height=1080,
+        )
+        self.assertFalse(desc_gate["allowed"])
+        self.assertTrue(any("commentary" in reason for reason in desc_gate["reasons"]))
+
+        verified_desc = make_candidate(
+            "Kerch Bridge attack: what we know", id="vdesc", channel="Reuters", verified=True,
+            description="In this video, watch the latest on the Kerch Bridge attack.",
+        )
+        self.assertNotIn("commentary", verify.quality_info(verified_desc, event_intent)["flags"])
+
+        product_intent = verify.parse_intent("humanoid robots 2026")
+        brand_desc = make_candidate(
+            "Figure 03 Humanoid Robot", id="brand-desc", channel="Figure",
+            description="In this video we introduce Figure 03, our humanoid robot.",
+            width=1920, height=1080,
+        )
+        self.assertNotIn("commentary", verify.quality_info(brand_desc, product_intent)["flags"])
+
+    def test_generic_broll_scoring_and_end_card_flags(self) -> None:
+        intent = verify.parse_intent("rainy city street at night b-roll")
+        self.assertEqual(intent.kind, "generic")
+        good = verify.verify_candidate(
+            make_candidate(
+                "Rainy City Street at Night | Free Stock Footage", id="good",
+                channel="Street Stock", verified=True, duration=45,
+            ),
+            intent,
+        )
+        end_card = verify.verify_candidate(
+            make_candidate(
+                "Rain | B-Roll #2 | Like & Share | Stay Tuned", id="end",
+                channel="Random Clips", duration=45,
+            ),
+            intent,
+        )
+        irrelevant = verify.verify_candidate(
+            make_candidate("Sunny beach vacation", id="bad", channel="Travel Vlog", duration=45),
+            intent,
+        )
+        self.assertGreaterEqual(good["confidence"], 0.75)
+        self.assertIn("subject_exact", codes(good))
+        self.assertIn("end_card", verify.quality_info(make_candidate("Rain | B-Roll #2 | Like & Share | Stay Tuned"))["flags"])
+        self.assertIn("low_value_title", codes(end_card))
+        self.assertLess(end_card["confidence"], good["confidence"])
+        self.assertLess(irrelevant["confidence"], 0.2)
+
+    def test_deep_no_match_no_data_and_unavailable_are_neutral(self) -> None:
+        intent = verify.parse_intent("Apollo 11", "moonwalk")
+        candidate = make_candidate(
+            "Apollo 11 Moonwalk", id="t", channel="NASA", verified=True, duration=180,
+        )
+        base = verify.verify_candidate(candidate, intent)
+        lookups = [
+            {"ok": True, "available": True, "status": "ok", "chapters_count": 1, "transcript": None,
+             "matches": [], "subject_mentioned": False, "year_confirmed": False},
+            {"ok": True, "available": False, "status": "no_data"},
+            {"ok": False, "error": "yt-dlp timed out after 5s"},
+        ]
+        for lookup in lookups:
+            updated = verify.apply_lookup(base, intent, lookup)
+            self.assertEqual(updated["confidence"], base["confidence"])
+            self.assertEqual(updated["score"], base["score"])
+            self.assertEqual(updated["deep_delta"], 0.0)
+            if lookup.get("status") == "no_data":
+                expected = "deep_no_data"
+            elif not lookup.get("ok"):
+                expected = "deep_unavailable"
+            else:
+                expected = "deep_no_match"
+            self.assertIn(expected, codes(updated))
+            signal = next(s for s in updated["signals"] if s["code"] == expected)
+            self.assertEqual(signal["weight"], 0.0)
+
+
+FAKE_PROBE_YTDLP = r'''#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+mode = os.environ.get("FAKE_PROBE_MODE", "full")
+if mode == "fail":
+    print("ERROR: Video unavailable", file=sys.stderr); sys.exit(1)
+if mode == "formats":
+    info = {
+        "id": "abc123def45", "title": "Fake",
+        "formats": [
+            {"vcodec": "vp9", "width": 3840, "height": 2160},
+            {"vcodec": "avc1", "width": 1280, "height": 720},
+            {"vcodec": "none", "width": 0, "height": 0},
+        ],
+        "thumbnails": [{"url": "https://img.example/low.jpg"}, {"url": "https://img.example/high.jpg"}],
+    }
+elif mode == "noheight":
+    info = {"id": "abc123def45", "title": "Fake", "formats": [{"vcodec": "none"}]}
+else:
+    info = {
+        "id": "abc123def45", "title": "Fake",
+        "tbr": 4500, "description": "Big Buck Bunny humanoid robot demo.",
+    "width": 1920, "height": 1080, "thumbnail": "https://img.example/thumb.jpg",
+    }
+print(json.dumps(info))
+'''
+
+
+@unittest.skipIf(os.name == "nt", "fake yt-dlp script uses a POSIX shebang")
+class ResolutionProbeTests(unittest.TestCase):
+    def _write_fake(self, root: Path) -> Path:
+        fake = root / "fake-yt-dlp-probe"
+        fake.write_text(FAKE_PROBE_YTDLP, encoding="utf-8")
+        fake.chmod(0o755)
+        return fake
+
+    def test_probe_reports_resolution_thumbnail_uses_skip_download_and_caches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake = self._write_fake(root)
+            cache = root / "cache"
+            calls: list[list[str]] = []
+            real_run = verify.subprocess.run
+
+            def spy(command, *args, **kwargs):
+                calls.append(list(command))
+                return real_run(command, *args, **kwargs)
+
+            with mock.patch.object(verify.subprocess, "run", side_effect=spy):
+                result = verify.probe_video_resolution(
+                    "https://www.youtube.com/watch?v=abc123def45", str(fake), cache_dir=cache, timeout=10
+                )
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["width"], 1920)
+            self.assertEqual(result["height"], 1080)
+            self.assertEqual(result["bitrate_kbps"], 4500.0)
+            self.assertEqual(result["thumbnail"], "https://img.example/thumb.jpg")
+            self.assertEqual(result["description"], "Big Buck Bunny humanoid robot demo.")
+            self.assertFalse(result["cached"])
+            self.assertEqual(len(calls), 1)
+            command = calls[0]
+            self.assertIn("--skip-download", command)
+            self.assertIn("--dump-json", command)
+            self.assertIn("--no-playlist", command)
+            self.assertEqual(command[-2:], ["--", "https://www.youtube.com/watch?v=abc123def45"])
+            self.assertNotIn("--write-info-json", command)
+            self.assertTrue((cache / "probe-abc123def45.json").exists())
+
+            with mock.patch.object(verify.subprocess, "run", side_effect=AssertionError("cache should be used")):
+                again = verify.probe_video_resolution("abc123def45", str(fake), cache_dir=cache)
+            self.assertTrue(again["ok"])
+            self.assertTrue(again["cached"])
+            self.assertEqual(again["height"], 1080)
+
+    def test_probe_formats_fallback_and_failures_are_graceful(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake = self._write_fake(root)
+            with mock.patch.dict(os.environ, {"FAKE_PROBE_MODE": "formats"}):
+                result = verify.probe_video_resolution("abc123def45", str(fake), cache_dir=root / "c1")
+            self.assertTrue(result["ok"])
+            self.assertEqual((result["width"], result["height"]), (3840, 2160))
+            self.assertEqual(result["thumbnail"], "https://img.example/high.jpg")
+
+            with mock.patch.dict(os.environ, {"FAKE_PROBE_MODE": "fail"}):
+                failed = verify.probe_video_resolution("abc123def45", str(fake), cache_dir=root / "c2")
+            self.assertFalse(failed["ok"])
+            self.assertIn("Video unavailable", failed["error"] or "")
+            self.assertFalse((root / "c2" / "probe-abc123def45.json").exists())
+
+            with mock.patch.dict(os.environ, {"FAKE_PROBE_MODE": "noheight"}):
+                noheight = verify.probe_video_resolution("abc123def45", str(fake), cache_dir=root / "c3")
+            self.assertTrue(noheight["ok"])
+            self.assertIsNone(noheight["height"])
+
+            with mock.patch.object(verify.subprocess, "run", side_effect=verify.subprocess.TimeoutExpired(["yt-dlp"], 5)):
+                timed = verify.probe_video_resolution("abc123def45", str(fake), cache_dir=root / "c4", timeout=5)
+            self.assertFalse(timed["ok"])
+            self.assertIn("timed out", timed["error"] or "")
+
+            missing = verify.probe_video_resolution("abc123def45", None, cache_dir=root / "c5")
+            self.assertFalse(missing["ok"])
+            self.assertIn("yt-dlp", missing["error"] or "")
+            empty = verify.probe_video_resolution("", str(fake))
+            self.assertFalse(empty["ok"])
+
+
+class FindQualityGateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self._env = mock.patch.dict(os.environ, {"SOURCE_ANYTHING_CACHE": str(self.root / "cache")})
+        self._env.start()
+
+    def tearDown(self) -> None:
+        self._env.stop()
+        self._tmp.cleanup()
+
+    @staticmethod
+    def _fake_record(out_dir: Path, candidate: dict) -> dict:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        name = f"{candidate['id']}.mp4"
+        path = out_dir / name
+        path.write_bytes(b"\x00" * 16)
+        return {
+            "entry": {
+                "file": name,
+                "title": candidate["title"],
+                "publisher": candidate.get("channel") or "Some Channel",
+                "creator": candidate.get("channel") or "Some Channel",
+                "license": sa.NO_LICENSE,
+                "license_url": None,
+                "rights_note": sa.RIGHTS_NOTE,
+                "section": None,
+                "method": "yt-dlp",
+                "source_url": candidate["url"],
+                "downloaded_at": "2026-12-21T00:00:00Z",
+                "bytes": 16,
+                "duration": candidate.get("duration"),
+            },
+            "path": str(path),
+        }
+
+    def test_resolution_probe_enriches_finalists_and_reranks_by_quality(self) -> None:
+        raw = [
+            {
+                "id": "good0000001", "title": "Lewis Hamilton Onboard Pole Lap",
+                "channel": "FORMULA 1", "verified": True, "duration": 180, "views": 100,
+                "url": "https://www.youtube.com/watch?v=good0000001",
+            },
+            {
+                "id": "good0000002", "title": "Lewis Hamilton Onboard Pole Lap Monaco",
+                "channel": "FORMULA 1", "verified": False, "duration": 180, "views": 500,
+                "url": "https://www.youtube.com/watch?v=good0000002",
+            },
+        ]
+        probes: list[str] = []
+
+        def fake_probe(target, ytdlp=None, **kwargs):
+            probes.append(str(target))
+            if "good0000001" in str(target):
+                return {
+                    "ok": True, "width": 640, "height": 360, "thumbnail": None,
+                    "resolution_source": "yt-dlp metadata probe", "cached": False, "error": None,
+                }
+            return {
+                "ok": True, "width": 1920, "height": 1080,
+                "thumbnail": "https://i.ytimg.com/vi/good0000002/hqdefault.jpg",
+                "resolution_source": "yt-dlp metadata probe", "cached": False, "error": None,
+            }
+
+        with mock.patch.object(sa, "find_ytdlp", return_value="/fake/yt-dlp"), mock.patch.object(
+            sa, "yt_search", return_value=[dict(item) for item in raw]
+        ), mock.patch.object(
+            verify, "probe_video_resolution", side_effect=fake_probe
+        ):
+            payload = sa.run_find(
+                "Lewis Hamilton", angles_arg="onboard", per_angle=2, sources=["youtube"], allow_install=False
+            )
+        self.assertEqual(len(probes), 2)
+        verification = payload["verification"]
+        self.assertEqual(verification["resolution_probes"], 2)
+        self.assertEqual(verification["resolution_resolved"], 2)
+        self.assertEqual(verification["resolution_probe_failures"], 0)
+        onboard = payload["angles"][0]["candidates"]
+        self.assertEqual([item["id"] for item in onboard], ["good0000002", "good0000001"])
+        high, low = onboard
+        self.assertEqual(high["width"], 1920)
+        self.assertEqual(high["height"], 1080)
+        self.assertEqual(high["resolution"], "1920x1080")
+        self.assertEqual(high["quality"]["resolution"]["label"], "1920x1080")
+        self.assertEqual(high["quality"]["resolution"]["source"], "yt-dlp metadata probe")
+        self.assertIn("reported 1920x1080", high["quality"]["resolution"]["reason"])
+        self.assertEqual(high["thumbnail"], "https://i.ytimg.com/vi/good0000002/hqdefault.jpg")
+        self.assertIn("resolution_1080p", codes(high))
+        self.assertIn("low_resolution", codes(low))
+        self.assertGreater(high["confidence"], low["confidence"])
+        self.assertTrue(high["auto_download"]["eligible"])
+        self.assertFalse(low["auto_download"]["eligible"])
+        self.assertTrue(any("below --min-height 1080p" in reason for reason in low["auto_download"]["reasons"]))
+        json.dumps(payload)
+        text = sa.render_find_markdown(payload)
+        self.assertIn("resolution 1920x1080 (yt-dlp metadata probe)", text)
+        self.assertIn("resolution 640x360 (yt-dlp metadata probe)", text)
+        self.assertIn("auto-download: skipped (resolution 640x360 below --min-height 1080p)", text)
+
+    def test_auto_download_gates_skip_flagged_lowres_lowconf_and_record_reasons(self) -> None:
+        raw = [
+            {
+                "id": "flag0000001", "title": "F1 Onboard Pole Lap Explained",
+                "channel": "FORMULA 1", "verified": True, "duration": 180, "views": 100,
+                "width": 1920, "height": 1080,
+                "url": "https://www.youtube.com/watch?v=flag0000001",
+            },
+            {
+                "id": "good0000001", "title": "F1 Onboard Pole Lap | Monaco",
+                "channel": "Some Channel", "verified": False, "duration": 180, "views": 100,
+                "width": 1920, "height": 1080,
+                "url": "https://www.youtube.com/watch?v=good0000001",
+            },
+            {
+                "id": "lowr0000001", "title": "F1 Onboard Pole Lap Classic",
+                "channel": "Some Channel", "verified": True, "duration": 180, "views": 100,
+                "width": 640, "height": 360,
+                "url": "https://www.youtube.com/watch?v=lowr0000001",
+            },
+            {
+                "id": "bad00000001", "title": "Cooking pasta recipe",
+                "channel": "Chef", "verified": False, "duration": 300, "views": 100,
+                "url": "https://www.youtube.com/watch?v=bad00000001",
+            },
+        ]
+        out_dir = self.root / "out"
+        downloaded: list[str] = []
+
+        def fake_download(url, target_dir, **kwargs):
+            candidate = next(item for item in raw if item["url"] == url)
+            downloaded.append(url)
+            return self._fake_record(Path(target_dir), candidate)
+
+        with mock.patch.object(sa, "find_ytdlp", return_value="/fake/yt-dlp"), mock.patch.object(
+            sa, "yt_search", return_value=[dict(item) for item in raw]
+        ), mock.patch.object(sa, "download_via_ytdlp", side_effect=fake_download):
+            payload = sa.run_find(
+                "F1", angles_arg="onboard", per_angle=5, sources=["youtube"],
+                allow_install=False, download_n=5, out_dir=str(out_dir),
+            )
+        self.assertEqual(downloaded, ["https://www.youtube.com/watch?v=good0000001"])
+        self.assertEqual(len(payload["downloads"]), 1)
+        self.assertTrue(Path(payload["manifest"]).exists())
+        candidates = payload["angles"][0]["candidates"]
+        self.assertEqual(len(candidates), 4, "gated candidates must stay listed")
+        by_id = {item["id"]: item for item in candidates}
+        self.assertEqual(by_id["flag0000001"]["quality"]["flags"], ["explainer"])
+        self.assertFalse(by_id["flag0000001"]["auto_download"]["eligible"])
+        self.assertFalse(by_id["lowr0000001"]["auto_download"]["eligible"])
+        self.assertTrue(by_id["good0000001"]["auto_download"]["eligible"])
+        self.assertFalse(by_id["bad00000001"]["auto_download"]["eligible"])
+        skips = payload["download_skips"]
+        self.assertEqual(len(skips), 3)
+        by_skip_id = {str(skip["url"]).rsplit("=", 1)[-1]: skip for skip in skips}
+        self.assertTrue(any("low-value title/channel flag" in reason for reason in by_skip_id["flag0000001"]["reasons"]))
+        self.assertTrue(any("below --min-height 1080p" in reason for reason in by_skip_id["lowr0000001"]["reasons"]))
+        self.assertTrue(any("below --min-confidence 0.60" in reason for reason in by_skip_id["bad00000001"]["reasons"]))
+        self.assertEqual(by_skip_id["lowr0000001"]["height"], 360)
+        self.assertIn("explainer", by_skip_id["flag0000001"]["flags"])
+        json.dumps(payload)
+        text = sa.render_find_markdown(payload)
+        self.assertIn("### Auto-download skips (3)", text)
+        self.assertIn("low-value title/channel flag", text)
+        self.assertIn("below --min-height 1080p", text)
+        self.assertIn("below --min-confidence 0.60", text)
+        self.assertIn("quality flags: explainer", text)
+
+    def test_custom_min_gates_disable_or_relax_but_flags_still_skip(self) -> None:
+        lowres = make_candidate(
+            "F1 Onboard Pole Lap Classic", id="low", channel="Some Channel", verified=True,
+            duration=180, views=10, width=1280, height=720,
+        )
+        lowres["confidence"] = 0.9
+        lowres["quality"] = verify.quality_info(lowres)
+        blocked = sa._auto_download_gate(lowres, min_confidence=0.6, min_height=1080)
+        self.assertFalse(blocked["allowed"])
+        self.assertTrue(any("below --min-height 1080p" in reason for reason in blocked["reasons"]))
+        relaxed = sa._auto_download_gate(lowres, min_confidence=0.6, min_height=720)
+        self.assertTrue(relaxed["allowed"])
+        disabled = sa._auto_download_gate(lowres, min_confidence=0.0, min_height=0)
+        self.assertTrue(disabled["allowed"])
+
+        unknown = make_candidate(
+            "F1 Onboard Pole Lap Unknown Res", id="unk", channel="Some Channel", duration=180,
+        )
+        unknown["confidence"] = 0.9
+        unknown["quality"] = verify.quality_info(unknown)
+        unknown_gate = sa._auto_download_gate(unknown, min_confidence=0.6, min_height=1080)
+        self.assertTrue(unknown_gate["allowed"])
+        self.assertTrue(any("resolution unknown" in note for note in unknown_gate["notes"]))
+
+        flagged = make_candidate(
+            "F1 Onboard Pole Lap Explained", id="flag", channel="Some Channel", verified=True,
+            duration=180, width=1920, height=1080,
+        )
+        flagged["confidence"] = 0.99
+        flagged["quality"] = verify.quality_info(flagged)
+        flag_gate = sa._auto_download_gate(flagged, min_confidence=0.0, min_height=0)
+        self.assertFalse(flag_gate["allowed"])
+        self.assertTrue(any("low-value title/channel flag" in reason for reason in flag_gate["reasons"]))
+
+        lowconf = make_candidate(
+            "F1 Onboard Pole Lap", id="lc", channel="Some Channel", duration=180,
+            width=1920, height=1080,
+        )
+        lowconf["confidence"] = 0.3
+        lowconf["quality"] = verify.quality_info(lowconf)
+        lowconf_gate = sa._auto_download_gate(lowconf, min_confidence=0.6, min_height=1080)
+        self.assertFalse(lowconf_gate["allowed"])
+        self.assertTrue(any("confidence 0.30 below --min-confidence 0.60" in reason for reason in lowconf_gate["reasons"]))
+
+    def test_probe_failure_leaves_resolution_unknown_and_still_downloads(self) -> None:
+        raw = [{
+            "id": "good0000001", "title": "Lewis Hamilton Onboard Pole Lap",
+            "channel": "FORMULA 1", "verified": True, "duration": 180, "views": 100,
+            "url": "https://www.youtube.com/watch?v=good0000001",
+        }]
+        out_dir = self.root / "out"
+        downloaded: list[str] = []
+
+        def fake_download(url, target_dir, **kwargs):
+            downloaded.append(url)
+            return self._fake_record(Path(target_dir), raw[0])
+
+        with mock.patch.object(sa, "find_ytdlp", return_value="/fake/yt-dlp"), mock.patch.object(
+            sa, "yt_search", return_value=[dict(raw[0])]
+        ), mock.patch.object(
+            verify, "probe_video_resolution",
+            return_value={
+                "ok": False, "width": None, "height": None, "thumbnail": None,
+                "resolution_source": "yt-dlp metadata probe", "cached": False,
+                "error": "yt-dlp metadata probe timed out after 20s",
+            },
+        ), mock.patch.object(sa, "download_via_ytdlp", side_effect=fake_download):
+            payload = sa.run_find(
+                "Lewis Hamilton", angles_arg="onboard", per_angle=1, sources=["youtube"],
+                allow_install=False, download_n=1, out_dir=str(out_dir),
+            )
+        self.assertEqual(downloaded, ["https://www.youtube.com/watch?v=good0000001"])
+        self.assertEqual(payload["verification"]["resolution_probes"], 1)
+        self.assertEqual(payload["verification"]["resolution_probe_failures"], 1)
+        candidate = payload["angles"][0]["candidates"][0]
+        self.assertTrue(candidate["auto_download"]["eligible"])
+        self.assertTrue(any("resolution unknown" in note for note in candidate["auto_download"]["notes"]))
+        quality = candidate["quality"]
+        self.assertIsNone(quality["resolution"]["label"])
+        self.assertEqual(quality["resolution"]["source"], "unavailable")
+        self.assertIn("metadata probe failed", quality["resolution"]["reason"])
 
 
 if __name__ == "__main__":

@@ -42,12 +42,14 @@ python3 skills/source-anything/scripts/sa.py find "Artemis" --shots --sources na
 | `--sources LIST` | `all` | Comma list from `youtube,wikimedia,openverse,archive,nasa`, or `all`. |
 | `--per-angle N` | `3` | YouTube candidates returned per shot angle. |
 | `--open-limit N` | `5` | Candidates per open source. |
-| `--download N` | off | Download up to the top N YouTube candidates per angle, falling through to the next candidate if one fails. |
+| `--download N` | off | Download up to the top N YouTube candidates per angle, skipping candidates below the auto-download gates and falling through to the next eligible candidate if one fails. |
 | `--download-open N` | off | Download up to the top N open-source results (direct media from Wikimedia/Openverse, NASA asset manifests, Internet Archive video files). |
 | `--max-duration SECONDS` | `1800` | When downloading, skip YouTube candidates longer than this and move to the next candidate; `0` disables the limit. |
 | `--out DIR` | `footage/<subject-slug>` when downloading | Output folder. |
 | `--max-height N` | `1080` | Maximum video height for yt-dlp downloads. |
 | `--max-mb N` | `0` (unlimited) | Maximum file size in MB for downloads, direct and yt-dlp; `0` is unlimited. |
+| `--min-confidence X` | `0.60` | Auto-download confidence floor (0–1): lower-confidence finalists stay listed with skip reasons but are not auto-fetched; `0` disables. |
+| `--min-height P` | `1080` | Auto-download source-height floor: finalists with a probed height below this stay listed but are skipped; unknown height passes with a note; `0` disables. |
 | `--no-install` | off | Do not auto-install yt-dlp. |
 | `--json` | off | Machine-readable output. |
 

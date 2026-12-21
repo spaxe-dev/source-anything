@@ -30,6 +30,7 @@ identity, rights and terms.
 """
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import math
@@ -46,6 +47,9 @@ from typing import Any, Iterable, Optional
 
 VERIFY_VERSION = 1
 DEEP_CACHE_VERSION = 1
+PROBE_CACHE_VERSION = 1
+DEFAULT_MIN_CONFIDENCE = 0.6
+DEFAULT_MIN_HEIGHT = 1080
 CONFIDENCE_K = 0.6
 CONFIDENCE_CENTER = 0.8
 HARD_MISMATCH_CAP = 0.6
@@ -246,6 +250,11 @@ class Intent:
     duration: DurationSpec = field(default_factory=lambda: DurationSpec("default", 45, 900, 1800, 3600))
     matchup_sides: list[list[str]] = field(default_factory=list)
     allow_shorts: bool = False
+    kind: str = "entity"
+    domain: Optional[str] = None
+    core_subject: str = ""
+    soft_tokens: list[str] = field(default_factory=list)
+    date_tokens: list[str] = field(default_factory=list)
 
     def summary(self) -> dict:
         return intent_summary(self)
@@ -286,12 +295,16 @@ _RAW_SUBJECT_ALIASES: dict[str, list[str]] = {
     "uk": ["united kingdom"],
     "apollo 11": ["apollo xi"],
     "apollo xi": ["apollo 11"],
+    "kerch bridge": ["crimean bridge", "crimea bridge", "kertch bridge"],
+    "tel aviv": ["telaviv"],
     "icc cricket world cup": ["cricket world cup", "cwc"],
     "cricket world cup": ["cwc"],
     "cwc": ["cricket world cup"],
     "moto gp": ["motogp"],
     "motogp": ["moto gp"],
     "fifa world cup": ["world cup"],
+    "new york": ["new york city", "nyc"],
+    "new york city": ["new york", "nyc"],
 }
 
 _RAW_TOKEN_ALIASES: dict[str, list[str]] = {
@@ -300,12 +313,118 @@ _RAW_TOKEN_ALIASES: dict[str, list[str]] = {
     "ucl": ["champions league"],
     "ipl": ["indian premier league"],
     "pkl": ["pro kabaddi league", "pro kabaddi"],
-    "usa": ["united states"],
-    "uk": ["united kingdom"],
-    "uae": ["united arab emirates"],
-    "nz": ["new zealand"],
+    "usa": ["united states", "american"],
+    "united states": ["usa", "us", "american"],
+    "uk": ["united kingdom", "britain", "british"],
+    "uae": ["united arab emirates", "emirati"],
+    "nz": ["new zealand", "kiwi"],
     "motogp": ["moto gp"],
     "cwc": ["cricket world cup"],
+    # Country/demonym and common news-scene variants (token-level, soft matching).
+    "france": ["french"],
+    "french": ["france"],
+    "israel": ["israeli"],
+    "israeli": ["israel"],
+    "palestine": ["palestinian"],
+    "palestinian": ["palestine"],
+    "ukraine": ["ukrainian"],
+    "ukrainian": ["ukraine"],
+    "russia": ["russian"],
+    "russian": ["russia"],
+    "iran": ["iranian"],
+    "iranian": ["iran"],
+    "iraq": ["iraqi"],
+    "iraqi": ["iraq"],
+    "syria": ["syrian"],
+    "syrian": ["syria"],
+    "lebanon": ["lebanese"],
+    "lebanese": ["lebanon"],
+    "egypt": ["egyptian"],
+    "egyptian": ["egypt"],
+    "turkey": ["turkish", "turkiye"],
+    "turkish": ["turkey"],
+    "greece": ["greek"],
+    "greek": ["greece"],
+    "spain": ["spanish"],
+    "spanish": ["spain"],
+    "italy": ["italian"],
+    "italian": ["italy"],
+    "germany": ["german"],
+    "german": ["germany"],
+    "poland": ["polish"],
+    "polish": ["poland"],
+    "china": ["chinese"],
+    "chinese": ["china"],
+    "japan": ["japanese"],
+    "japanese": ["japan"],
+    "korea": ["korean"],
+    "korean": ["korea"],
+    "india": ["indian"],
+    "indian": ["india"],
+    "pakistan": ["pakistani"],
+    "pakistani": ["pakistan"],
+    "afghanistan": ["afghan"],
+    "afghan": ["afghanistan"],
+    "yemen": ["yemeni"],
+    "yemeni": ["yemen"],
+    "sudan": ["sudanese"],
+    "sudanese": ["sudan"],
+    "nigeria": ["nigerian"],
+    "nigerian": ["nigeria"],
+    "kenya": ["kenyan"],
+    "kenyan": ["kenya"],
+    "brazil": ["brazilian"],
+    "brazilian": ["brazil"],
+    "mexico": ["mexican"],
+    "mexican": ["mexico"],
+    "canada": ["canadian"],
+    "canadian": ["canada"],
+    "australia": ["australian"],
+    "australian": ["australia"],
+    "netherlands": ["dutch"],
+    "dutch": ["netherlands"],
+    "sweden": ["swedish"],
+    "swedish": ["sweden"],
+    "norway": ["norwegian"],
+    "norwegian": ["norway"],
+    "denmark": ["danish"],
+    "danish": ["denmark"],
+    "finland": ["finnish"],
+    "finnish": ["finland"],
+    "switzerland": ["swiss"],
+    "swiss": ["switzerland"],
+    "austria": ["austrian"],
+    "austrian": ["austria"],
+    "belgium": ["belgian"],
+    "belgian": ["belgium"],
+    "portugal": ["portuguese"],
+    "portuguese": ["portugal"],
+    "argentina": ["argentine", "argentinian"],
+    "chile": ["chilean"],
+    "chilean": ["chile"],
+    "colombia": ["colombian"],
+    "colombian": ["colombia"],
+    "venezuela": ["venezuelan"],
+    "venezuelan": ["venezuela"],
+    "cuba": ["cuban"],
+    "cuban": ["cuba"],
+    "haiti": ["haitian"],
+    "haitian": ["haiti"],
+    # Weather/scene adjective variants for generic b-roll queries.
+    "rainy": ["rain"],
+    "rain": ["rainy"],
+    "snowy": ["snow"],
+    "snow": ["snowy"],
+    "foggy": ["fog"],
+    "fog": ["foggy"],
+    "windy": ["wind"],
+    "wind": ["windy"],
+    "cloudy": ["cloud"],
+    "cloud": ["cloudy"],
+    "stormy": ["storm"],
+    "storm": ["stormy"],
+    "sunny": ["sun"],
+    "sun": ["sunny"],
 }
 
 SUBJECT_ALIASES: dict[tuple[str, ...], list[list[str]]] = {}
@@ -332,6 +451,124 @@ def _norm_alias_key(raw: str) -> tuple[str, ...]:
 
 def _nfkc_name(raw: str) -> str:
     return _phrase_key(raw)
+
+
+# --------------------------------------------------------------------------
+# News/event and generic-request classification (soft terms)
+# --------------------------------------------------------------------------
+
+_RAW_EVENT_GROUPS: dict[str, list[str]] = {
+    "strike": [
+        "strike", "strikes", "airstrike", "airstrikes", "air strike", "air strikes",
+        "missile strike", "missile strikes", "drone strike", "drone strikes", "shelling",
+        "bombing", "bombings", "bombardment", "attack", "attacks", "explosion", "explosions",
+        "blast", "blasts", "hit", "hits", "damage", "damaged", "struck",
+    ],
+    "protest": [
+        "protest", "protests", "protester", "protesters", "demonstration", "demonstrations",
+        "demonstrator", "demonstrators", "rally", "rallies", "unrest", "uprising", "revolt",
+        "riot", "riots", "clashes", "clash", "marches", "walkout", "walkouts",
+    ],
+    "conflict": [
+        "war", "conflict", "conflicts", "fighting", "battle", "invasion", "offensive",
+        "ceasefire", "frontline", "fighting", "troops", "military",
+    ],
+    "election": [
+        "election", "elections", "vote", "votes", "voting", "voters", "poll", "polls",
+        "ballot", "ballots", "referendum",
+    ],
+    "disaster": [
+        "earthquake", "earthquakes", "quake", "hurricane", "typhoon", "cyclone", "storm",
+        "storms", "flood", "floods", "flooding", "wildfire", "wildfires", "fire", "fires",
+        "eruption", "tsunami", "drought", "heatwave", "landslide",
+    ],
+    "cost_of_living": [
+        "cost of living", "cost-of-living", "cost", "costs", "living", "inflation",
+        "prices", "price", "bills", "rent", "wages", "economy", "economic", "crisis",
+    ],
+    "summit": [
+        "summit", "summits", "visit", "visits", "talks", "meeting", "meetings",
+        "conference", "tour", "trip",
+    ],
+    "legal": [
+        "trial", "trials", "court", "verdict", "sentencing", "arrest", "arrests",
+        "charged", "indictment", "probe", "investigation",
+    ],
+    "launch": [
+        "launch", "launches", "unveil", "unveils", "unveiled", "reveal", "reveals",
+        "revealed", "keynote", "release", "released", "event",
+    ],
+    "casualty": [
+        "death", "deaths", "died", "funeral", "memorial", "killed", "injured",
+        "victims",
+    ],
+    "aid": [
+        "aid", "humanitarian", "refugees", "evacuation", "evacuations", "rescue",
+    ],
+    "news": ["news", "breaking"],
+}
+
+EVENT_GROUP_TOKENS: dict[str, set[str]] = {}
+EVENT_TOKEN_GROUPS: dict[str, list[str]] = {}
+EVENT_GROUP_SEQUENCES: dict[str, list[list[str]]] = {}
+_WEAK_EVENT_TOKENS = {"event", "tour", "trip", "court", "hit", "hits", "fire", "fires"}
+for _group_name, _phrases in _RAW_EVENT_GROUPS.items():
+    _seqs: list[list[str]] = []
+    for _phrase in _phrases:
+        _seq = _sing_phrase(_phrase)
+        if not _seq:
+            continue
+        if _seq not in _seqs:
+            _seqs.append(_seq)
+        for _tok in _seq:
+            EVENT_GROUP_TOKENS.setdefault(_tok, set()).add(_group_name)
+            _groups = EVENT_TOKEN_GROUPS.setdefault(_tok, [])
+            if _group_name not in _groups:
+                _groups.append(_group_name)
+    EVENT_GROUP_SEQUENCES[_group_name] = _seqs
+
+# Plain-language month tokens; ambiguous "may" is only treated as a month when
+# it is clearly paired with a year/event term (handled by classification).
+_MONTH_ALIASES: dict[str, list[str]] = {
+    "january": ["january", "jan"], "jan": ["january", "jan"],
+    "february": ["february", "feb"], "feb": ["february", "feb"],
+    "march": ["march", "mar"], "mar": ["march", "mar"],
+    "april": ["april", "apr"], "apr": ["april", "apr"],
+    "may": ["may"],
+    "june": ["june", "jun"], "jun": ["june", "jun"],
+    "july": ["july", "jul"], "jul": ["july", "jul"],
+    "august": ["august", "aug"], "aug": ["august", "aug"],
+    "september": ["september", "sept", "sep"], "sept": ["september", "sept", "sep"], "sep": ["september", "sept", "sep"],
+    "october": ["october", "oct"], "oct": ["october", "oct"],
+    "november": ["november", "nov"], "nov": ["november", "nov"],
+    "december": ["december", "dec"], "dec": ["december", "dec"],
+}
+_MONTH_KEYS = set(_MONTH_ALIASES)
+
+_GENERIC_SUBJECT_RE = re.compile(
+    r"\b(?:b-?roll|stock (?:footage|video|clip|clips)|generic (?:footage|b-?roll|clip)|"
+    r"aerial(?: (?:footage|view|shot|video))?|drone (?:footage|shot|video|aerial)|"
+    r"timelapse|time-lapse|time lapse|background footage|establishing shot|cutaway|"
+    r"ambience|ambient|overlay|vj loops?)\b",
+    re.I,
+)
+_GENERIC_FORMAT_TOKENS = {
+    "b", "roll", "broll", "stock", "generic", "aerial", "drone", "timelapse",
+    "time", "lapse", "background", "establishing", "cutaway", "ambience", "ambient",
+    "atmosphere", "overlay", "vj", "loop", "loops", "footage", "video", "clip", "clips",
+}
+
+_PRODUCT_TECH_TOKENS = {
+    "robot", "robots", "robotic", "robotics", "humanoid", "humanoids", "android",
+    "ai", "llm", "llms", "chatbot", "chatbots", "smartphone", "smartphones", "phone",
+    "phones", "iphone", "ipad", "pixel", "laptop", "laptops", "computer", "gpu",
+    "gpus", "cpu", "cpus", "chip", "chips", "semiconductor", "semiconductors",
+    "console", "consoles", "playstation", "xbox", "nintendo", "vr", "headset",
+    "headsets", "wearable", "wearables", "smartwatch", "tablet", "tablets",
+    "cybertruck", "tesla", "spacex", "starship", "openai", "anthropic", "nvidia",
+    "ubtech", "unitree", "xiaomi", "dji", "waymo", "software", "app", "apps",
+    "firmware", "processor", "processors", "electric", "ev", "evs",
+}
 
 
 # --------------------------------------------------------------------------
@@ -871,6 +1108,100 @@ def _subject_sport_codes(
 # Intent parsing
 # --------------------------------------------------------------------------
 
+def _is_product_tech_request(tokens: list[str], raw_text: str) -> bool:
+    singular = {_singular(tok) for tok in tokens}
+    if singular & {_singular(tok) for tok in _PRODUCT_TECH_TOKENS}:
+        return True
+    normalized = normalize_text(raw_text)
+    return bool(
+        re.search(
+            r"\b(?:artificial intelligence|machine learning|virtual reality|augmented reality|"
+            r"electric vehicle|humanoid|smart phone|wearable tech)\b",
+            normalized,
+        )
+    )
+
+
+def _classify_subject_request(
+    subject_raw: str,
+    subject_tokens: list[str],
+    words_tokens: list[str],
+    *,
+    has_pack: bool,
+    years: list[int],
+) -> tuple[str, list[str], list[str], list[str]]:
+    """Split a subject into core terms vs soft event/date/format terms.
+
+    Returns ``(kind, soft_tokens, date_tokens, core_tokens)`` where ``kind`` is
+    ``"entity"``, ``"event"`` or ``"generic"``. Explicit user ``--words`` tokens
+    are never treated as soft.
+    """
+    if not subject_tokens:
+        return "entity", [], [], []
+    words_set = set(words_tokens)
+    subject_only = [tok for tok in subject_tokens if tok not in words_set]
+    subject_norm = normalize_text(subject_raw)
+    event_soft_all = {tok for tok in subject_only if _singular(tok) in EVENT_TOKEN_GROUPS}
+    event_word_hit = any(_singular(tok) not in _WEAK_EVENT_TOKENS for tok in event_soft_all)
+
+    has_year = bool(years)
+    has_day_number = any(tok.isdigit() and len(tok) <= 2 for tok in subject_only)
+    month_tokens: list[str] = []
+    for tok in subject_only:
+        key = _singular(tok)
+        if key not in _MONTH_KEYS and tok not in _MONTH_KEYS:
+            continue
+        month_key = key if key in _MONTH_KEYS else tok
+        if month_key == "may" and not (has_year or event_word_hit or has_day_number):
+            continue
+        if has_year or event_word_hit or has_day_number:
+            month_tokens.append(tok)
+    date_set = set(month_tokens)
+
+    generic_matches = list(_GENERIC_SUBJECT_RE.finditer(subject_norm))
+    generic_hit = bool(generic_matches)
+    generic_format: set[str] = set()
+    for match in generic_matches:
+        for tok in tokenize(match.group(0)):
+            if tok in _GENERIC_FORMAT_TOKENS:
+                generic_format.add(tok)
+    generic_soft = {tok for tok in subject_only if tok in generic_format}
+
+    event_hit = event_word_hit or bool(date_set and has_year)
+    if not event_hit and not generic_hit:
+        return "entity", [], [], list(subject_tokens)
+    event_soft = set(event_soft_all) if event_hit else set()
+
+    # A pack hint means a sport/format request, not a news event; only strip
+    # generic presentation markers there.
+    if has_pack:
+        event_hit = False
+        event_soft = set()
+
+    soft_pool = set()
+    if event_hit:
+        soft_pool |= event_soft
+    if generic_hit:
+        soft_pool |= generic_soft
+    if not event_hit and not generic_hit:
+        return "entity", [], [], list(subject_tokens)
+
+    soft_set = soft_pool - date_set
+    remaining = [
+        tok for tok in subject_tokens
+        if tok in words_set or (tok not in soft_set and tok not in date_set)
+    ]
+    if not remaining:
+        # Do not strip every term from a short request such as "protests".
+        kind = "event" if event_hit else "generic"
+        return kind, [], [], list(subject_tokens)
+
+    kind = "event" if event_hit else "generic"
+    soft_tokens = [tok for tok in subject_tokens if tok in soft_set and tok not in remaining]
+    date_tokens = [tok for tok in subject_tokens if tok in date_set and tok not in remaining]
+    return kind, soft_tokens, date_tokens, remaining
+
+
 def parse_intent(
     subject: str,
     angle: Optional[str] = None,
@@ -907,13 +1238,57 @@ def parse_intent(
     token_text = temporal["token_text"]
 
     # 3. Subject tokens, gender, model numbers
-    subject_tokens, women_required, men_mention = _extract_subject_tokens(token_text)
+    subject_tokens_all, women_required, men_mention = _extract_subject_tokens(token_text)
     women_required = women_required or require_women_from_exclusion
     if women_required:
         exclude_women = False
     elif men_mention:
         exclude_women = True
+
+    # 3b. Classify the subject (entity vs event vs generic) and split soft
+    # terms. Explicit --words tokens stay hard constraints.
+    def _fragment_tokens(fragment: str) -> list[str]:
+        if not fragment:
+            return []
+        sentinel = "zxqsentinel"
+        context = sentinel + " " + normalize_text(fragment)
+        cleaned, _ = _extract_exclusions(context)
+        temporal_fragment = _extract_seasons_and_years(cleaned)
+        tokens, _, _ = _extract_subject_tokens(temporal_fragment["token_text"])
+        return [tok for tok in tokens if tok != sentinel]
+
+    words_tokens = _fragment_tokens(words)
+    subject_only_tokens = _fragment_tokens(trimmed_subject)
+    kind, soft_tokens, date_tokens, core_tokens = _classify_subject_request(
+        trimmed_subject,
+        subject_only_tokens,
+        words_tokens,
+        has_pack=pack in PACK_SPORTS,
+        years=list(temporal["years"]),
+    )
+    # Rebuild hard tokens from the combined extraction so explicit --words
+    # tokens remain required even when they look like event/date words.
+    soft_set = set(soft_tokens) | set(date_tokens)
+    subject_tokens = [
+        tok for tok in subject_tokens_all
+        if tok not in soft_set or tok in set(words_tokens)
+    ]
+    for tok in core_tokens + words_tokens:
+        if tok not in subject_tokens:
+            subject_tokens.append(tok)
+    soft_tokens = [tok for tok in soft_tokens if tok not in subject_tokens]
+    date_tokens = [tok for tok in date_tokens if tok not in subject_tokens]
     numbers = [tok for tok in subject_tokens if tok.isdigit() and len(tok) <= 3]
+
+    all_tokens = tokenize(combined_original)
+    is_product_tech = _is_product_tech_request(all_tokens, combined_original)
+    domain: Optional[str] = (
+        "product_tech" if is_product_tech else ("news" if kind == "event" else None)
+    )
+    if kind in ("event", "generic") and (soft_tokens or date_tokens):
+        core_subject = " ".join(subject_tokens)
+    else:
+        core_subject = subject_display
 
     # 4. Matchup sides
     matchup_sides = _extract_matchup_sides(token_text)
@@ -972,6 +1347,11 @@ def parse_intent(
         duration=duration,
         matchup_sides=matchup_sides,
         allow_shorts=allow_shorts,
+        kind=kind,
+        domain=domain,
+        core_subject=core_subject,
+        soft_tokens=soft_tokens,
+        date_tokens=date_tokens,
     )
 
 
@@ -980,6 +1360,11 @@ def intent_summary(intent: Intent) -> dict:
     return {
         "subject": intent.subject,
         "subject_tokens": list(intent.subject_tokens),
+        "kind": intent.kind,
+        "domain": intent.domain,
+        "core_subject": intent.core_subject or intent.subject,
+        "soft_tokens": list(intent.soft_tokens),
+        "date_tokens": list(intent.date_tokens),
         "aliases": [" ".join(seq) for seq in intent.alias_phrases],
         "years": list(intent.years),
         "seasons": [f"{start}-{str(end)[-2:]}" for start, end in intent.seasons],
@@ -1040,6 +1425,23 @@ _RAW_OFFICIAL_ALIASES: dict[str, list[str]] = {
     "apple": ["Apple"],
     "google": ["Google"],
     "samsung": ["Samsung"],
+    "figure": ["Figure", "Figure AI"],
+    "figure ai": ["Figure", "Figure AI"],
+    "tesla": ["Tesla"],
+    "ubtech": ["UBTECH Robotics", "UBTECH"],
+    "boston dynamics": ["Boston Dynamics"],
+    "unitree": ["Unitree Robotics", "Unitree"],
+    "xiaomi": ["Xiaomi"],
+    "openai": ["OpenAI"],
+    "anthropic": ["Anthropic"],
+    "nvidia": ["NVIDIA"],
+    "microsoft": ["Microsoft"],
+    "meta": ["Meta"],
+    "amazon": ["Amazon"],
+    "sony": ["Sony"],
+    "playstation": ["PlayStation"],
+    "dji": ["DJI"],
+    "waymo": ["Waymo"],
     "marvel": ["Marvel Entertainment", "Marvel"],
     "netflix": ["Netflix"],
     "disney": ["Disney", "Walt Disney Studios"],
@@ -1122,6 +1524,123 @@ _RAW_FAN_TITLE_PHRASES = [
 ]
 FAN_TITLE_PHRASES = [_sing_phrase(p) for p in _RAW_FAN_TITLE_PHRASES if _sing_phrase(p)]
 
+# Verified/known news agencies and outlets (reward for news/event requests).
+_NEWS_AGENCY_NAMES: list[str] = [
+    "Reuters", "Associated Press", "AP News", "AP", "Agence France-Presse", "AFP",
+    "BBC News", "BBC", "CNN", "Al Jazeera", "France 24", "DW News", "Deutsche Welle",
+    "Euronews", "Sky News", "NBC News", "CBS News", "ABC News", "Guardian News",
+    "The New York Times", "Washington Post", "Bloomberg Television", "Bloomberg",
+    "CNBC", "PBS NewsHour", "NPR", "VOA", "Voice of America", "RFI", "TV5Monde",
+    "i24NEWS", "Times of Israel", "Haaretz", "Jerusalem Post", "Al Arabiya",
+    "WION", "NDTV", "India Today", "Hindustan Times", "The Hindu", "Firstpost",
+    "ABC News Australia", "CBC News", "Global News", "CTV News", "SBS News",
+    "RTE News", "ITV News", "Channel 4 News", "LBC", "NewsNation", "UPI",
+    "EFE", "DPA", "Kyodo News", "TASS", "Xinhua", "CGTN", "Anadolu Agency",
+    "South China Morning Post", "Financial Times", "The Economist", "Politico",
+    "Axios", "The Guardian", "USA Today", "Newsweek", "Forbes", "Time",
+    "Middle East Eye", "The New Arab", "Middle East Monitor", "Al-Monitor",
+    "CNA", "Channel NewsAsia", "The Straits Times", "Nikkei Asia",
+    "Rest of World", "MIT Technology Review", "IEEE Spectrum",
+]
+_NEWS_AGENCY_SEQS: list[tuple[list[str], str]] = []
+for _name in _NEWS_AGENCY_NAMES:
+    _seq = _sing_phrase(_name)
+    if _seq:
+        _NEWS_AGENCY_SEQS.append((_seq, _name))
+_NEWS_AGENCY_SEQS.sort(key=lambda item: -len(item[0]))
+
+
+def _match_news_agency(channel: str) -> Optional[str]:
+    tokens = text_tokens(channel)
+    if not tokens:
+        return None
+    channel_sing = _sing_seq(tokens)
+    for seq, name in _NEWS_AGENCY_SEQS:
+        if _seq_in(seq, channel_sing):
+            return name
+    return None
+
+
+# Official company/brand channels (for product/tech topics where the subject is
+# a topic rather than the brand name itself, e.g. "humanoid robots").
+_RAW_BRAND_CHANNELS: list[tuple[str, list[str]]] = [
+    ("Figure", ["figure", "figure ai"]),
+    ("Tesla", ["tesla", "tesla motors", "tesla optimus"]),
+    ("UBTECH", ["ubtech", "ubtech robotics"]),
+    ("Boston Dynamics", ["boston dynamics"]),
+    ("Unitree", ["unitree", "unitree robotics"]),
+    ("Agility Robotics", ["agility robotics"]),
+    ("Apptronik", ["apptronik"]),
+    ("Sanctuary AI", ["sanctuary ai"]),
+    ("1X", ["1x", "1x technologies"]),
+    ("Fourier", ["fourier", "fourier intelligence"]),
+    ("Xiaomi", ["xiaomi", "xiaomi global", "xiaomi technology"]),
+    ("Google DeepMind", ["google deepmind", "deepmind"]),
+    ("OpenAI", ["openai"]),
+    ("Anthropic", ["anthropic"]),
+    ("NVIDIA", ["nvidia"]),
+    ("Samsung", ["samsung", "samsung electronics"]),
+    ("Apple", ["apple"]),
+    ("Google", ["google", "google pixel"]),
+    ("Microsoft", ["microsoft"]),
+    ("Meta", ["meta", "meta ai"]),
+    ("Amazon", ["amazon", "amazon robotics"]),
+    ("Sony", ["sony", "playstation"]),
+    ("DJI", ["dji"]),
+    ("Waymo", ["waymo"]),
+    ("Engineered Arts", ["engineered arts"]),
+    ("PAL Robotics", ["pal robotics"]),
+    ("ANYbotics", ["anybotics"]),
+    ("Toyota Research Institute", ["toyota research institute"]),
+    ("Honda", ["honda"]),
+    ("Hyundai", ["hyundai"]),
+]
+BRAND_CHANNEL_MAP: dict[str, str] = {}
+for _display, _aliases in _RAW_BRAND_CHANNELS:
+    for _alias in _aliases:
+        _alias_key = _phrase_key(_alias)
+        if _alias_key:
+            BRAND_CHANNEL_MAP.setdefault(_alias_key, _display)
+
+
+def _channel_core(channel: str) -> list[str]:
+    tokens = text_tokens(channel)
+    core = _sing_seq(tokens)
+    while core and core[-1] == "official":
+        core.pop()
+    return core
+
+
+def _brand_channel_name(channel: str) -> Optional[str]:
+    tokens = text_tokens(channel)
+    if not tokens or any(tok in _FAN_CHANNEL_TOKENS for tok in tokens):
+        return None
+    core = _channel_core(channel)
+    if not core:
+        return None
+    return BRAND_CHANNEL_MAP.get(" ".join(core))
+
+
+_NEWS_CHANNEL_WORD_TOKENS = {
+    "news", "blog", "blogs", "daily", "times", "post", "insider", "verge",
+    "techcrunch", "engadget", "wired", "gizmodo", "cnet", "reviews", "review",
+    "gadgets", "gadget", "tech", "technology", "media", "report", "reports",
+    "exclusive", "magazine", "press", "journal", "online", "network", "wire",
+    "published", "desk", "today", "week", "weekly", "digest", "newsletter",
+    "update", "updates", "leaks", "rumors", "rumour", "android", "appleinsider",
+    "macrumors", "9to5google", "9to5mac", "phonearena", "gsmarena", "pcmag",
+    "techradar", "mashable", "zdnet", "protocol", "spectrum",
+}
+
+
+def _channel_looks_like_news(channel: str) -> bool:
+    if _match_news_agency(channel):
+        return True
+    tokens = {_singular(tok) for tok in text_tokens(channel)}
+    if not tokens:
+        return False
+    return bool(tokens & _NEWS_CHANNEL_WORD_TOKENS)
+
 
 def _official_channel_name(channel: str, intent: Intent, subject_sing: list[str]) -> Optional[str]:
     ch_tokens = text_tokens(channel)
@@ -1156,6 +1675,274 @@ def _title_fan_marker(title_tokens: list[str]) -> Optional[str]:
         if _seq_in(phrase, title_sing):
             return " ".join(phrase)
     return None
+
+
+# --------------------------------------------------------------------------
+# Resolution and title-quality signals
+# --------------------------------------------------------------------------
+
+LOW_VALUE_TITLE_FLAGS: dict[str, tuple[str, re.Pattern[str]]] = {
+    "commentary": (
+        "commentary/talking-head style title, not raw footage",
+        re.compile(r"\b(?:commentary|commentaries|talking[- ]head|talking heads|opinion|panel discussion)\b", re.I),
+    ),
+    "reaction": (
+        "reaction video title, not raw footage",
+        re.compile(r"\b(?:reaction|reactions|reacts|reacting|react to|watch[- ]?along)\b", re.I),
+    ),
+    "explainer": (
+        "explainer/breakdown title, usually graphics or narration rather than raw footage",
+        re.compile(r"\b(?:explainer|explained|explaining|explains|video essay|deep dive|breakdown)\b", re.I),
+    ),
+    "infographic": (
+        "infographic/illustration/vector title, not raw footage",
+        re.compile(r"\b(?:infographic|infographics|motion graphics?|animated map|illustration|illustrations|illustrated|vector)\b", re.I),
+    ),
+    "static_card": (
+        "static-image/slideshow title, likely a text or still-image card",
+        re.compile(r"\b(?:static[- ](?:image|card|frame|video)|still image|slideshow|photo montage|text only)\b", re.I),
+    ),
+    "blurred": (
+        "blurred/copyright-card title, not usable source footage",
+        re.compile(r"\b(?:blurred|blurred out|blurred to avoid|copyright issues|avoid copyright)\b", re.I),
+    ),
+    "end_card": (
+        "end-card/outro title (Like & Share / Stay Tuned style)",
+        re.compile(
+            r"\b(?:like\s*(?:&|and|,)?\s*share|stay tuned|end[- ]card|end[- ]screen|outro|"
+            r"thanks for watching|don'?t forget to subscribe|subscribe for more)\b",
+            re.I,
+        ),
+    ),
+}
+BLOCKING_QUALITY_FLAGS = frozenset(LOW_VALUE_TITLE_FLAGS) | {"channel_commentary", "channel_reaction", "channel_explainer", "channel_infographic"}
+_CHANNEL_FLAG_CODES = {
+    "commentary": "channel_commentary",
+    "reaction": "channel_reaction",
+    "explainer": "channel_explainer",
+    "infographic": "channel_infographic",
+}
+_CHANNEL_LOW_VALUE_RE = re.compile(
+    r"\b(?:commentary|explainer|explains|explained|reaction|reacts|reacting|infographic|infographics)\b", re.I
+)
+_DESCRIPTION_COMMENTARY_RE = re.compile(
+    r"(?:\bin this (?:video|episode|stream)\b|\bin today's (?:video|episode)\b|"
+    r"\bi(?:'m| am)? (?:going to )?(?:break down|analy[sz]e|discuss|explain|review|look at)\b|"
+    r"\blet'?s (?:break down|discuss|look at|dive into)\b|\bmy (?:analysis|take|breakdown)\b|"
+    r"\bwelcome back to\b|\bjoin (?:this|the) channel\b)",
+    re.I,
+)
+
+_RESOLUTION_CLAIM_RE = re.compile(r"(?<![a-z0-9])(8k|4k|2160p|1440p|1080p|720p)(?![a-z])", re.I)
+_RESOLUTION_CLAIM_RE_FULLHD = re.compile(r"\bfull hd\b", re.I)
+_CLAIM_HEIGHTS = {
+    "8k": 4320,
+    "2160p": 2160,
+    "4k": 2160,
+    "1440p": 1440,
+    "1080p": 1080,
+    "full hd": 1080,
+    "720p": 720,
+}
+
+
+def _positive_int(value: Any) -> Optional[int]:
+    try:
+        if isinstance(value, bool) or value is None:
+            return None
+        number = int(float(value))
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def resolution_from_candidate(candidate: dict) -> dict:
+    """Read width/height from explicit fields or a WxH / 1080p string."""
+    width = _positive_int(candidate.get("width") if candidate.get("width") is not None else candidate.get("video_width"))
+    height = _positive_int(candidate.get("height") if candidate.get("height") is not None else candidate.get("video_height"))
+    source = candidate.get("resolution_source")
+    raw_resolution = (
+        candidate.get("resolution")
+        or candidate.get("video_resolution")
+        or candidate.get("quality_label")
+        or ""
+    )
+    fixed_width = width
+    fixed_height = height
+    if isinstance(raw_resolution, dict):
+        fixed_width = width if width is not None else _positive_int(raw_resolution.get("width"))
+        fixed_height = height if height is not None else _positive_int(raw_resolution.get("height"))
+        if not source:
+            source = raw_resolution.get("source")
+        raw = ""
+    else:
+        raw = str(raw_resolution).strip()
+    width, height = fixed_width, fixed_height
+    if width is None or height is None:
+        match = re.search(r"(\d{2,5})\s*[x×]\s*(\d{2,5})", raw, re.I)
+        if match:
+            width = _positive_int(match.group(1))
+            height = _positive_int(match.group(2))
+        elif width is None and height is None:
+            match = re.search(r"\b(\d{3,4})[pi]\b", raw, re.I)
+            if match:
+                height = _positive_int(match.group(1))
+    if width is None and height is None and not source:
+        source = None
+    elif not source:
+        source = "search metadata"
+    return {
+        "width": width,
+        "height": height,
+        "source": source,
+    }
+
+
+def title_resolution_claim(title: Any) -> Optional[dict]:
+    text = normalize_text(title)
+    best: Optional[tuple[int, str]] = None
+    for match in _RESOLUTION_CLAIM_RE.finditer(text):
+        key = match.group(1).lower()
+        height = _CLAIM_HEIGHTS.get(key)
+        if height and (best is None or height > best[0]):
+            best = (height, match.group(1).upper())
+    if _RESOLUTION_CLAIM_RE_FULLHD.search(text):
+        if best is None or 1080 > best[0]:
+            best = (1080, "Full HD")
+    if best is None:
+        return None
+    return {"height": best[0], "label": best[1]}
+
+
+def _intent_subject_tokens(intent: Optional[Intent]) -> set[str]:
+    if intent is None:
+        return set()
+    return {_singular(tok) for tok in intent.subject_tokens}
+
+
+def detect_low_value_flags(candidate: dict, intent: Optional[Intent] = None) -> list[dict]:
+    """Flag commentary/explainer/card/end-card style titles and channels."""
+    title = str(candidate.get("title") or "")
+    channel = str(candidate.get("channel") or candidate.get("uploader") or "")
+    subject_sing = _intent_subject_tokens(intent)
+    flags: list[dict] = []
+    for code, (label, pattern) in LOW_VALUE_TITLE_FLAGS.items():
+        match = pattern.search(title)
+        if not match:
+            continue
+        matched_text = match.group(0)
+        matched_tokens = {_singular(tok) for tok in text_tokens(matched_text)}
+        if subject_sing and matched_tokens and matched_tokens <= subject_sing:
+            # The user explicitly asked for this concept (e.g. "explained").
+            continue
+        flags.append({
+            "code": code,
+            "label": label,
+            "matched": matched_text,
+            "where": "title",
+        })
+    channel_match = _CHANNEL_LOW_VALUE_RE.search(channel)
+    if channel_match:
+        chan_text = channel_match.group(0).lower()
+        if "explain" in chan_text:
+            chan_code = "channel_explainer"
+        elif "react" in chan_text:
+            chan_code = "channel_reaction"
+        elif "infographic" in chan_text:
+            chan_code = "channel_infographic"
+        else:
+            chan_code = "channel_commentary"
+        if not (subject_sing and _singular(chan_text) in subject_sing):
+            flags.append({
+                "code": chan_code,
+                "label": f"channel name suggests commentary/explainer content ('{channel_match.group(0)}')",
+                "matched": channel_match.group(0),
+                "where": "channel",
+            })
+    # Multiple title flags can describe the same title; dedupe codes.
+    seen: set[str] = set()
+    unique: list[dict] = []
+    for flag in flags:
+        if flag["code"] in seen:
+            continue
+        seen.add(flag["code"])
+        unique.append(flag)
+    if intent is not None and (intent.kind == "event" or intent.domain == "news"):
+        description = str(candidate.get("description") or "")
+        trusted_channel = bool(
+            candidate.get("verified")
+            or _match_news_agency(channel)
+            or _brand_channel_name(channel)
+        )
+        if (
+            description
+            and not trusted_channel
+            and "commentary" not in seen
+            and "channel_commentary" not in seen
+        ):
+            match = _DESCRIPTION_COMMENTARY_RE.search(description[:1200])
+            if match:
+                unique.append({
+                    "code": "commentary",
+                    "label": "first-person commentary/explainer wording in the description, not raw news footage",
+                    "matched": match.group(0),
+                    "where": "description",
+                })
+    return unique
+
+
+def quality_info(candidate: dict, intent: Optional[Intent] = None) -> dict:
+    """JSON-friendly resolution and title-quality metadata for a candidate."""
+    res = resolution_from_candidate(candidate)
+    width, height, source = res["width"], res["height"], res["source"]
+    flags = detect_low_value_flags(candidate, intent)
+    claim = title_resolution_claim(candidate.get("title") or "")
+    misleading = bool(claim and height and height < claim["height"])
+    if misleading:
+        flags.append({
+            "code": "misleading_resolution",
+            "label": f"title claims {claim['label']} but metadata reports {height}p",
+            "matched": claim["label"],
+            "where": "title",
+        })
+    if height:
+        label = f"{width}x{height}" if width else f"{height}p"
+        height_label = f"{height}p"
+        source_name = source or "candidate metadata"
+        reason = f"{source_name} reported {label}"
+    else:
+        label = None
+        height_label = None
+        source_name = source or "unavailable"
+        error = candidate.get("resolution_error") or candidate.get("probe_error")
+        reason = "no width/height in metadata"
+        if error:
+            reason += f" (metadata probe failed: {_snippet(error, 80)})"
+        else:
+            reason += "; bounded metadata probe did not report a resolution"
+    bitrate_raw = candidate.get("bitrate_kbps")
+    try:
+        bitrate = round(float(bitrate_raw), 1) if bitrate_raw is not None and not isinstance(bitrate_raw, bool) else None
+    except (TypeError, ValueError):
+        bitrate = None
+    return {
+        "resolution": {
+            "width": width,
+            "height": height,
+            "label": label,
+            "height_label": height_label,
+            "bitrate_kbps": bitrate,
+            "source": source_name,
+            "reason": reason,
+            "claimed": claim["label"] if claim else None,
+            "claimed_height": claim["height"] if claim else None,
+            "misleading_claim": misleading,
+        },
+        "flags": [flag["code"] for flag in flags],
+        "flag_details": flags,
+        "flag_labels": [flag["label"] for flag in flags],
+        "thumbnail": candidate.get("thumbnail") or None,
+    }
 
 
 # --------------------------------------------------------------------------
@@ -1219,6 +2006,7 @@ def _evaluate_temporal(intent: Intent, title: str, description: str, add) -> tup
     desc_ranges = _ranges_in(description) if description else set()
     ok = True
     constrained = False
+    soft_year = intent.kind == "event" or intent.domain == "product_tech"
 
     if intent.years:
         constrained = True
@@ -1226,25 +2014,41 @@ def _evaluate_temporal(intent: Intent, title: str, description: str, add) -> tup
         expected_text = ", ".join(str(y) for y in expected)
         present = [y for y in expected if y in title_years]
         if len(present) == len(expected):
-            add("year_match", f"year {expected_text} in title", 0.8)
+            add("year_match", f"year {expected_text} in title", 0.6 if soft_year else 0.8)
         elif present:
             missing = [y for y in expected if y not in title_years]
-            add("year_partial", f"title has {', '.join(map(str, present))} but not {', '.join(map(str, missing))}", -1.0)
-            ok = False
+            add(
+                "year_partial",
+                f"title has {', '.join(map(str, present))} but not {', '.join(map(str, missing))}",
+                -0.25 if soft_year else -1.0,
+            )
+            if not soft_year:
+                ok = False
         else:
             other = sorted(y for y in title_years if y not in expected)
             if other:
                 add(
                     "year_mismatch",
                     f"year mismatch: title has {', '.join(map(str, other))}, expected {expected_text}",
-                    -3.5,
+                    -2.5 if soft_year else -3.5,
                 )
                 ok = False
             elif all(y in desc_years for y in expected):
-                add("year_in_description", f"expected year {expected_text} only in description", 0.35)
+                add(
+                    "year_in_description",
+                    f"expected year {expected_text} only in description",
+                    0.4 if soft_year else 0.35,
+                )
             else:
-                add("year_unverified", f"expected year {expected_text} not shown in title", -0.8)
-                ok = False
+                the_year = expected_text
+                add(
+                    "year_unverified",
+                    f"expected year {the_year} not shown in title"
+                    + (" (soft for news/event or product queries; check description and deep evidence)" if soft_year else ""),
+                    0.0 if soft_year else -0.8,
+                )
+                if not soft_year:
+                    ok = False
 
     if intent.seasons:
         constrained = True
@@ -1319,6 +2123,8 @@ def _evaluate_subject(
     total = len(subject_tokens)
     if total == 0:
         return {"evidence": True, "coverage": 1.0, "missing": False}
+    kind = getattr(intent, "kind", "entity") or "entity"
+    subject_label = intent.core_subject or intent.subject
 
     subject_s = _sing_seq(subject_tokens)
     title_set = set(title_sing)
@@ -1418,11 +2224,11 @@ def _evaluate_subject(
     evidence = True
     if title_coverage >= 0.999:
         if title_exact and temporal_ok and not partial_alias_tokens:
-            add("subject_exact", f"title contains exact subject phrase '{intent.subject}'", 2.4)
+            add("subject_exact", f"title contains exact subject phrase '{subject_label}'", 2.4)
         elif alias_hits and not partial_alias_tokens:
-            add("subject_alias", f"title matches '{intent.subject}' via alias '{alias_hits[0]}'", 2.0)
+            add("subject_alias", f"title matches '{subject_label}' via alias '{alias_hits[0]}'", 2.0)
         else:
-            label = f"title mentions all subject terms ('{intent.subject}')"
+            label = f"title mentions all subject terms ('{subject_label}')"
             if sport_matched:
                 label += " via sport code"
             add("subject_full", label, 1.9)
@@ -1432,12 +2238,17 @@ def _evaluate_subject(
     if title_coverage > 0:
         matched_terms = [subject_tokens[i] for i in range(total) if covered[i]]
         missing_terms = [subject_tokens[i] for i in range(total) if not covered[i] and i not in partial_alias_tokens]
-        weight = -(1.2 + 2.0 * (1.0 - title_coverage))
+        if kind == "generic":
+            weight = -(0.5 + 1.2 * (1.0 - title_coverage))
+        elif kind == "event":
+            weight = -(0.5 + 1.0 * (1.0 - title_coverage))
+        else:
+            weight = -(1.2 + 2.0 * (1.0 - title_coverage))
         detail = f"title mentions {len(matched_terms)} of {total} subject terms"
         if missing_terms:
             detail += f"; missing {', '.join(missing_terms)}"
         add("subject_partial", detail, weight)
-        if total >= 2 and matched_count == 1 and not lookalike_label and not alias_hits:
+        if kind == "entity" and total >= 2 and matched_count == 1 and not lookalike_label and not alias_hits:
             only = matched_terms[0] if matched_terms else "one term"
             if all(tok.isalpha() for tok in subject_tokens):
                 add(
@@ -1465,13 +2276,96 @@ def _evaluate_subject(
         add("subject_in_description", "subject appears in the description, not the title", 0.8)
     elif max(channel_cov, desc_cov) > 0:
         cov = 0.5 * max(channel_cov, desc_cov)
-        add("subject_partial", "subject only partly appears in the channel or description, not the title", -(1.2 + 2.0 * (1.0 - cov)))
+        if kind == "event":
+            weight = -(0.4 + 0.8 * (1.0 - cov))
+        elif kind == "generic":
+            weight = -(0.3 + 0.8 * (1.0 - cov))
+        else:
+            weight = -(1.2 + 2.0 * (1.0 - cov))
+        add("subject_partial", "subject only partly appears in the channel or description, not the title", weight)
         if len(intent.matchup_sides) == 2:
             _matchup_signals(intent, title_sing, channel_sing, add)
     else:
-        add("subject_missing", f"title, channel and description never mention '{intent.subject}'", -6.0)
+        add("subject_missing", f"title, channel and description never mention '{subject_label}'", -6.0)
         evidence = False
     return {"evidence": evidence, "coverage": 0.0, "missing": not evidence}
+
+
+def _evaluate_soft_terms(
+    intent: Intent,
+    title_sing: list[str],
+    channel_sing: list[str],
+    desc_sing: list[str],
+    add,
+) -> None:
+    """Score event/issue and month/date terms softly (bonus, never a hard gate)."""
+    if intent.kind != "event":
+        return
+    soft_tokens = list(intent.soft_tokens)
+    if soft_tokens:
+        matched_groups: dict[str, tuple[str, str]] = {}
+        for tok in soft_tokens:
+            tok_s = _singular(tok)
+            groups = EVENT_TOKEN_GROUPS.get(tok_s)
+            if groups:
+                for group in groups:
+                    if group in matched_groups:
+                        continue
+                    candidates = EVENT_GROUP_SEQUENCES.get(group) or [[tok_s]]
+                    for seq in candidates:
+                        for where, hay in (("title", title_sing), ("channel", channel_sing), ("description", desc_sing)):
+                            if hay and _seq_in(seq, hay):
+                                matched_groups[group] = (" ".join(seq), where)
+                                break
+                        if group in matched_groups:
+                            break
+            else:
+                group = tok_s
+                if group in matched_groups:
+                    continue
+                for where, hay in (("title", title_sing), ("channel", channel_sing), ("description", desc_sing)):
+                    if hay and _seq_in([tok_s], hay):
+                        matched_groups[group] = (tok, where)
+                        break
+        if not matched_groups:
+            add(
+                "event_terms_missing",
+                "event/issue terms (" + ", ".join(soft_tokens) + ") not found in title, channel or description (soft relevance signal)",
+                -0.35,
+            )
+        else:
+            ordered = list(matched_groups.items())
+            total_weight = 0.0
+            for index, (group, (phrase, where)) in enumerate(ordered):
+                base = 0.45 if index == 0 else 0.25
+                weight = base if where == "title" else round(base * 0.5, 2)
+                weight = min(weight, max(0.0, 0.95 - total_weight))
+                if weight <= 0:
+                    continue
+                total_weight += weight
+                add(
+                    "event_term_match",
+                    f"event/issue term match for '{group.replace('_', ' ')}' via '{phrase}' in {where}",
+                    round(weight, 2),
+                )
+    if intent.date_tokens:
+        matched_months: list[str] = []
+        for tok in intent.date_tokens:
+            key = _singular(tok) if _singular(tok) in _MONTH_ALIASES else tok
+            aliases = _MONTH_ALIASES.get(key, [key])
+            seqs = [_sing_phrase(alias) or [alias] for alias in aliases]
+            for where, hay in (("title", title_sing), ("channel", channel_sing), ("description", desc_sing)):
+                if hay and any(_seq_in(seq, hay) for seq in seqs):
+                    matched_months.append(tok)
+                    break
+        if matched_months:
+            add("date_match", f"month/date term in metadata: {', '.join(dict.fromkeys(matched_months))}", 0.3)
+        else:
+            add(
+                "date_unverified",
+                "month/date term not shown in title, channel or description (soft for news/event requests)",
+                0.0,
+            )
 
 
 def _matchup_signals(intent: Intent, title_sing: list[str], channel_sing: list[str], add) -> None:
@@ -1637,6 +2531,8 @@ def verify_candidate(candidate: dict, intent: Intent) -> dict:
         intent, candidate, title_tokens, title_sing, channel_sing, desc_sing,
         candidate_codes, temporal_ok, add,
     )
+    if subject_state["evidence"]:
+        _evaluate_soft_terms(intent, title_sing, channel_sing, desc_sing, add)
 
     # --- Angle ------------------------------------------------------------
     if subject_state["evidence"]:
@@ -1645,19 +2541,79 @@ def verify_candidate(candidate: dict, intent: Intent) -> dict:
     # --- Duration, shorts, compilations -----------------------------------
     _evaluate_duration(intent, candidate, title_raw, title_tokens, url, add)
 
+    # --- Resolution and title-quality signals ------------------------------
+    quality = quality_info(candidate, intent)
+    resolution = quality["resolution"]
+    height = resolution.get("height")
+    if height:
+        label = resolution.get("label") or f"{height}p"
+        if height >= 2160:
+            add("resolution_uhd", f"resolution: {label} (4K/UHD)", 0.5)
+        elif height >= 1440:
+            add("resolution_1440p", f"resolution: {label}", 0.4)
+        elif height >= 1080:
+            add("resolution_1080p", f"resolution: {label} (1080p+)", 0.3)
+        elif height >= 720:
+            add("resolution_720p", f"resolution: {label}", 0.0)
+        else:
+            add("low_resolution", f"low resolution: {label} (<720p)", -0.7)
+    if resolution.get("misleading_claim"):
+        shown = resolution.get("label") or f"{height}p"
+        add(
+            "misleading_resolution",
+            f"title claims {resolution.get('claimed')} but metadata reports {shown}",
+            -0.7,
+        )
+    remaining_flag_penalty = 2.0
+    for flag in quality["flag_details"]:
+        if flag["code"] == "misleading_resolution":
+            continue
+        if remaining_flag_penalty <= 0:
+            break
+        weight = -min(1.0, remaining_flag_penalty)
+        remaining_flag_penalty = max(0.0, remaining_flag_penalty - 1.0)
+        add(
+            "low_value_title",
+            f"low-value title flag ({flag['code']}): {flag['label']} — '{_snippet(flag.get('matched'), 40)}'; "
+            "not raw footage, check frames before use",
+            weight,
+        )
+
     # --- Official / verified / fan ----------------------------------------
     verified = bool(candidate.get("verified"))
     channel_fan = any(tok in _FAN_CHANNEL_TOKENS for tok in channel_sing)
     title_fan = _title_fan_marker(title_tokens)
     official_name = None if channel_fan else _official_channel_name(channel_raw, intent, _sing_seq(intent.subject_tokens))
     if verified:
-        add("verified_channel", f"verified channel: {_snippet(channel_raw, 50)}", 0.9)
+        verified_weight = 1.0 if (intent.kind == "event" or intent.domain == "news") else 0.9
+        add("verified_channel", f"verified channel: {_snippet(channel_raw, 50)}", verified_weight)
     if official_name:
         weight = 0.4 if verified else 0.8
         detail = f"official channel match: {official_name}"
         if channel_raw and _snippet(channel_raw, 50).lower() != official_name.lower():
             detail += f" (channel '{_snippet(channel_raw, 50)}')"
         add("official_channel", detail, weight)
+    if intent.kind == "event" or intent.domain == "news":
+        agency = _match_news_agency(channel_raw)
+        if agency:
+            add(
+                "news_agency_channel",
+                f"known news agency/outlet channel: {agency}"
+                + (" (verified)" if verified else " (not marked verified by yt-dlp)"),
+                0.5 if verified else 0.3,
+            )
+    if intent.domain == "product_tech":
+        if not official_name and not channel_fan:
+            brand = _brand_channel_name(channel_raw)
+            if brand:
+                add("official_brand_channel", f"official company/brand channel: {brand}", 1.6)
+            elif _channel_looks_like_news(channel_raw):
+                add(
+                    "third_party_news_channel",
+                    f"third-party news/blog channel '{_snippet(channel_raw, 50)}'; "
+                    "prefer official company/brand channel for product/tech footage",
+                    -0.5,
+                )
     if channel_fan or title_fan:
         if not (verified and official_name):
             if channel_fan:
@@ -1754,6 +2710,186 @@ def default_cache_dir() -> Path:
     xdg = os.environ.get("XDG_CACHE_HOME")
     base = Path(xdg).expanduser() if xdg else Path.home() / ".cache"
     return base / "source-anything" / "verify"
+
+
+def _parse_resolution_from_info(info: dict) -> tuple[Optional[int], Optional[int], Optional[str], Optional[float]]:
+    width = _positive_int(info.get("width"))
+    height = _positive_int(info.get("height"))
+    thumbnails: list[str] = []
+    raw_thumb = info.get("thumbnail")
+    if isinstance(raw_thumb, str) and raw_thumb.strip():
+        thumbnails.append(raw_thumb.strip())
+    for item in info.get("thumbnails") or []:
+        if isinstance(item, dict):
+            url = item.get("url")
+            if isinstance(url, str) and url.strip() and url.strip() not in thumbnails:
+                thumbnails.append(url.strip())
+    best_format: Optional[tuple[int, Optional[int], Optional[float]]] = None
+    for fmt in info.get("formats") or []:
+        if not isinstance(fmt, dict):
+            continue
+        if str(fmt.get("vcodec") or "").lower() == "none":
+            continue
+        fmt_height = _positive_int(fmt.get("height"))
+        if not fmt_height:
+            continue
+        fmt_width = _positive_int(fmt.get("width"))
+        fmt_bitrate = None
+        for key in ("tbr", "vbr", "abr"):
+            value = _to_float(fmt.get(key))
+            if value and value > 0:
+                fmt_bitrate = round(value, 1)
+                break
+        if best_format is None or fmt_height > best_format[0]:
+            best_format = (fmt_height, fmt_width, fmt_bitrate)
+    bitrate = None
+    for key in ("tbr", "vbr", "abr"):
+        value = _to_float(info.get(key))
+        if value and value > 0:
+            bitrate = round(value, 1)
+            break
+    if best_format and (height is None or best_format[0] > height):
+        height = best_format[0]
+        width = best_format[1]
+        if bitrate is None:
+            bitrate = best_format[2]
+    return width, height, (thumbnails[-1] if thumbnails else None), bitrate
+
+
+def probe_video_resolution(
+    target: Any,
+    ytdlp: Optional[str] = None,
+    *,
+    timeout: int = 20,
+    cache_dir: Optional[Any] = None,
+) -> dict:
+    """Bounded metadata-only resolution probe for one candidate.
+
+    Runs ``yt-dlp --skip-download --dump-json`` (never downloads the media),
+    reads width/height (and a thumbnail URL for optional manual inspection),
+    caches successes per video id and returns ``{"ok", "width", "height",
+    "thumbnail", "cached", "error"}``. Failures never raise.
+    """
+    base: dict = {
+        "ok": False,
+        "width": None,
+        "height": None,
+        "thumbnail": None,
+        "bitrate_kbps": None,
+        "description": None,
+        "resolution_source": "yt-dlp metadata probe",
+        "cached": False,
+        "error": None,
+    }
+    raw_target = str(target or "").strip()
+    if not raw_target:
+        base["error"] = "missing candidate URL"
+        return base
+    video_id = extract_youtube_id(raw_target)
+    if video_id:
+        url = f"https://www.youtube.com/watch?v={video_id}"
+        cache_key = video_id
+    else:
+        url = raw_target
+        cache_key = hashlib.sha1(raw_target.encode("utf-8")).hexdigest()[:16]
+    cache_root = Path(cache_dir).expanduser() if cache_dir else default_cache_dir()
+    cache_file = cache_root / f"probe-{cache_key}.json"
+    try:
+        payload = json.loads(cache_file.read_text(encoding="utf-8"))
+        evidence = payload.get("evidence") if isinstance(payload, dict) else None
+        if (
+            isinstance(payload, dict)
+            and payload.get("version") == PROBE_CACHE_VERSION
+            and isinstance(evidence, dict)
+            and evidence.get("ok")
+        ):
+            restored = dict(base)
+            for key in ("width", "height", "thumbnail", "bitrate_kbps", "description", "resolution_source"):
+                if key in evidence:
+                    restored[key] = evidence.get(key)
+            restored["ok"] = True
+            restored["cached"] = True
+            return restored
+    except (OSError, ValueError):
+        pass
+    if not ytdlp:
+        base["error"] = "yt-dlp is not available"
+        return base
+    command = [
+        ytdlp,
+        "--skip-download",
+        "--no-playlist",
+        "--no-warnings",
+        "--dump-json",
+        "--",
+        url,
+    ]
+    try:
+        proc = subprocess.run(
+            command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        base["error"] = f"yt-dlp metadata probe timed out after {timeout}s"
+        return base
+    except FileNotFoundError:
+        base["error"] = "yt-dlp executable not found"
+        return base
+    except Exception as exc:  # noqa: BLE001
+        base["error"] = str(exc)[:200]
+        return base
+    info: Optional[dict] = None
+    for line in (proc.stdout or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            info = parsed
+    if info is None:
+        detail = _last_error_line(proc.stderr) or f"yt-dlp exited with code {proc.returncode}"
+        base["error"] = detail[:240]
+        return base
+    width, height, thumbnail, bitrate_kbps = _parse_resolution_from_info(info)
+    description = _snippet(info.get("description"), 1200) or None
+    result = dict(base)
+    result.update({
+        "ok": True,
+        "width": width,
+        "height": height,
+        "thumbnail": thumbnail,
+        "bitrate_kbps": bitrate_kbps,
+        "description": description,
+        "resolution_source": "yt-dlp metadata probe",
+    })
+    evidence = {
+        "ok": True,
+        "width": width,
+        "height": height,
+        "thumbnail": thumbnail,
+        "bitrate_kbps": bitrate_kbps,
+        "description": description,
+        "resolution_source": "yt-dlp metadata probe",
+        "fetched_at": _utc_now(),
+    }
+    try:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"version": PROBE_CACHE_VERSION, "key": cache_key, "evidence": evidence}
+        fd, tmp_name = tempfile.mkstemp(prefix=".probe-", suffix=".tmp", dir=str(cache_file.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False)
+            os.replace(tmp_name, cache_file)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return result
 
 
 def _parse_vtt_timestamp(value: str) -> Optional[float]:
@@ -2217,8 +3353,11 @@ def query_terms_for_intent(intent: Intent) -> list[str]:
     """Terms deep mode searches for in chapters/subtitles for this angle."""
     if intent.angle_configured:
         terms = [intent.angle or ""] + list(intent.angle_query_terms)
+    elif intent.kind in ("event", "generic") and intent.core_subject:
+        terms = [intent.core_subject] + list(intent.soft_tokens) + [intent.subject]
     else:
-        terms = [intent.subject] + [" ".join(seq) for seq in intent.alias_phrases]
+        terms = [intent.subject]
+    terms.extend(" ".join(seq) for seq in intent.alias_phrases)
     out: list[str] = []
     for term in terms:
         cleaned = re.sub(r"\s+", " ", str(term or "")).strip()
@@ -2230,9 +3369,15 @@ def query_terms_for_intent(intent: Intent) -> list[str]:
 def subject_terms_for_intent(intent: Intent) -> list[str]:
     """Terms that confirm the subject is mentioned in chapters/subtitles."""
     terms: list[str] = []
-    if intent.subject:
+    if intent.kind in ("event", "generic") and intent.core_subject:
+        terms.append(intent.core_subject)
+        if intent.subject and intent.subject != intent.core_subject:
+            terms.append(intent.subject)
+    elif intent.subject:
         terms.append(intent.subject)
     terms.extend(" ".join(seq) for seq in intent.alias_phrases)
+    if intent.kind == "event":
+        terms.extend(intent.soft_tokens)
     generic_skip = {"world", "final", "match", "season", "league", "cup", "highlight", "video"}
     for tok in intent.subject_tokens:
         if len(tok) >= 4 and tok.isalpha() and tok not in generic_skip and tok not in terms:
@@ -2302,11 +3447,13 @@ def apply_lookup(result: dict, intent: Intent, lookup: dict) -> dict:
             "weight": 0.25,
         })
     if intent.angle_configured and not matches:
-        delta -= 0.35
+        # Absence of angle terms in chapters/captions is not contradictory
+        # evidence (a correct trailer may have no chapters or captions): keep
+        # the confidence neutral and only note the finding.
         signals.append({
             "code": "deep_no_match",
-            "label": f"chapters/subtitles exist but never mention '{intent.angle}' terms",
-            "weight": -0.35,
+            "label": f"chapters/subtitles exist but never mention '{intent.angle}' terms (soft note, not a penalty)",
+            "weight": 0.0,
         })
     new_score = round(updated["score"] + delta, 3)
     updated["score"] = new_score

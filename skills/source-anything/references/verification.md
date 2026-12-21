@@ -2,7 +2,7 @@
 
 `sa.py find` used to rank YouTube candidates with title-keyword guesswork: subject tokens, view counts, duration and a verified-channel flag. That let wrong people, wrong seasons, wrong sport codes, fan edits and hour-long compilations climb the list.
 
-`scripts/verify.py` replaces that with an **evidence-based verification layer**. It parses what the request actually asks for, scores every candidate from 0 to 1, attaches human-readable signals and reasons, dedupes across angles, and (with `--deep`) checks chapters and captions for the finalists.
+`scripts/verify.py` replaces that with an **evidence-based verification layer**. It parses what the request actually asks for (classifying entity vs event/news vs generic-footage requests and product/tech topics), scores every candidate from 0 to 1, attaches human-readable signals and reasons, dedupes across angles, probes finalist resolution metadata-only, and (with `--deep`) checks chapters and captions for the finalists.
 
 **Responsibility:** verification is a sourcing aid, not clearance and not a gate. It records signals about identity fit from metadata; it never refuses, blocks or hides a candidate because confidence is low, and it makes no licence judgement. Low confidence means "check the frames and the source page before using this". The user decides licensing and is responsible for compliance — see [DISCLAIMER.md](../DISCLAIMER.md). No DRM, paywall, login or bot-challenge bypass is involved: deep mode only reads metadata and public subtitle tracks with `yt-dlp --skip-download`.
 
@@ -13,8 +13,10 @@
 | Field | Examples | Effect |
 |---|---|---|
 | Subject tokens | `Lewis Hamilton` → `lewis`, `hamilton`; `India vs Australia 2023 World Cup final` → `india`, `australia`, `world`, `cup`, `final` | Must appear in the title (or channel/description, at lower weight). Presentation noise (`best`, `top`, `shots`, `highlights`, `official`, `4k`, `season`, …) and years are removed first. |
-| Aliases | `F1` ↔ `Formula 1`/`Formula One`; `Lionel Messi` ↔ `Messi`, `Leo Messi`; `Premier League` ↔ `EPL`; `Man Utd` ↔ `Manchester United`; `Apollo 11` ↔ `Apollo XI`; `Cristiano Ronaldo` ↔ `Ronaldo`, `CR7`; `USA` ↔ `United States`; `Six Nations` ↔ `6 Nations` | An alias match counts as the subject but scores slightly below the exact phrase (and is labelled so you can still check identity). |
-| Years | `2023`, `1998` | Required in the title (or description at lower weight). A different year is a hard mismatch. |
+| Request kind / domain | `Tel Aviv protests December 2026` → `kind: event`, `domain: news`; `rainy city street b-roll` → `kind: generic`; `humanoid robots 2026` → `kind: entity`, `domain: product_tech`; `Lewis Hamilton` → `kind: entity` | News/event requests strip event/issue words and month names out of the hard subject into `soft_tokens`/`date_tokens`; generic requests treat presentation markers (`b-roll`, `aerial`, `timelapse`, …) as soft and relax partial-match penalties; product/tech requests use brand-channel and third-party-news signals. |
+| Aliases and variants | `F1` ↔ `Formula 1`/`Formula One`; `Lionel Messi` ↔ `Messi`, `Leo Messi`; `Premier League` ↔ `EPL`; `Man Utd` ↔ `Manchester United`; `Apollo 11` ↔ `Apollo XI`; `Kerch Bridge` ↔ `Crimean Bridge`; `France` ↔ `French`, `Israel` ↔ `Israeli`, `rainy` ↔ `rain`; USA/UK/UAE/NZ and country demonyms | An alias/demonym match counts as the subject but scores slightly below the exact phrase (and is labelled so you can still check identity). |
+| Soft event/date terms | `Kerch Bridge strike December 2026` → core `kerch bridge`, soft `strike`, date `december`, year `2026`; `France cost-of-living protests December 2026` → core `france`, soft `cost`, `living`, `protests`; `Tel Aviv clashes` matches the protest group via `clashes`/`protest`/`rally`/`unrest` | Event/issue terms (strike/attack, protest/clashes, conflict, election, disaster, cost-of-living, summit, legal, launch, casualty, aid, news) score as soft matches with synonyms and a small missing-term note, never as required tokens. Month names are soft date terms. `--words` tokens never become soft. |
+| Years | `2023`, `1998`; event/product-tech requests with `2026` | Required in the title (or description at lower weight). A different year is a mismatch. For event/news and product/tech requests a year absent from title/description gets weight `0.0` (soft note) and a year in the description gets a small bonus, so relevant clips without the year in the title are not buried. |
 | Seasons | `2023-24`, `2023/24`, `2023-2024`; `season 5`, `season two` | Range or numbered season must match. A different range/season is a hard mismatch. |
 | Model numbers | `Pixel 10`, `Apollo 11`, `Top 10` | Required number; a sibling number in the same context (`Pixel 9`, `Apollo 13`, `Formula 2`) is flagged as a lookalike. |
 | Matchups | `India vs Australia …`, `Hamilton vs Verstappen` | Both sides must appear. Only one side plus another opponent is flagged `wrong_matchup`. |
@@ -32,7 +34,23 @@ python3 skills/source-anything/scripts/sa.py find "football" --pack football --w
 python3 skills/source-anything/scripts/sa.py find "Lewis Hamilton's best shots" --pack motorsport --per-angle 2
 ```
 
-`--words` is parsed into the intent only; the YouTube query stays `subject + angle`.
+`--words` is parsed into the intent only; the YouTube query stays `subject + angle`. **Explicit `--words` constraints stay hard:** `--words "protests, not gaza"` requires `protests` in the title even though `protests` is a soft event word inside the subject, and keeps exclusions/years strict.
+
+## Resolution, quality flags and auto-download gates
+
+Candidates are never hidden and confidence never blocks a listing. Auto-selection by `find --download N` is gated by three additional, documented rules; explicit `sa.py download URL` remains allowed for any listed candidate.
+
+| Flag / rule | Default | Behaviour |
+|---|---|---|
+| `--min-confidence X` | `0.60` | Candidates with `confidence < X` stay listed with `auto_download.eligible: false` and a reason, but `--download` skips them. `0` disables the floor. |
+| `--min-height P` | `1080` | Candidates whose probed source height is below `P` stay listed but are skipped by `--download`. `0` disables the gate. Unknown resolution is **not** silently treated as low-res: it passes with an `auto-download note: resolution unknown; --min-height could not be verified`. |
+| Low-value title/channel flags | always flagged | Titles/channels matching commentary, reaction, explainer/“explained”, infographic/vector, static-card/slideshow, blurred/copyright-card or end-card/“Like & Share”/“Stay Tuned” wording are penalised (`low_value_title`, max `−2.0`) and skipped by `--download`. For event/news requests, metadata descriptions starting with first-person commentary wording (`in this video…`, `I break down…`, `welcome back to…`) also add the `commentary` flag. They remain listed and explicitly downloadable after checking frames. A flag is skipped when the user explicitly asked for that concept (e.g. subject contains `explained`). |
+
+**Resolution probe (metadata only).** Flat `yt-search` entries carry no width/height, so after finalists are selected `find` runs a bounded `yt-dlp --skip-download --no-playlist --no-warnings --dump-json -- URL` probe for finalists lacking resolution (20 s timeout each, at most 24 per run, six workers, success cached per video id in `<cache>/verify/probe-<id>.json`). It never downloads media. Width/height come from `width`/`height` or the largest non-audio `formats[]` entry; optional bitrate (`tbr`/`vbr`), a bounded description (used for soft year/description checks) and a `thumbnail` URL are attached for manual/agent inspection (Source Anything does not inspect pixels). Candidates are re-verified with the measured metadata and re-sorted within each angle:
+
+- `quality.resolution` exposes `width`, `height`, `label` (e.g. `1920x1080`), `height_label`, optional `bitrate_kbps` (from yt-dlp `tbr`/`vbr` metadata when available), `source` (`yt-dlp metadata probe`, `search metadata` or `unavailable`), `reason` (e.g. `yt-dlp metadata probe reported 1920x1080`, or why it is unknown), `claimed` (from title tokens like `4K`/`1080p`) and `misleading_claim`.
+- `quality.flags` lists low-value flags and `misleading_resolution` when the title claims `4K`/`1080p`/etc. but measured height is lower (`−0.7` signal). Resolution signals add small quality weighting: `resolution_uhd` +0.5, `resolution_1440p` +0.4, `resolution_1080p` +0.3, `resolution_720p` 0.0, `low_resolution` −0.7; unknown resolution adds no signal (neutral).
+- `auto_download` on each candidate records `eligible`, `reasons`, `notes` and the thresholds used. Skipped auto-downloads are recorded in JSON `download_skips[]` (source, angle, url, title, confidence, height, flags, reasons) and rendered under `### Auto-download skips` in Markdown, so you can see exactly why a clip was not fetched.
 
 ## Signals and weights
 
@@ -47,19 +65,22 @@ Each candidate gets `confidence` (0..1), `score` (the additive sum below, kept f
 | `subject_full` | +1.9 | Title mentions every subject term, not necessarily as one phrase. |
 | `subject_in_channel` | +1.5 | Subject appears in the channel name instead of the title (e.g. official channel upload). |
 | `subject_in_description` | +0.8 | Subject appears in the description only. |
-| `subject_partial` | −1.2 to −3.2 | Only some subject terms appear; larger penalty for lower coverage. |
-| `generic_name_only` | −1.6 | Multi-term subject where only one name term matches (`Hamilton` alone for `Lewis Hamilton`, `Lewis` alone for `Lewis Capaldi`). |
+| `subject_partial` | −0.5 to −2.2 (event −0.5 to −1.5; generic −0.5 to −1.7; entity −1.2 to −3.2) | Only some subject terms appear; event/generic requests use gentler penalties. |
+| `generic_name_only` | −1.6 | Multi-term **entity** subject where only one name term matches (`Hamilton` alone for `Lewis Hamilton`, `Lewis` alone for `Lewis Capaldi`). |
 | `subject_missing` | −6.0 | Title, channel and description never mention the subject. |
 | `number_match` / `lookalike_number` | +0.4 / −1.8 | Required model/top-N number present, or a lookalike (`Pixel 9`, `Apollo 13`, `Formula E`). |
 | `matchup_match` / `wrong_matchup` | +0.5 / −2.8 | Both sides of a `vs` matchup appear, or only one does. |
+| `event_term_match` | +0.45 first group, +0.25 each extra (title; half in channel/description, cap +0.95) | Soft event/issue term or synonym matches (`protests` ↔ `clashes`/`rally`, `strike` ↔ `attack`/`damage`, `cost of living` ↔ `inflation`/`prices`). |
+| `event_terms_missing` | −0.35 | Event request has soft event/issue terms but none appear in title/channel/description (mild relevance signal, never a hard gate). |
+| `date_match` / `date_unverified` | +0.3 / 0 | Month/date term appears in metadata / does not appear (soft note, no penalty). |
 
 **Time, sport, gender, exclusions**
 
 | Code | Weight | Meaning |
 |---|---|---|
-| `year_match` / `year_in_description` | +0.8 / +0.35 | Required year in title / description. |
-| `year_partial` / `year_unverified` | −1.0 / −0.8 | Some required years missing / year not shown. |
-| `year_mismatch` | −3.5 | Title shows a different year. |
+| `year_match` / `year_in_description` | +0.8 / +0.35 (+0.6 / +0.4 for event/news and product/tech) | Required year in title / description. |
+| `year_partial` / `year_unverified` | −1.0 / −0.8; event/news and product/tech: −0.25 / **0.0** | Some required years missing / year not shown. Soft requests get a neutral/gentle `year_unverified` so clips without the year in the title are not buried; deep lookup can still confirm it. |
+| `year_mismatch` | −3.5 (−2.5 for event/news and product/tech) | Title shows a different year. |
 | `season_match` / `season_in_description` | +0.8 / +0.35 | Required season range in title / description. |
 | `season_partial` / `season_unverified` | −1.2 / −0.9 | Only one year of the range, or no season shown. |
 | `season_mismatch` | −3.5 | Title shows another season range or year. |
@@ -81,8 +102,14 @@ Each candidate gets `confidence` (0..1), `score` (the additive sum below, kept f
 | `duration_long` | −0.8 to −2.4 | Longer than the acceptable band. |
 | `compilation_too_long` / `compilation_title` | −1.6 / −0.8 | Hour-long "best moments" compilations for a shots/clip request, or compilation phrasing. |
 | `shorts_penalty` | −1.4 | Vertical short-form clip when not requested. |
-| `verified_channel` | +0.9 | yt-dlp reports the channel as verified. |
-| `official_channel` | +0.8 (+0.4 if already verified) | Channel matches the subject's own name, a known official alias (Formula 1, ICC, BCCI, FIFA, UEFA, Premier League, NBA, NFL, NASA, …) or an official channel for the expected sport. |
+| `verified_channel` | +0.9 (+1.0 for event/news requests) | yt-dlp reports the channel as verified. |
+| `official_channel` | +0.8 (+0.4 if already verified) | Channel matches the subject's own name, a known official alias (Formula 1, ICC, BCCI, FIFA, UEFA, Premier League, NBA, NFL, NASA, Tesla, Figure, UBTECH, Xiaomi, …) or an official channel for the expected sport. |
+| `news_agency_channel` | +0.5 verified / +0.3 unverified | Event/news channel matches a known news agency/outlet (Reuters, AP, AFP, BBC News, CNN, Al Jazeera, France 24, DW, Sky News, Times of Israel, etc.). |
+| `official_brand_channel` | +1.6 | Product/tech topic whose channel exactly matches a known official company/brand channel (Figure, Tesla, UBTECH, Boston Dynamics, Unitree, Xiaomi, OpenAI, Samsung, …), even when the subject is a topic (`humanoid robots`) rather than the brand. |
+| `third_party_news_channel` | −0.5 | Product/tech request where the channel looks like a third-party news/blog/outlet (TechCrunch, SCMP, …) rather than the official company/brand source. |
+| `low_value_title` | −1.0 each, cumulative cap −2.0 | Title/channel flags: commentary, reaction, explainer/“explained”, infographic/vector, static-card/slideshow, blurred/copyright-card, end-card/“Like & Share”/“Stay Tuned”. |
+| `resolution_uhd` / `resolution_1440p` / `resolution_1080p` / `resolution_720p` / `low_resolution` | +0.5 / +0.4 / +0.3 / 0.0 / −0.7 | Measured source height from metadata probe or candidate fields; unknown resolution adds nothing. |
+| `misleading_resolution` | −0.7 | Title claims `4K`/`1080p`/`720p` etc. but measured height is lower (e.g. “4K” delivering 720p). |
 | `fan_upload` | −1.6 | Fan/edit/reupload/tribute/no-copyright markers in the channel or title (on a non-official channel). |
 
 **Deep mode**
@@ -93,8 +120,10 @@ Each candidate gets `confidence` (0..1), `score` (the additive sum below, kept f
 | `deep_transcript_match` | +0.35 | Captions contain the angle terms; the label includes the cue timestamp. |
 | `deep_subject_mention` | +0.25 | Subject is mentioned in a chapter title or caption cue. |
 | `deep_year_confirmed` | +0.25 | A required year/season appears in metadata, chapters or captions when the title lacked it. |
-| `deep_no_match` | −0.35 | Chapters/subtitles exist but never mention the angle terms. |
+| `deep_no_match` | 0 | Chapters/subtitles exist but never mention the angle terms. Absence is not contradictory evidence, so confidence stays neutral (soft note only). |
 | `deep_no_data` / `deep_unavailable` | 0 | No chapters/subtitles, or the lookup failed/timed out. Confidence is left unchanged. |
+
+Missing or unavailable evidence never lowers confidence; only positive matches add evidence. An actual factual contradiction (wrong year, wrong sport code, lookalike number, excluded term, etc.) still comes from the metadata signals above and can cap confidence.
 
 ## Confidence
 
@@ -137,10 +166,27 @@ JSON candidates keep the old fields and add verification:
   "url": "https://www.youtube.com/watch?v=AI3JzYCL3K0",
   "score": 6.0,
   "confidence": 0.958,
+  "width": 1920,
+  "height": 1080,
+  "resolution": "1920x1080",
+  "resolution_source": "yt-dlp metadata probe",
   "signals": [
     {"code": "subject_exact", "label": "title contains exact subject phrase 'lewis hamilton'", "weight": 2.4},
     {"code": "angle_match", "label": "angle match: 'pole lap'", "weight": 1.2}
   ],
+  "quality": {
+    "resolution": {
+      "width": 1920, "height": 1080, "label": "1920x1080", "height_label": "1080p",
+      "bitrate_kbps": 4500.0,
+      "source": "yt-dlp metadata probe",
+      "reason": "yt-dlp metadata probe reported 1920x1080",
+      "claimed": null, "claimed_height": null, "misleading_claim": false
+    },
+    "flags": [], "flag_details": [], "flag_labels": [], "thumbnail": "https://i.ytimg.com/…"
+  },
+  "auto_download": {
+    "eligible": true, "reasons": [], "notes": [], "min_confidence": 0.6, "min_height": 1080
+  },
   "deep": {
     "status": "ok",
     "chapters": 3,
@@ -157,11 +203,11 @@ JSON candidates keep the old fields and add verification:
 }
 ```
 
-The payload also carries `verification`: `{"engine": "verify", "deep": bool, "deep_checked": N, "intent": {...}}` with the parsed subject tokens, aliases, years, seasons, exclusions, gender flags, sport codes, matchup sides and duration target.
+The payload also carries `verification`: `{"engine": "verify", "deep": bool, "deep_checked": N, "resolution_probes": N, "resolution_resolved": N, "resolution_probe_failures": N, "intent": {...}}` with the parsed subject tokens, kind/domain, core subject, soft/date tokens, aliases, years, seasons, exclusions, gender flags, sport codes, matchup sides and duration target. Top-level `download_skips` lists auto-download skips with reasons.
 
-Markdown output shows `confidence 0.96` on each candidate line, a compact `signals:` line (top five by weight) and, with `--deep`, a `moments:` line such as `1:12–1:55 [chapter] "Onboard pole lap"`. A `Verification focus:` line summarises parsed constraints (year, season, exclusions, sport, shots).
+Markdown output shows resolution and `confidence 0.96` on each candidate line, a compact `signals:` line (top five by weight), `quality flags:` and `auto-download: skipped (...)` lines when relevant, and with `--deep` a `moments:` line such as `1:12–1:55 [chapter] "Onboard pole lap"`. A `Verification focus:` line summarises parsed constraints (kind/domain, soft/date terms, year, season, exclusions, sport, shots). When `--download` skips candidates, an `### Auto-download skips` section lists title, confidence, height, flags and each reason.
 
-Downloads are unchanged: the top candidates per angle are still offered to `--download` in ranked order, and no candidate is blocked by confidence.
+Auto-download in `find --download N` skips candidates that fail `--min-confidence`, `--min-height`, or the low-value title/channel flags, then continues to the next eligible candidate per angle; skipped candidates remain in the list and in JSON. Explicit `sa.py download URL` is not affected by these gates.
 
 ## Deep mode (`--deep`)
 
@@ -210,17 +256,18 @@ Lower-level pieces are public too: `verify.fetch_video_evidence(target, ytdlp, .
 
 ## Limits
 
-- **No vision model, no frame or audio inspection.** Verification reads titles, channel names, descriptions, durations, verified flags, chapter titles and captions only. It cannot see whether the right person is on screen, whether the kit/sponsor/car is the right year, whether the clip is watermarked, letterboxed, vertical or low quality. The contact-sheet and source-page checks in [search-playbooks.md](search-playbooks.md) §8 still apply.
-- **Still heuristic.** Weights, thresholds, aliases, angle synonyms, sport markers and official-channel names are hand-tuned tables in `scripts/verify.py`, not a learned model. Niche nicknames, non-English titles, transliterations, rebrands and new competitions can be missed; add them to the tables and tests when you find a gap.
-- **Titles lie.** Clickbait, mislabelled reuploads, recaps covering several years, or a title mentioning a team only in passing can still score well or poorly. `year_unverified` and `women_required_missing` are soft because titles often omit context that descriptions or the footage itself confirm.
-- **Caption coverage is uneven.** Many videos (especially short sports clips) have no chapters or subtitles; deep mode then reports `no_data` and does not change confidence. Automatic captions are noisy, English-only by default (`--sub-langs` can be widened through the helper but not the CLI), can mishear names, and are truncated at the size/cue caps. `deep_no_match` is a mild signal because an onboard lap can be real without anyone saying "onboard".
+- **No vision model, no frame or audio inspection.** Verification reads titles, channel names, descriptions, durations, verified flags, format metadata, thumbnail URLs, chapter titles and captions only. A thumbnail URL may be exposed for manual/agent inspection, but Source Anything does not inspect pixels and never claims visual verification. It cannot see whether the right person is on screen, whether the kit/sponsor/car is the right year, whether the clip is watermarked, letterboxed, vertical or low quality. The contact-sheet and source-page checks in [search-playbooks.md](search-playbooks.md) §8 still apply.
+- **Still heuristic.** Weights, thresholds, aliases, demonyms, event-term groups, angle synonyms, sport markers, official-channel/news-agency/brand names and quality patterns are hand-tuned tables in `scripts/verify.py`, not a learned model. Niche nicknames, non-English titles, transliterations, rebrands and new competitions can be missed; add them to the tables and tests when you find a gap.
+- **Titles lie.** Clickbait, mislabelled reuploads, recaps covering several years, or a title mentioning a team only in passing can still score well or poorly. A static “BLURRED TO AVOID COPYRIGHT ISSUES” card with an ordinary title cannot be detected from metadata alone; `--min-confidence` and title flags reduce risk, and frames still need checking. `year_unverified` and `women_required_missing` are soft because titles often omit context that descriptions or the footage itself confirm.
+- **Resolution probing is expected metadata, not a decode.** The probe reports source height from yt-dlp metadata (cached per video id, bounded timeout/concurrency); a title can still claim 4K and deliver 720p (flagged `misleading_resolution`), an unknown resolution passes `--min-height` with a note, and download-time caps (`--max-height`) still decide the actual encoded file. Lower-resolution archive/history requests can pass `--min-height 480` (or download explicitly).
+- **Caption coverage is uneven.** Many videos (especially short sports clips and trailers) have no chapters or subtitles; deep mode then reports `no_data` and does not change confidence. Automatic captions are noisy, English-only by default (`--sub-langs` can be widened through the helper but not the CLI), can mishear names, and are truncated at the size/cue caps. `deep_no_match` is neutral because an onboard lap or trailer can be correct without anyone saying "onboard".
 - **Deep mode only checks finalists.** Candidates down the ranking are not checked; raising `--per-angle` checks more videos and takes longer. It only applies to YouTube ids.
-- **Official/fan classification is approximate.** The verified flag is strong evidence; the official-channel list covers common leagues, teams, drivers, federations and brands but not every broadcaster or team. Broadcasters are usually caught via the verified flag rather than `official_channel`; fan channels without obvious markers can pass as neutral.
-- **Confidence is not licence, quality or permission.** A 0.97 official clip is still © its owner; a 0.5 fan clip may be the only footage of the moment. Signals are recorded to inform your choice, never to gatekeep it. Licence signals live in [rights.md](rights.md).
+- **Official/fan and news classification is approximate.** The verified flag is strong evidence; the official-channel list covers common leagues, teams, drivers, federations, brands and news outlets but not every broadcaster or team. Broadcasters are usually caught via the verified flag rather than `official_channel`; fan channels without obvious markers can pass as neutral. Event classification is heuristic: ambiguous single words can be treated as subjects, and explicit `--words` constraints remain hard.
+- **Confidence is not licence, quality or permission.** A 0.97 official clip is still © its owner; a 0.5 fan clip may be the only footage of the moment. Signals are recorded to inform your choice; auto-download gates are selection preferences, never a licence-based gate or a restriction on explicit downloads. Licence signals live in [rights.md](rights.md).
 
 ## Tests
 
-`tests/test_verify.py` covers intent parsing, pure scoring cases (correct entity vs wrong person, lookalike names and model numbers, wrong year/season, wrong sport code, exclusions, gender, matchups, official vs fan uploads, shorts and compilations, angle synonyms), dedupe by id and normalised title, deep lookups against a fake `yt-dlp` script (manual/auto captions, missing chapters/subtitles, timeout, non-zero exits, caching, `--skip-download` flags) and mocked `find` integration including `--deep` re-ranking and Markdown/JSON output. Run everything with:
+`tests/test_verify.py` covers intent parsing (including entity/event/generic classification, soft event/date terms, demonyms and hard `--words`), pure scoring cases (correct entity vs wrong person, lookalike names and model numbers, wrong year/season, news/event calibration and verified news agencies, product/tech official brand channels, quality title flags and resolution/misleading-claim signals, wrong sport code, exclusions, gender, matchups, official vs fan uploads, shorts and compilations, angle synonyms), dedupe by id and normalised title, neutral deep no-match/no-data behavior, resolution probe caching/failures, deep lookups against a fake `yt-dlp` script (manual/auto captions, missing chapters/subtitles, timeout, non-zero exits, caching, `--skip-download` flags) and mocked `find` integration including resolution re-ranking, auto-download gates/skip reporting, `--deep` re-ranking and Markdown/JSON output. Run everything with:
 
 ```bash
 python3 -m unittest discover -s tests -v
