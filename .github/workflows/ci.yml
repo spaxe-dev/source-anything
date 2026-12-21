@@ -16,7 +16,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Pin Ubuntu: ubuntu-latest (26.04) does not offer a Python 3.9 runner build.
+        os: [ubuntu-24.04, macos-latest, windows-latest]
         python-version: ["3.9", "3.12", "3.14"]
     steps:
       - name: Check out repository

@@ -22,6 +22,8 @@ import embed  # noqa: E402
 import licensing  # noqa: E402
 import sa  # noqa: E402
 
+requires_posix_fake_ytdlp = unittest.skipIf(os.name == "nt", "fake yt-dlp script uses a POSIX shebang")
+
 CC_BY_4 = "https://creativecommons.org/licenses/by/4.0/"
 
 HTML_EXPLICIT_LINK = (
@@ -677,6 +679,7 @@ print(str(final))
         self.assertEqual(len(records), 1)
         return records[0]["entry"]
 
+    @requires_posix_fake_ytdlp
     def test_embedded_youtube_on_cc_page_does_not_inherit_page_license(self) -> None:
         for mode in ("standard", "none_youtube"):
             with self.subTest(mode=mode):
@@ -697,6 +700,7 @@ print(str(final))
                 self.assertIn("embedded", page_signal["reason"])
                 self.assertIn("not", page_signal["reason"].lower())
 
+    @requires_posix_fake_ytdlp
     def test_embedded_youtube_cc_metadata_keeps_page_signal_secondary(self) -> None:
         entry = self._download_yt_page("cc", "yt-cc")
         self.assertEqual(entry["license_spdx"], "CC-BY")
@@ -713,6 +717,7 @@ print(str(final))
             [("CC-BY", "platform-metadata", "yt-dlp"), ("CC-BY-4.0", "page-level", "link:rel=license")],
         )
 
+    @requires_posix_fake_ytdlp
     def test_non_youtube_iframe_without_metadata_keeps_page_signal_secondary(self) -> None:
         # A non-YouTube iframe whose yt-dlp metadata has no licence at all: the page-level
         # signal is recorded separately and never becomes the embedded video's licence.
@@ -785,6 +790,7 @@ print(str(final))
 
     # -- yt-dlp wrapper and open source ---------------------------------------
 
+    @requires_posix_fake_ytdlp
     def test_download_via_ytdlp_normalizes_cc_string(self) -> None:
         fake = self._fake_ytdlp()
         out = self.tmp / "ytdlp-out"
@@ -831,6 +837,7 @@ print(str(final))
 
     # -- manifest and CREDITS --------------------------------------------------
 
+    @requires_posix_fake_ytdlp
     def test_credits_renders_secondary_signals_and_keeps_legacy_entries(self) -> None:
         out = self.tmp / "credits-out"
         entry = self._download_yt_page("standard", "credits-yt")
