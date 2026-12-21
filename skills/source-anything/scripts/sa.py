@@ -710,12 +710,178 @@ def score_candidate(
     return verify.verify_candidate(entry, intent)["score"]
 
 
-def _apply_verification(entry: dict, result: dict) -> dict:
+def _apply_verification(entry: dict, result: dict, intent: Optional[verify.Intent] = None) -> dict:
     item = dict(entry)
     item["score"] = result["score"]
     item["confidence"] = result["confidence"]
     item["signals"] = result["signals"]
+    item["quality"] = verify.quality_info(item, intent)
+    item["auto_download"] = _auto_download_gate(item)
+
     return item
+
+
+def _auto_download_gate(
+    candidate: dict,
+    *,
+    min_confidence: float = verify.DEFAULT_MIN_CONFIDENCE,
+    min_height: int = verify.DEFAULT_MIN_HEIGHT,
+    max_duration: int = 0,
+) -> dict:
+    """Decide whether a candidate may be auto-selected by find --download.
+
+    Gates only auto-download in ``find``; candidates stay listed and explicit
+    ``sa.py download URL`` remains allowed.
+    """
+    reasons: list[str] = []
+    notes: list[str] = []
+    confidence = candidate.get("confidence")
+    if min_confidence and float(min_confidence) > 0:
+        if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
+            if float(confidence) < float(min_confidence):
+                reasons.append(f"confidence {float(confidence):.2f} below --min-confidence {float(min_confidence):.2f}")
+        else:
+            reasons.append(f"confidence unavailable below --min-confidence {float(min_confidence):.2f}")
+    quality = candidate.get("quality")
+    if not isinstance(quality, dict):
+        quality = verify.quality_info(candidate)
+    resolution = quality.get("resolution") or {}
+    height = resolution.get("height")
+    if min_height and int(min_height) > 0:
+        if isinstance(height, (int, float)) and not isinstance(height, bool) and height > 0:
+            if int(height) < int(min_height):
+                width = resolution.get("width")
+                label = resolution.get("label") or (
+                    f"{width}x{int(height)}" if width else f"{int(height)}p"
+                )
+                reasons.append(f"resolution {label} below --min-height {int(min_height)}p")
+        else:
+            notes.append("resolution unknown; --min-height could not be verified")
+    flags = quality.get("flags") or []
+    blocking = [flag for flag in flags if flag in verify.BLOCKING_QUALITY_FLAGS]
+    if blocking:
+        details: list[str] = []
+        for item in quality.get("flag_details") or []:
+            if isinstance(item, dict) and item.get("code") in blocking:
+                code = item.get("code")
+                matched = item.get("matched")
+                details.append(f"{code} ('{_one_line(matched, 32)}')" if matched else str(code))
+        if not details:
+            details = [str(flag) for flag in blocking]
+        reasons.append(
+            "low-value title/channel flag: " + ", ".join(details)
+            + "; check frames or fetch explicitly with `sa.py download URL`"
+        )
+    duration = candidate.get("duration")
+    if max_duration and isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration > max_duration:
+        reasons.append(f"duration {human_duration(duration)} exceeds --max-duration {max_duration}s")
+    return {
+        "allowed": not reasons,
+        "reasons": reasons,
+        "notes": notes,
+        "min_confidence": float(min_confidence),
+        "min_height": int(min_height),
+    }
+
+
+def _probe_finalist_resolutions(
+    angle_payloads: list[dict],
+    intents: dict[Optional[str], verify.Intent],
+    angles_effective: list[Optional[str]],
+    ytdlp: str,
+    *,
+    timeout: int = 20,
+    max_workers: int = 6,
+    max_probe: int = 24,
+) -> dict:
+    """Bounded metadata-only resolution probe for finalist candidates.
+
+    Flat YouTube search entries carry no width/height. For finalists that lack
+    resolution metadata, run one yt-dlp --skip-download --dump-json probe
+    (cached per video id), attach width/height/bitrate/description/thumbnail,
+    then re-verify so resolution and quality signals/ranking reflect metadata.
+    """
+    stats = {"probed": 0, "resolved": 0, "failed": 0, "cached": 0}
+    jobs: list[tuple[dict, dict, verify.Intent]] = []
+    for angle_obj, angle in zip(angle_payloads, angles_effective):
+        intent = intents[angle]
+        for candidate in angle_obj.get("candidates") or []:
+            if len(jobs) >= max_probe:
+                break
+            if verify.resolution_from_candidate(candidate).get("height") is not None:
+                continue
+            jobs.append((angle_obj, candidate, intent))
+    if not jobs or not ytdlp:
+        return stats
+    cache_dir = str(cache_root() / "verify")
+
+    def run(job: tuple[dict, dict, verify.Intent]) -> dict:
+        _angle_obj, candidate, _intent = job
+        try:
+            return verify.probe_video_resolution(
+                candidate.get("url") or candidate.get("id"),
+                ytdlp,
+                timeout=timeout,
+                cache_dir=cache_dir,
+            )
+        except Exception as exc:  # noqa: BLE001 - probes must never break find
+            return {"ok": False, "error": str(exc)[:200], "width": None, "height": None, "cached": False}
+
+    workers = max(1, min(max_workers, len(jobs)))
+    if workers == 1:
+        results = [run(job) for job in jobs]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(run, jobs))
+
+    for (_angle_obj, candidate, intent), probe in zip(jobs, results):
+        stats["probed"] += 1
+        if probe.get("cached"):
+            stats["cached"] += 1
+        width = probe.get("width")
+        height = probe.get("height")
+        if isinstance(width, int) and width > 0:
+            candidate["width"] = width
+        if isinstance(height, int) and height > 0:
+            candidate["height"] = height
+            width = candidate.get("width")
+            candidate["resolution"] = f"{width}x{height}" if width else f"{height}p"
+            candidate["resolution_source"] = probe.get("resolution_source") or "yt-dlp metadata probe"
+            candidate["resolution_error"] = None
+            stats["resolved"] += 1
+        else:
+            stats["failed"] += 1
+            candidate["resolution_error"] = _one_line(
+                probe.get("error") or "metadata probe reported no width/height", 160
+            )
+            if probe.get("ok"):
+                candidate["resolution_source"] = probe.get("resolution_source") or "yt-dlp metadata probe"
+        thumbnail = probe.get("thumbnail")
+        if isinstance(thumbnail, str) and thumbnail.strip():
+            candidate["thumbnail"] = thumbnail.strip()
+        bitrate = probe.get("bitrate_kbps")
+        if isinstance(bitrate, (int, float)) and not isinstance(bitrate, bool) and bitrate > 0:
+            candidate["bitrate_kbps"] = round(float(bitrate), 1)
+        description = probe.get("description")
+        if isinstance(description, str) and description.strip() and not candidate.get("description"):
+            candidate["description"] = description.strip()[:1200]
+        result = verify.verify_candidate(candidate, intent)
+        candidate["score"] = result["score"]
+        candidate["confidence"] = result["confidence"]
+        candidate["signals"] = result["signals"]
+        candidate["quality"] = verify.quality_info(candidate, intent)
+
+    for angle_obj in angle_payloads:
+        angle_obj["candidates"] = sorted(
+            angle_obj.get("candidates") or [],
+            key=lambda item: (
+                item.get("confidence") or 0.0,
+                item.get("score") or 0.0,
+                _entry_views(item),
+            ),
+            reverse=True,
+        )
+    return stats
 
 
 def rank_candidates(
@@ -744,7 +910,7 @@ def rank_candidates(
         if not keys or any(key in seen for key in keys):
             continue
         seen.update(keys)
-        selected.append(_apply_verification(entry, result))
+        selected.append(_apply_verification(entry, result, intent))
     return selected
 
 
@@ -781,7 +947,7 @@ def _rank_by_angles(
         if not keys or any(key in seen for key in keys):
             continue
         seen.update(keys)
-        chosen[angle].append(_apply_verification(entry, result))
+        chosen[angle].append(_apply_verification(entry, result, intents[angle]))
     payloads: list[dict] = []
     for angle in angles_effective:
         payloads.append(
@@ -2613,6 +2779,8 @@ def run_find(
     out_dir: Optional[str] = None,
     max_height: int = 1080,
     max_mb: int = 0,
+    min_confidence: float = verify.DEFAULT_MIN_CONFIDENCE,
+    min_height: int = verify.DEFAULT_MIN_HEIGHT,
     allow_install: bool = True,
     timeout: int = 900,
     transcode: Optional[str] = None,
@@ -2635,6 +2803,14 @@ def run_find(
     download_n = max(0, min(20, int(download_n)))
     download_open_n = max(0, min(20, int(download_open_n)))
     max_duration = max(0, int(max_duration or 0))
+    try:
+        min_confidence = max(0.0, min(1.0, float(min_confidence)))
+    except (TypeError, ValueError):
+        min_confidence = verify.DEFAULT_MIN_CONFIDENCE
+    try:
+        min_height = max(0, int(min_height))
+    except (TypeError, ValueError):
+        min_height = verify.DEFAULT_MIN_HEIGHT
     research_limit = max(1, min(50, int(research_limit)))
 
     errors: list[dict] = []
@@ -2716,6 +2892,11 @@ def run_find(
         shots=shots_intent,
         user_words=user_words,
     )
+    probe_stats = {"probed": 0, "resolved": 0, "failed": 0, "cached": 0}
+    if do_youtube and ytdlp:
+        probe_stats = _probe_finalist_resolutions(
+            angle_payloads, intents, angles_effective, ytdlp, timeout=20
+        )
     deep_checked = 0
     if deep:
         if do_youtube and ytdlp:
@@ -2729,6 +2910,24 @@ def run_find(
                 }
             )
 
+    # Annotate every finalist with auto-download eligibility and reasons
+    # (candidates are never hidden; gates only affect --download selection).
+    for angle_obj in angle_payloads:
+        for candidate in angle_obj.get("candidates") or []:
+            gate = _auto_download_gate(
+                candidate,
+                min_confidence=min_confidence,
+                min_height=min_height,
+                max_duration=max_duration,
+            )
+            candidate["auto_download"] = {
+                "eligible": gate["allowed"],
+                "reasons": gate["reasons"],
+                "notes": gate["notes"],
+                "min_confidence": min_confidence,
+                "min_height": min_height,
+            }
+
     base_intent = intents[angles_effective[0]].summary() if angles_effective else None
     payload: dict = {
         "subject": subject,
@@ -2741,10 +2940,14 @@ def run_find(
         "errors": errors,
         "downloads": [],
         "download_errors": [],
+        "download_skips": [],
         "verification": {
             "engine": "verify",
             "deep": bool(deep),
             "deep_checked": deep_checked,
+            "resolution_probes": probe_stats.get("probed", 0),
+            "resolution_resolved": probe_stats.get("resolved", 0),
+            "resolution_probe_failures": probe_stats.get("failed", 0),
             "intent": base_intent,
         },
     }
@@ -2771,6 +2974,7 @@ def run_find(
     manifest_entries: list[dict] = []
     download_log: list[dict] = []
     download_errors: list[dict] = []
+    download_skips: list[dict] = []
 
     if download_n > 0:
         if not do_youtube:
@@ -2786,12 +2990,34 @@ def run_find(
                     )
                     continue
                 skipped_long = 0
+                skipped_gate = 0
                 for candidate in angle_obj["candidates"]:
                     if obtained >= download_n:
                         break
-                    duration = candidate.get("duration")
-                    if max_duration and isinstance(duration, (int, float)) and duration > max_duration:
-                        skipped_long += 1
+                    gate = _auto_download_gate(
+                        candidate,
+                        min_confidence=min_confidence,
+                        min_height=min_height,
+                        max_duration=max_duration,
+                    )
+                    if not gate["allowed"]:
+                        skipped_gate += 1
+                        if any("exceeds --max-duration" in reason for reason in gate["reasons"]):
+                            skipped_long += 1
+                        quality = candidate.get("quality") or {}
+                        resolution = quality.get("resolution") or {}
+                        download_skips.append(
+                            {
+                                "source": "youtube",
+                                "angle": angle_obj["name"],
+                                "url": candidate.get("url"),
+                                "title": candidate.get("title"),
+                                "confidence": candidate.get("confidence"),
+                                "height": resolution.get("height"),
+                                "flags": list(quality.get("flags") or []),
+                                "reasons": list(gate["reasons"]),
+                            }
+                        )
                         continue
                     try:
                         record = download_via_ytdlp(
@@ -2825,6 +3051,14 @@ def run_find(
                             "source": "youtube",
                             "angle": angle_obj["name"],
                             "message": f"skipped {skipped_long} candidate(s) longer than --max-duration {max_duration}s",
+                        }
+                    )
+                if skipped_gate and obtained == 0:
+                    download_errors.append(
+                        {
+                            "source": "youtube",
+                            "angle": angle_obj["name"],
+                            "message": f"no candidates downloaded: {skipped_gate} skipped by auto-download gates (see download_skips)",
                         }
                     )
 
@@ -2926,6 +3160,7 @@ def run_find(
 
     payload["downloads"] = download_log
     payload["download_errors"] = download_errors
+    payload["download_skips"] = download_skips
     if manifest_entries:
         try:
             manifest_path, credits_path = write_manifest(target_dir, manifest_entries)
@@ -3218,6 +3453,17 @@ def _format_deep_moments(deep: dict) -> str:
 def _verification_focus(verification: dict) -> list[str]:
     intent = (verification or {}).get("intent") or {}
     focus: list[str] = []
+    kind = intent.get("kind")
+    if kind == "event":
+        focus.append("event/news request")
+    elif kind == "generic":
+        focus.append("generic footage request")
+    if intent.get("domain") == "product_tech":
+        focus.append("product/tech request")
+    if intent.get("soft_tokens"):
+        focus.append("soft terms: " + ", ".join(str(term) for term in intent["soft_tokens"]))
+    if intent.get("date_tokens"):
+        focus.append("date terms: " + ", ".join(str(term) for term in intent["date_tokens"]))
     if intent.get("years"):
         focus.append("year " + ", ".join(str(year) for year in intent["years"]))
     if intent.get("seasons"):
@@ -3283,11 +3529,25 @@ def render_find_markdown(payload: dict) -> str:
             lines.append(f"### {'Top results' if label == 'general' else 'Shot type: ' + label} ({len(candidates)})")
             lines.append("")
             for number, candidate in enumerate(candidates, 1):
+                quality = candidate.get("quality") if isinstance(candidate.get("quality"), dict) else {}
+                resolution = quality.get("resolution") if isinstance(quality.get("resolution"), dict) else {}
                 meta = [
                     candidate.get("channel") or "unknown channel",
                     human_duration(candidate.get("duration")),
                     f"{human_count(candidate.get('views'))} views",
                 ]
+                if resolution.get("label"):
+                    source = resolution.get("source")
+                    res_text = str(resolution["label"])
+                    if source and source not in ("unavailable",):
+                        res_text += f" ({source})"
+                    meta.append(f"resolution {res_text}")
+                elif quality:
+                    reason = resolution.get("reason")
+                    if reason and "failed" in str(reason):
+                        meta.append(f"resolution unknown ({_one_line(reason, 72)})")
+                    else:
+                        meta.append("resolution unknown")
                 confidence = candidate.get("confidence")
                 if isinstance(confidence, (int, float)):
                     meta.append(f"confidence {confidence:.2f}")
@@ -3295,6 +3555,18 @@ def render_find_markdown(payload: dict) -> str:
                 signal_line = _format_signals(candidate.get("signals") or [])
                 if signal_line:
                     lines.append(f"   signals: {signal_line}")
+                flags = quality.get("flags") or []
+                if flags:
+                    lines.append(
+                        "   quality flags: " + ", ".join(str(flag) for flag in flags)
+                        + " — check frames before use"
+                    )
+                auto = candidate.get("auto_download") if isinstance(candidate.get("auto_download"), dict) else None
+                if auto and auto.get("eligible") is False:
+                    reasons = "; ".join(str(reason) for reason in (auto.get("reasons") or []))
+                    lines.append(f"   auto-download: skipped ({reasons})")
+                elif auto and auto.get("notes"):
+                    lines.append("   auto-download note: " + "; ".join(str(note) for note in auto["notes"]))
                 lines.append(f"   {candidate.get('url')}")
                 moment_line = _format_deep_moments(candidate.get("deep") or {})
                 if moment_line:
@@ -3326,6 +3598,24 @@ def render_find_markdown(payload: dict) -> str:
                 lines.append(f"{number}. {_one_line(item.get('title'))} — {' · '.join(meta)}")
                 lines.append(f"   {item.get('page_url')}")
             lines.append("")
+    skip_records = payload.get("download_skips") or []
+    if skip_records:
+        lines.append(f"### Auto-download skips ({len(skip_records)})")
+        lines.append("")
+        for skip in skip_records:
+            bits = [f"[{skip.get('angle') or 'general'}]", _one_line(skip.get("title") or "Untitled")]
+            confidence = skip.get("confidence")
+            if isinstance(confidence, (int, float)):
+                bits.append(f"confidence {confidence:.2f}")
+            if skip.get("height"):
+                bits.append(f"height {skip.get('height')}p")
+            if skip.get("flags"):
+                bits.append("flags: " + ", ".join(str(flag) for flag in skip["flags"]))
+            reasons = "; ".join(str(reason) for reason in (skip.get("reasons") or []))
+            lines.append(f"- {' · '.join(bits)} — {reasons}")
+            if skip.get("url"):
+                lines.append(f"  {skip['url']}")
+        lines.append("")
     downloads = payload.get("downloads") or []
     if downloads:
         lines.append(f"### Downloaded ({len(downloads)}) → {payload.get('out_dir')}")
@@ -3374,6 +3664,8 @@ def cmd_find(args: argparse.Namespace) -> int:
             out_dir=args.out,
             max_height=args.max_height,
             max_mb=args.max_mb,
+            min_confidence=getattr(args, "min_confidence", verify.DEFAULT_MIN_CONFIDENCE),
+            min_height=getattr(args, "min_height", verify.DEFAULT_MIN_HEIGHT),
             allow_install=not args.no_install,
             transcode=getattr(args, "transcode", None),
             deep=bool(getattr(args, "deep", False)),
@@ -3568,6 +3860,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_find.add_argument("--out", help="output directory (default for downloads: footage/<subject>)")
     p_find.add_argument("--max-height", type=int, default=1080, metavar="P", help="max video height for yt-dlp downloads (default: 1080)")
     p_find.add_argument("--max-mb", type=int, default=0, metavar="N", help="max file size in MB for downloads (direct and yt-dlp); 0 = unlimited (default: 0)")
+    p_find.add_argument("--min-confidence", type=float, default=verify.DEFAULT_MIN_CONFIDENCE, metavar="X", help="minimum confidence (0-1) for --download auto-selection; lower candidates stay listed but are skipped; 0 disables (default: 0.60)")
+    p_find.add_argument("--min-height", type=int, default=verify.DEFAULT_MIN_HEIGHT, metavar="P", help="minimum source height for --download auto-selection; lower-resolution candidates stay listed but are skipped; 0 disables (default: 1080)")
     p_find.add_argument("--transcode", choices=("h264",), default=None, help="transcode downloads that are not H.264/AAC MP4 with ffmpeg (off by default; needs ffmpeg and ffprobe)")
     p_find.add_argument("--no-install", action="store_true", help="do not auto-install yt-dlp if missing")
     p_find.add_argument("--deep", action="store_true", help="deep-verify finalists: inspect chapters and captions with yt-dlp (metadata only) for matching moments; slower")
