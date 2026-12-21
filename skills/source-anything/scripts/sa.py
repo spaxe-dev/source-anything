@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -33,6 +34,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -174,8 +176,18 @@ PLATFORM_EXTRACTORS = {
 }
 
 
+DIRECT_RETRIES = 3
+DIRECT_BACKOFF = 0.5
+DIRECT_MAX_BACKOFF = 8.0
+_RETRYABLE_HTTP_STATUS = {408, 425, 429}
+
+
 class DownloadLimitError(RuntimeError):
     """A download exceeded --max-mb and its partial output was removed."""
+
+
+class DurationLimitError(RuntimeError):
+    """A download exceeded --max-duration and its output was removed."""
 
 
 class DirectDownloadError(RuntimeError):
@@ -394,24 +406,219 @@ def find_ffmpeg() -> Optional[str]:
     return shutil.which("ffmpeg")
 
 
-def _probe_duration(path: Any) -> Optional[float]:
-    """Read a downloaded file's real duration with ffprobe when available."""
+def _unlink_quiet(path: Any) -> None:
+    try:
+        Path(path).unlink()
+    except OSError:
+        pass
+
+
+def _normalize_container(format_name: Any, suffix: str = "") -> Optional[str]:
+    """Turn ffprobe's comma-separated format_name into one container label."""
+    tokens = [token.strip().lower() for token in str(format_name or "").split(",") if token.strip()]
+    if not tokens:
+        return None
+    ext = (suffix or "").lower().lstrip(".")
+    if "mp4" in tokens:
+        if ext == "mov":
+            return "mov"
+        if ext in ("3gp", "3g2"):
+            return ext
+        return "mp4"
+    if "webm" in tokens:
+        return "matroska" if ext == "mkv" else "webm"
+    if "matroska" in tokens:
+        return "matroska"
+    return tokens[0]
+
+
+def _editor_ready_fields(
+    video_codec: Optional[str], audio_codec: Optional[str], container: Optional[str]
+) -> dict:
+    """Describe whether a file is an editor-ready H.264/AAC MP4."""
+    if not video_codec and not audio_codec:
+        return {}
+    if video_codec:
+        ready = container == "mp4" and video_codec == "h264" and audio_codec == "aac"
+    else:
+        ready = container == "mp4" and audio_codec == "aac"
+    fields: dict[str, Any] = {"editor_ready": ready}
+    if not ready:
+        fields["codec_note"] = (
+            "not editor-ready H.264/AAC MP4 "
+            f"(video={video_codec or 'none'}, audio={audio_codec or 'none'}, container={container or 'unknown'})"
+        )
+    return fields
+
+
+def _probe_media(path: Any) -> dict:
+    """Probe duration, container and codecs with ffprobe when available.
+
+    Returns an empty dict when ffprobe is missing or the file cannot be read.
+    Otherwise keys may include ``duration``, ``video_codec``, ``audio_codec``,
+    ``container``, ``editor_ready`` and ``codec_note``.
+    """
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
-        return None
+        return {}
+    if Path(str(path)).suffix.lower() in IMAGE_EXTS:
+        return {}
     try:
         proc = subprocess.run(
-            [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path)],
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=format_name,duration:stream=codec_type,codec_name:stream_disposition=attached_pic",
+                "-of",
+                "json",
+                str(path),
+            ],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=20,
         )
-        value = float((proc.stdout or "").strip())
-        return round(value, 3) if value > 0 else None
+        if proc.returncode != 0:
+            return {}
+        data = json.loads(proc.stdout or "{}")
     except Exception:  # noqa: BLE001
-        return None
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    info: dict[str, Any] = {}
+    video_codec: Optional[str] = None
+    audio_codec: Optional[str] = None
+    for stream in data.get("streams") or []:
+        if not isinstance(stream, dict):
+            continue
+        codec_type = str(stream.get("codec_type") or "").lower()
+        codec_name = str(stream.get("codec_name") or "").lower() or None
+        disposition = stream.get("disposition") or {}
+        if codec_type == "video" and video_codec is None:
+            if isinstance(disposition, dict) and disposition.get("attached_pic"):
+                continue
+            video_codec = codec_name
+        elif codec_type == "audio" and audio_codec is None:
+            audio_codec = codec_name
+    fmt = data.get("format") or {}
+    if isinstance(fmt, dict):
+        try:
+            duration = float(fmt.get("duration"))
+            if duration > 0:
+                info["duration"] = round(duration, 3)
+        except (TypeError, ValueError):
+            pass
+        container = _normalize_container(fmt.get("format_name"), Path(str(path)).suffix)
+    else:
+        container = None
+    if video_codec:
+        info["video_codec"] = video_codec
+    if audio_codec:
+        info["audio_codec"] = audio_codec
+    if container and (video_codec or audio_codec):
+        info["container"] = container
+    info.update(_editor_ready_fields(video_codec, audio_codec, container if (video_codec or audio_codec) else None))
+    return info
+
+
+def _probe_duration(path: Any) -> Optional[float]:
+    """Read a downloaded file's real duration with ffprobe when available."""
+    duration = _probe_media(path).get("duration")
+    return float(duration) if duration is not None else None
+
+
+def _media_manifest_fields(media: dict) -> dict:
+    fields: dict[str, Any] = {}
+    for key in ("video_codec", "audio_codec", "container", "editor_ready", "codec_note"):
+        if media.get(key) is not None:
+            fields[key] = media[key]
+    return fields
+
+
+def _warn_if_not_editor_ready(path: Any, media: dict) -> None:
+    if media.get("editor_ready") is False:
+        note = media.get("codec_note") or "not editor-ready H.264/AAC MP4"
+        eprint(
+            f"[sa] warning: {Path(str(path)).name}: {note}. "
+            "Manifest records the actual codecs; use --transcode h264 to convert."
+        )
+
+
+def _transcode_to_h264(path: Any, ffmpeg: str, *, timeout: int = 1800) -> Path:
+    """Transcode a video to an editor-ready H.264/AAC MP4 next to the original."""
+    src = Path(path)
+    tmp = src.with_name(f".{src.name}.h264.tmp.mp4")
+    final = src if src.suffix.lower() == ".mp4" else src.with_suffix(".mp4")
+    try:
+        proc = subprocess.run(
+            [
+                ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-i",
+                str(src),
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0?",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "fast",
+                "-crf",
+                "18",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-movflags",
+                "+faststart",
+                str(tmp),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        _unlink_quiet(tmp)
+        raise RuntimeError(f"ffmpeg transcode timed out after {timeout}s") from None
+    except OSError as exc:
+        _unlink_quiet(tmp)
+        raise RuntimeError(f"could not run ffmpeg: {exc}") from exc
+    if proc.returncode != 0 or not tmp.exists() or tmp.stat().st_size == 0:
+        _unlink_quiet(tmp)
+        lines = [line.strip() for line in (proc.stderr or "").splitlines() if line.strip()]
+        detail = " | ".join(lines[-3:])[:300] if lines else f"exit code {proc.returncode}"
+        raise RuntimeError(f"ffmpeg transcode failed: {detail}")
+    check = _probe_media(tmp)
+    if (
+        check.get("video_codec") != "h264"
+        or check.get("container") != "mp4"
+        or check.get("audio_codec") not in ("aac", None)
+    ):
+        _unlink_quiet(tmp)
+        raise RuntimeError(
+            "ffmpeg output did not verify as H.264/AAC MP4 "
+            f"({check.get('codec_note') or 'ffprobe found no H.264 MP4 video stream'})"
+        )
+    try:
+        tmp.replace(final)
+    except OSError as exc:
+        _unlink_quiet(tmp)
+        raise RuntimeError(f"could not move transcoded file into place: {exc}") from exc
+    if final != src:
+        _unlink_quiet(src)
+    return final
 
 
 # --------------------------------------------------------------------------
@@ -704,11 +911,284 @@ def _validate_media_response(first: bytes, content_type: str) -> None:
         raise DirectDownloadError("URL returned text, not a media file", fallback=True)
 
 
-def _request_stream(url: str, referer: Optional[str], timeout: int) -> Any:
-    headers = {"User-Agent": MEDIA_UA, "Accept": "*/*"}
+def _request_stream(
+    url: str, referer: Optional[str], timeout: int, *, range_start: Optional[int] = None
+) -> Any:
+    headers = {"User-Agent": MEDIA_UA, "Accept": "*/*", "Accept-Encoding": "identity"}
     if referer:
         headers["Referer"] = _encode_url(referer)
+    if range_start is not None and range_start > 0:
+        headers["Range"] = f"bytes={range_start}-"
     return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout)
+
+
+class _RetryableDirect(Exception):
+    def __init__(self, message: str, status: Optional[int] = None):
+        super().__init__(message)
+        self.status = status
+
+
+class _RestartDirectFresh(Exception):
+    """The existing partial file cannot be resumed; retry without a Range header."""
+
+
+def _is_retryable_status(code: int) -> bool:
+    return code in _RETRYABLE_HTTP_STATUS or 500 <= code < 600
+
+
+def _retry_delay(attempt_index: int, backoff: float) -> float:
+    if backoff <= 0:
+        return 0.0
+    return min(DIRECT_MAX_BACKOFF, float(backoff) * (2 ** attempt_index))
+
+
+def _direct_name_base(media_url: str, title: Optional[str]) -> str:
+    """Deterministic filename prefix for a direct download (resume-friendly).
+
+    The digest comes from the requested URL (not the redirect target), so a
+    signed/rotating CDN redirect still maps to the same ``.part`` file.
+    """
+    parsed = urllib.parse.urlsplit(media_url)
+    stem_source = title or Path(parsed.path).stem or "media"
+    digest = hashlib.sha1(media_url.encode("utf-8")).hexdigest()[:10]
+    return f"{slugify(stem_source, 60)}-{digest}."
+
+
+def _list_parts(target_dir: Path, name_base: str) -> list[Path]:
+    parts: list[Path] = []
+    try:
+        entries = sorted(target_dir.iterdir(), key=lambda item: item.name)
+    except OSError:
+        return parts
+    for entry in entries:
+        if (
+            entry.is_file()
+            and entry.name.startswith(name_base)
+            and entry.name.endswith(".part")
+            and len(entry.name) > len(name_base) + len(".part")
+        ):
+            parts.append(entry)
+    return parts
+
+
+def _cleanup_parts(target_dir: Path, name_base: str) -> None:
+    for part in _list_parts(target_dir, name_base):
+        _unlink_quiet(part)
+
+
+def _direct_extension(content_type: str, final_url: str) -> str:
+    extension = CONTENT_TYPE_EXT.get(content_type)
+    if not extension:
+        path_ext = Path(urllib.parse.urlsplit(final_url).path).suffix.lower()
+        extension = path_ext if path_ext in DIRECT_DOWNLOAD_EXTS else ".mp4"
+    return extension
+
+
+def _parse_content_range(value: Optional[str]) -> tuple[Optional[int], Optional[int], Optional[int]]:
+    """Parse ``bytes START-END/TOTAL`` or ``bytes */TOTAL``."""
+    if not value:
+        return None, None, None
+    match = re.match(r"^\s*bytes\s+(?:(\d+)-(\d+)|\*)/(\d+|\*)\s*$", value, re.IGNORECASE)
+    if not match:
+        return None, None, None
+    start = int(match.group(1)) if match.group(1) is not None else None
+    end = int(match.group(2)) if match.group(2) is not None else None
+    total = int(match.group(3)) if match.group(3) and match.group(3) != "*" else None
+    return start, end, total
+
+
+def _existing_part_is_media(part: Path, content_type: str) -> None:
+    """Validate the start of an existing .part; raise _RestartDirectFresh if stale."""
+    try:
+        with open(part, "rb") as handle:
+            head = handle.read(64 * 1024)
+    except OSError as exc:
+        raise _RestartDirectFresh(f"could not read existing .part: {exc}") from exc
+    try:
+        _validate_media_response(head, content_type)
+    except DirectDownloadError as exc:
+        raise _RestartDirectFresh(f"existing .part is not valid media: {exc}") from exc
+
+
+def _direct_fetch_once(
+    media_url: str,
+    target_dir: Path,
+    name_base: str,
+    existing: Optional[Path],
+    *,
+    referer: Optional[str],
+    timeout: int,
+    cap: int,
+    max_mb: int,
+) -> dict:
+    """Make one HTTP request, resuming ``existing`` with Range when possible."""
+    existing_size = existing.stat().st_size if existing is not None else 0
+    try:
+        if existing is not None and existing_size > 0:
+            response = _request_stream(media_url, referer, timeout, range_start=existing_size)
+        else:
+            response = _request_stream(media_url, referer, timeout)
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+        if status == 416 and existing is not None:
+            headers = exc.headers
+            content_range = headers.get("Content-Range") if headers else None
+            _, _, total = _parse_content_range(content_range)
+            content_type = (headers.get_content_type() or "").lower() if headers else ""
+            try:
+                exc.close()
+            except Exception:  # noqa: BLE001
+                pass
+            if total is not None and total > 0 and existing_size == total:
+                if cap and total > cap:
+                    raise DirectDownloadError(f"file is larger than --max-mb {max_mb}", fallback=False)
+                _existing_part_is_media(existing, content_type)
+                final_url = getattr(exc, "url", None) or media_url
+                extension = _direct_extension(content_type, final_url)
+                if extension in embed.STREAM_EXTS:
+                    raise DirectDownloadError(
+                        "URL returned a streaming manifest; use yt-dlp/ffmpeg for HLS/DASH", fallback=True
+                    )
+                target = target_dir / f"{name_base}{extension.lstrip('.')}"
+                if existing != target.with_name(target.name + ".part"):
+                    raise _RestartDirectFresh("existing .part does not match this media type")
+                return {
+                    "target": target,
+                    "part": existing,
+                    "resumed_from": existing_size,
+                    "downloaded": 0,
+                    "already_complete": True,
+                    "content_type": content_type,
+                    "final_url": final_url,
+                }
+            raise _RestartDirectFresh("server rejected the Range request (HTTP 416); restarting from scratch")
+        try:
+            exc.close()
+        except Exception:  # noqa: BLE001
+            pass
+        if _is_retryable_status(status):
+            raise _RetryableDirect(f"direct download failed: HTTP {status}", status=status)
+        fallback = status in (400, 401, 403, 406, 451)
+        raise DirectDownloadError(f"direct download failed: HTTP {status}", fallback=fallback, status=status) from None
+    except DirectDownloadError:
+        raise
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+        raise _RetryableDirect(f"direct download failed: {exc}") from exc
+
+    with response:
+        status = getattr(response, "status", None) or response.getcode()
+        final_url = response.geturl()
+        content_type = (response.headers.get_content_type() or "").lower()
+        content_range = response.headers.get("Content-Range")
+        length_header = (response.headers.get("Content-Length") or "").strip()
+        declared_remaining = int(length_header) if length_header.isdigit() else None
+        range_start, range_end, range_total = _parse_content_range(content_range)
+        appending = False
+        offset = 0
+        if existing is not None:
+            if status == 206:
+                if range_start is None or range_start != existing_size:
+                    raise _RestartDirectFresh("server returned an unexpected byte range; restarting from scratch")
+                if range_total is not None and cap and range_total > cap:
+                    raise DirectDownloadError(f"file is larger than --max-mb {max_mb}", fallback=False)
+                if range_total is not None and range_end is not None and range_end >= range_total:
+                    raise _RestartDirectFresh("server returned an invalid Content-Range; restarting from scratch")
+                _existing_part_is_media(existing, content_type)
+                appending = True
+                offset = existing_size
+            elif status == 200:
+                # Server ignored Range (or never saw one): start over from byte 0.
+                appending = False
+                offset = 0
+            else:
+                raise _RestartDirectFresh(f"unexpected HTTP status {status} for a ranged request")
+        else:
+            if status == 200:
+                offset = 0
+            elif status == 206:
+                if range_start not in (None, 0):
+                    raise DirectDownloadError(
+                        f"server returned a partial response starting at byte {range_start} without a range request",
+                        fallback=False,
+                    )
+                offset = 0
+            else:
+                raise DirectDownloadError(
+                    f"direct download failed: unexpected HTTP status {status}", fallback=False
+                )
+
+        extension = _direct_extension(content_type, final_url)
+        if extension in embed.STREAM_EXTS:
+            raise DirectDownloadError(
+                "URL returned a streaming manifest; use yt-dlp/ffmpeg for HLS/DASH", fallback=True
+            )
+        target = target_dir / f"{name_base}{extension.lstrip('.')}"
+        part = target.with_name(target.name + ".part")
+        if appending and existing != part:
+            raise _RestartDirectFresh("existing .part does not match this response's media type")
+        if not appending and existing is not None and existing != part:
+            _unlink_quiet(existing)
+
+        if range_total is not None and cap and range_total > cap:
+            raise DirectDownloadError(f"file is larger than --max-mb {max_mb}", fallback=False)
+        if declared_remaining is not None and cap and offset + declared_remaining > cap:
+            raise DirectDownloadError(f"file is larger than --max-mb {max_mb}", fallback=False)
+
+        if appending:
+            first = b""
+        else:
+            try:
+                first = response.read(64 * 1024)
+            except (OSError, http.client.HTTPException) as exc:
+                raise _RetryableDirect(f"direct download interrupted: {exc}") from exc
+            _validate_media_response(first, content_type)
+
+        total = offset
+        wrote = 0
+        mode = "ab" if appending else "wb"
+        try:
+            with open(part, mode) as handle:
+                if appending:
+                    try:
+                        chunk = response.read(1024 * 1024)
+                    except (OSError, http.client.HTTPException) as exc:
+                        raise _RetryableDirect(f"direct download interrupted: {exc}") from exc
+                else:
+                    chunk = first
+                while chunk:
+                    new_total = total + len(chunk)
+                    if cap and new_total > cap:
+                        raise DirectDownloadError(f"file exceeds --max-mb {max_mb}", fallback=False)
+                    handle.write(chunk)
+                    total = new_total
+                    wrote += len(chunk)
+                    try:
+                        chunk = response.read(1024 * 1024)
+                    except (OSError, http.client.HTTPException) as exc:
+                        raise _RetryableDirect(f"direct download interrupted: {exc}") from exc
+        except DirectDownloadError:
+            raise
+        except OSError as exc:
+            raise DirectDownloadError(f"direct download interrupted: {exc}", fallback=False) from exc
+
+        if range_total is not None and total > range_total:
+            raise DirectDownloadError("server sent more data than declared; removed partial file", fallback=False)
+        if declared_remaining is not None and wrote < declared_remaining:
+            if range_total is None or total != range_total:
+                raise _RetryableDirect(f"connection closed after {wrote} of {declared_remaining} bytes")
+        if range_total is not None and total < range_total:
+            raise _RetryableDirect(f"incomplete response: got {total} of {range_total} bytes")
+        if total == 0:
+            raise DirectDownloadError("downloaded file is empty", fallback=False)
+        return {
+            "target": target,
+            "part": part,
+            "resumed_from": offset,
+            "downloaded": wrote,
+            "already_complete": False,
+            "content_type": content_type,
+            "final_url": final_url,
+        }
 
 
 def download_direct(
@@ -723,12 +1203,23 @@ def download_direct(
     license_str: Optional[str] = None,
     license_url: Optional[str] = None,
     max_mb: int = 0,
+    max_duration: int = 0,
     method: str = "direct",
     timeout: int = 30,
     extra: Optional[dict] = None,
     require_extension: bool = True,
+    retries: int = DIRECT_RETRIES,
+    backoff: float = DIRECT_BACKOFF,
+    transcode: Optional[str] = None,
 ) -> dict:
     """Download a direct media URL with urllib only. Returns {entry, path}.
+
+    The target name is deterministic (``<slug>-<sha1(url)[:10]><ext>``), and an
+    existing ``.part`` file is resumed with HTTP Range when the server supports
+    it. Range requests that come back 200 restart from zero; 416 finalizes an
+    already-complete partial or restarts fresh. Transient network errors and
+    5xx/408/429 responses are retried with exponential backoff. Partial files
+    are removed on every failure.
 
     With ``require_extension=False`` an extensionless URL is accepted when the
     server returns a real media content type (validated by :func:`_validate_media_response`).
@@ -738,83 +1229,120 @@ def download_direct(
         raise DirectDownloadError("URL must start with http:// or https://", fallback=False)
     if require_extension and not _looks_direct(media_url):
         raise DirectDownloadError("not a direct media URL", fallback=False)
+    if transcode and transcode != "h264":
+        raise DirectDownloadError(
+            f"unsupported --transcode value '{transcode}' (only h264 is supported)", fallback=False
+        )
+    ffmpeg = find_ffmpeg() if transcode == "h264" else None
+    if transcode == "h264" and (not ffmpeg or not shutil.which("ffprobe")):
+        raise DirectDownloadError("--transcode h264 needs both ffmpeg and ffprobe on PATH", fallback=False)
 
     target_dir = Path(out_dir).expanduser().resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
+    cap = int(max_mb) * 1024 * 1024 if max_mb and int(max_mb) > 0 else 0
+    limit = max(0, int(max_duration or 0))
+    name_base = _direct_name_base(media_url, title)
+
+    attempts = max(1, int(retries) + 1)
+    last_error: Optional[DirectDownloadError] = None
+    attempt = 0
+    restarts = 0
+    fresh_only = False
+    final: Optional[dict] = None
     try:
-        response = _request_stream(media_url, referer, timeout)
-    except urllib.error.HTTPError as exc:
-        fallback = exc.code in (400, 401, 403, 406, 451)
-        status = exc.code
-        try:
-            exc.close()
-        except Exception:  # noqa: BLE001
-            pass
-        raise DirectDownloadError(f"direct download failed: HTTP {status}", fallback=fallback, status=status) from None
+        while attempt < attempts:
+            existing: Optional[Path] = None
+            if not fresh_only:
+                parts = _list_parts(target_dir, name_base)
+                if parts:
+                    existing = parts[0]
+                    if existing.stat().st_size == 0:
+                        _unlink_quiet(existing)
+                        existing = None
+            if existing is not None and cap and existing.stat().st_size > cap:
+                raise DirectDownloadError(f"file is larger than --max-mb {max_mb}", fallback=False)
+            try:
+                final = _direct_fetch_once(
+                    media_url,
+                    target_dir,
+                    name_base,
+                    existing,
+                    referer=referer,
+                    timeout=timeout,
+                    cap=cap,
+                    max_mb=max_mb,
+                )
+                break
+            except _RestartDirectFresh as exc:
+                restarts += 1
+                fresh_only = True
+                _cleanup_parts(target_dir, name_base)
+                if restarts > 2:
+                    raise DirectDownloadError(str(exc), fallback=False) from exc
+                continue
+            except _RetryableDirect as exc:
+                attempt += 1
+                last_error = DirectDownloadError(str(exc), fallback=False, status=exc.status)
+                if attempt >= attempts:
+                    raise last_error from exc
+                delay = _retry_delay(attempt - 1, backoff)
+                eprint(
+                    f"[sa] direct download failed ({exc}); retry {attempt}/{attempts - 1} in {delay:g}s"
+                )
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+        if final is None:
+            raise last_error or DirectDownloadError("direct download failed", fallback=False)
+    except DirectDownloadError:
+        _cleanup_parts(target_dir, name_base)
+        raise
     except Exception as exc:  # noqa: BLE001
-        raise DirectDownloadError(f"direct download failed: {exc}", fallback=False) from exc
+        _cleanup_parts(target_dir, name_base)
+        raise DirectDownloadError(f"direct download interrupted: {exc}", fallback=False) from exc
 
-    with response:
-        final_url = response.geturl()
-        content_type = (response.headers.get_content_type() or "").lower()
+    target = Path(final["target"])
+    part = Path(final["part"])
+    try:
+        part.replace(target)
+    except OSError as exc:
+        _cleanup_parts(target_dir, name_base)
+        raise DirectDownloadError(f"could not finalize download: {exc}", fallback=False) from exc
+
+    probe = _probe_media(target)
+    duration = probe.get("duration")
+    if limit and isinstance(duration, (int, float)) and duration > limit:
+        _unlink_quiet(target)
+        raise DurationLimitError(
+            f"downloaded media is {float(duration):.1f}s, longer than --max-duration {limit}s; removed it"
+        )
+    transcode_fields: dict[str, Any] = {}
+    if transcode == "h264" and probe.get("video_codec") and not probe.get("editor_ready"):
+        source_codecs = {
+            key: probe.get(key) for key in ("video_codec", "audio_codec", "container") if probe.get(key)
+        }
         try:
-            first = response.read(64 * 1024)
+            old_target = target
+            target = _transcode_to_h264(target, ffmpeg or "ffmpeg")
         except Exception as exc:  # noqa: BLE001
-            raise DirectDownloadError(f"direct download failed while reading: {exc}", fallback=False) from exc
-        _validate_media_response(first, content_type)
+            eprint(f"[sa] warning: transcode to H.264 failed ({exc}); keeping {target.name}")
+            transcode_fields = {"transcode": "h264", "transcode_failed": str(exc)[:240]}
+        else:
+            new_probe = _probe_media(target)
+            if new_probe.get("video_codec"):
+                probe = new_probe
+            transcode_fields = {"transcode": "h264", "transcode_source": source_codecs}
+            eprint(f"[sa] transcoded {old_target.name} -> {target.name} (H.264/AAC MP4)")
 
-        extension = CONTENT_TYPE_EXT.get(content_type)
-        if not extension:
-            path_ext = Path(urllib.parse.urlsplit(final_url).path).suffix.lower()
-            extension = path_ext if path_ext in DIRECT_DOWNLOAD_EXTS else ".mp4"
-        if extension in embed.STREAM_EXTS:
-            raise DirectDownloadError(
-                "URL returned a streaming manifest; use yt-dlp/ffmpeg for HLS/DASH", fallback=True
-            )
-
-        cap = int(max_mb) * 1024 * 1024 if max_mb and max_mb > 0 else 0
-        length = response.headers.get("Content-Length")
-        if cap and length and length.isdigit() and int(length) > cap:
-            raise DirectDownloadError(f"file is larger than --max-mb {max_mb}", fallback=False)
-
-        stem_source = title or Path(urllib.parse.urlsplit(final_url).path).stem or "media"
-        digest = hashlib.sha1(final_url.encode("utf-8")).hexdigest()[:10]
-        filename = f"{slugify(stem_source, 60)}-{digest}{extension}"
-        target = target_dir / filename
-        part = target.with_name(target.name + ".part")
-        total = 0
-        try:
-            with open(part, "wb") as handle:
-                chunk = first
-                while chunk:
-                    total += len(chunk)
-                    if cap and total > cap:
-                        raise DirectDownloadError(f"file exceeds --max-mb {max_mb}", fallback=False)
-                    handle.write(chunk)
-                    chunk = response.read(1024 * 1024)
-            if total == 0:
-                raise DirectDownloadError("downloaded file is empty", fallback=False)
-            part.replace(target)
-        except DirectDownloadError:
-            try:
-                part.unlink()
-            except OSError:
-                pass
-            raise
-        except Exception as exc:  # noqa: BLE001
-            try:
-                part.unlink()
-            except OSError:
-                pass
-            raise DirectDownloadError(f"direct download interrupted: {exc}", fallback=False) from exc
-
+    _warn_if_not_editor_ready(target, probe)
+    final_url = final.get("final_url") or media_url
     page = source_page or final_url
     host = urllib.parse.urlsplit(page).hostname or ""
     entry = {
         "file": target.name,
         "source_url": page,
         "direct_url": final_url,
-        "title": title or filename,
+        "title": title or target.name,
         "publisher": publisher or host,
         "creator": creator or publisher or host,
         "license": license_str or NO_LICENSE,
@@ -823,9 +1351,13 @@ def download_direct(
         "section": None,
         "method": method,
         "downloaded_at": utc_now(),
-        "bytes": total,
-        "duration": _probe_duration(target),
+        "bytes": target.stat().st_size,
+        "duration": probe.get("duration"),
     }
+    entry.update(_media_manifest_fields(probe))
+    entry.update(transcode_fields)
+    if final.get("resumed_from"):
+        entry["resumed_from_bytes"] = final["resumed_from"]
     if extra:
         entry.update(extra)
     return {"entry": entry, "path": str(target)}
@@ -882,6 +1414,26 @@ def _ytdlp_output_template(target_dir: Path, section: Optional[str] = None) -> s
     return str(Path(escaped_dir) / f"%(title).90s [%(id)s]{tag}.%(ext)s")
 
 
+def ytdlp_format_selector(max_height: int, ffmpeg_available: bool) -> str:
+    """yt-dlp -f selector: editor-ready H.264/AAC MP4 first when ffmpeg can merge.
+
+    With ffmpeg, prefers H.264 (avc1) video + AAC (mp4a/m4a) audio in MP4 up to
+    the height cap, then falls back to the previous MP4/M4A selector, then any
+    video+audio, then the best single file. Without ffmpeg it keeps the
+    single-file selector unchanged.
+    """
+    height = max(144, min(4320, int(max_height or 1080)))
+    if not ffmpeg_available:
+        return f"b[height<={height}][ext=mp4]/b[height<={height}]/b"
+    return (
+        f"bv*[height<={height}][vcodec^=avc1][ext=mp4]+ba[acodec^=mp4a][ext=m4a]/"
+        f"bv*[height<={height}][vcodec^=avc1]+ba[acodec^=mp4a]/"
+        f"bv*[height<={height}][vcodec^=avc1]+ba/"
+        f"bv*[height<={height}][ext=mp4]+ba[ext=m4a]/"
+        f"bv*[height<={height}]+ba/b[height<={height}]/b"
+    )
+
+
 def download_via_ytdlp(
     url: str,
     out_dir: Any,
@@ -889,11 +1441,13 @@ def download_via_ytdlp(
     section: Optional[str] = None,
     max_height: int = 1080,
     max_mb: int = 0,
+    max_duration: int = 0,
     referer: Optional[str] = None,
     ytdlp: Optional[str] = None,
     allow_install: bool = True,
     source_url: Optional[str] = None,
     timeout: int = 900,
+    transcode: Optional[str] = None,
 ) -> dict:
     """Download with yt-dlp and return one {entry, path} record."""
     binary = ytdlp or find_ytdlp(allow_install=allow_install)
@@ -903,20 +1457,18 @@ def download_via_ytdlp(
         )
     if not _is_http_url(url):
         raise RuntimeError("URL must start with http:// or https://")
+    if transcode and transcode != "h264":
+        raise RuntimeError(f"unsupported --transcode value '{transcode}' (only h264 is supported)")
     target_dir = Path(out_dir).expanduser().resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
     section = normalize_section(section)
     ffmpeg = find_ffmpeg()
+    if transcode == "h264" and (not ffmpeg or not shutil.which("ffprobe")):
+        raise RuntimeError("--transcode h264 needs both ffmpeg and ffprobe on PATH")
     if section and not ffmpeg:
         raise RuntimeError("--section needs ffmpeg on PATH (yt-dlp uses it to cut the clip)")
-    height = max(144, min(4320, int(max_height or 1080)))
-    if ffmpeg:
-        fmt = (
-            f"bv*[height<={height}][ext=mp4]+ba[ext=m4a]/"
-            f"bv*[height<={height}]+ba/b[height<={height}]/b"
-        )
-    else:
-        fmt = f"b[height<={height}][ext=mp4]/b[height<={height}]/b"
+    limit = max(0, int(max_duration or 0))
+    fmt = ytdlp_format_selector(max_height, bool(ffmpeg))
     template = _ytdlp_output_template(target_dir, section)
 
     command = [
@@ -932,6 +1484,11 @@ def download_via_ytdlp(
         "-o",
         template,
     ]
+    if limit and not section:
+        # "<=?" also matches when duration metadata is missing; post-check below.
+        # --no-quiet keeps yt-dlp's "does not pass filter" notice on stdout
+        # (--print otherwise implies quiet and hides why nothing was downloaded).
+        command += ["--match-filter", f"duration <=? {limit}", "--no-quiet"]
     if max_mb and int(max_mb) > 0:
         command += ["--max-filesize", f"{int(max_mb)}M"]
     if ffmpeg:
@@ -959,6 +1516,11 @@ def download_via_ytdlp(
     file_path = _path_from_ytdlp_stdout(proc.stdout, target_dir)
     if not file_path or not file_path.exists():
         _remove_new_files(target_dir, before_files)
+        combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".lower()
+        if limit and not section and ("pass filter" in combined or not (max_mb and int(max_mb) > 0)):
+            raise DurationLimitError(
+                f"video is longer than --max-duration {limit}s; skipped without downloading"
+            )
         if max_mb and int(max_mb) > 0:
             raise DownloadLimitError(
                 f"download did not complete within --max-mb {max_mb}; removed partial files"
@@ -968,11 +1530,7 @@ def download_via_ytdlp(
     cap = int(max_mb) * 1024 * 1024 if max_mb and int(max_mb) > 0 else 0
     if cap and file_path.stat().st_size > cap:
         _remove_new_files(target_dir, before_files)
-        if file_path.name not in before_files:
-            try:
-                file_path.unlink()
-            except OSError:
-                pass
+        _unlink_quiet(file_path)
         raise DownloadLimitError(f"downloaded file is larger than --max-mb {max_mb}; removed it")
 
     info: dict = {}
@@ -986,7 +1544,37 @@ def download_via_ytdlp(
             info_path.unlink()
         except OSError:
             pass
+    probe = _probe_media(file_path)
+    if limit:
+        actual_duration = probe.get("duration")
+        if actual_duration is None and not section:
+            actual_duration = info.get("duration")
+        if isinstance(actual_duration, (int, float)) and actual_duration > limit:
+            _remove_new_files(target_dir, before_files)
+            _unlink_quiet(file_path)
+            raise DurationLimitError(
+                f"video is {float(actual_duration):.1f}s, longer than --max-duration {limit}s; "
+                "removed the downloaded file"
+            )
     _remove_new_files(target_dir, before_files, keep={file_path.name})
+
+    transcode_fields: dict[str, Any] = {}
+    if transcode == "h264" and probe.get("video_codec") and not probe.get("editor_ready"):
+        source_codecs = {
+            key: probe.get(key) for key in ("video_codec", "audio_codec", "container") if probe.get(key)
+        }
+        try:
+            old_path = file_path
+            file_path = _transcode_to_h264(file_path, ffmpeg or "ffmpeg")
+        except Exception as exc:  # noqa: BLE001
+            eprint(f"[sa] warning: transcode to H.264 failed ({exc}); keeping {file_path.name}")
+            transcode_fields = {"transcode": "h264", "transcode_failed": str(exc)[:240]}
+        else:
+            new_probe = _probe_media(file_path)
+            if new_probe.get("video_codec"):
+                probe = new_probe
+            transcode_fields = {"transcode": "h264", "transcode_source": source_codecs}
+            eprint(f"[sa] transcoded {old_path.name} -> {file_path.name} (H.264/AAC MP4)")
 
     license_signal = info.get("license")
     if not isinstance(license_signal, str) or not license_signal.strip() or license_signal.strip() == "NA":
@@ -994,6 +1582,8 @@ def download_via_ytdlp(
     else:
         license_signal = f"{license_signal.strip()} (yt-dlp metadata; verify on source page)"
 
+    duration = probe.get("duration") or info.get("duration")
+    _warn_if_not_editor_ready(file_path, probe)
     page_url = info.get("webpage_url") or info.get("original_url") or source_url or url
     entry = {
         "file": file_path.name,
@@ -1009,12 +1599,14 @@ def download_via_ytdlp(
         "method": "yt-dlp",
         "downloaded_at": utc_now(),
         "bytes": file_path.stat().st_size,
-        "duration": _probe_duration(file_path) or info.get("duration"),
+        "duration": duration,
         "source_duration": info.get("duration"),
         "id": info.get("id"),
         "extractor": info.get("extractor_key") or info.get("extractor"),
         "webpage_url": page_url,
     }
+    entry.update(_media_manifest_fields(probe))
+    entry.update(transcode_fields)
     return {"entry": entry, "path": str(file_path)}
 
 
@@ -1155,8 +1747,10 @@ def download_embedded_page(
     section: Optional[str] = None,
     max_height: int = 1080,
     max_mb: int = 0,
+    max_duration: int = 0,
     allow_install: bool = True,
     timeout: int = 900,
+    transcode: Optional[str] = None,
 ) -> list[dict]:
     """Fetch a page, extract embedded media candidates, and download up to `limit`."""
     final_page, html_text = embed.fetch_html(page_url)
@@ -1199,7 +1793,9 @@ def download_embedded_page(
                     license_str=license_str,
                     license_url=license_url,
                     max_mb=max_mb,
+                    max_duration=max_duration,
                     method="embedded-direct",
+                    transcode=transcode,
                     extra={
                         "embedded_source": source_label,
                         "embedded_on": final_page,
@@ -1218,11 +1814,13 @@ def download_embedded_page(
                     section=section,
                     max_height=max_height,
                     max_mb=max_mb,
+                    max_duration=max_duration,
                     ytdlp=ytdlp,
                     allow_install=False,
                     referer=final_page,
                     source_url=final_page,
                     timeout=timeout,
+                    transcode=transcode,
                 )
                 record["entry"]["method"] = "embedded-ytdlp"
                 record["entry"]["embedded_source"] = source_label
@@ -1283,9 +1881,11 @@ def download_any(
     section: Optional[str] = None,
     max_height: int = 1080,
     max_mb: int = 0,
+    max_duration: int = 0,
     limit: int = 1,
     allow_install: bool = True,
     timeout: int = 900,
+    transcode: Optional[str] = None,
 ) -> list[dict]:
     """Download from a direct URL, a yt-dlp-supported site, or embedded page media."""
     url = _encode_url(url)
@@ -1305,8 +1905,10 @@ def download_any(
                 section=section,
                 max_height=max_height,
                 max_mb=max_mb,
+                max_duration=max_duration,
                 allow_install=allow_install,
                 timeout=timeout,
+                transcode=transcode,
             )
         except embed.NotHtmlError as exc:
             if _is_probable_media_type(exc.content_type):
@@ -1316,8 +1918,10 @@ def download_any(
                         out_dir,
                         source_page=url,
                         max_mb=max_mb,
+                        max_duration=max_duration,
                         method="direct",
                         require_extension=False,
+                        transcode=transcode,
                     )
                     return [record]
                 except Exception as direct_exc:  # noqa: BLE001
@@ -1331,7 +1935,17 @@ def download_any(
 
     if _looks_direct(url) and not section:
         try:
-            return [download_direct(url, out_dir, source_page=url, max_mb=max_mb, method="direct")]
+            return [
+                download_direct(
+                    url,
+                    out_dir,
+                    source_page=url,
+                    max_mb=max_mb,
+                    max_duration=max_duration,
+                    method="direct",
+                    transcode=transcode,
+                )
+            ]
         except DirectDownloadError as direct_exc:
             if not direct_exc.fallback:
                 raise RuntimeError(f"direct download failed: {direct_exc}") from direct_exc
@@ -1344,13 +1958,15 @@ def download_any(
                             out_dir,
                             max_height=max_height,
                             max_mb=max_mb,
+                            max_duration=max_duration,
                             ytdlp=binary,
                             allow_install=False,
                             source_url=url,
                             timeout=timeout,
+                            transcode=transcode,
                         )
                     ]
-                except DownloadLimitError as ytdlp_exc:
+                except (DownloadLimitError, DurationLimitError) as ytdlp_exc:
                     raise RuntimeError(f"download stopped: {ytdlp_exc}") from ytdlp_exc
                 except Exception as ytdlp_exc:  # noqa: BLE001
                     raise RuntimeError(
@@ -1368,14 +1984,16 @@ def download_any(
                 section=section,
                 max_height=max_height,
                 max_mb=max_mb,
+                max_duration=max_duration,
                 ytdlp=ytdlp,
                 allow_install=False,
                 source_url=url,
                 timeout=timeout,
+                transcode=transcode,
             )
             _enrich_page_license(record["entry"], url)
             return [record]
-        except DownloadLimitError:
+        except (DownloadLimitError, DurationLimitError):
             raise
         except Exception as exc:  # noqa: BLE001
             ytdlp_error = str(exc)
@@ -1394,15 +2012,24 @@ def download_any(
             section=section,
             max_height=max_height,
             max_mb=max_mb,
+            max_duration=max_duration,
             allow_install=allow_install,
             timeout=timeout,
+            transcode=transcode,
         )
     except embed.NotHtmlError:
         # The URL was actually a direct media endpoint without a media extension.
         try:
             return [
                 download_direct(
-                    url, out_dir, source_page=url, max_mb=max_mb, method="direct", require_extension=False
+                    url,
+                    out_dir,
+                    source_page=url,
+                    max_mb=max_mb,
+                    max_duration=max_duration,
+                    method="direct",
+                    require_extension=False,
+                    transcode=transcode,
                 )
             ]
         except Exception as direct_exc:  # noqa: BLE001
@@ -1509,9 +2136,11 @@ def download_open_result(
     out_dir: Any,
     *,
     max_mb: int = 0,
+    max_duration: int = 0,
     max_height: int = 1080,
     timeout: int = 900,
     allow_install: bool = True,
+    transcode: Optional[str] = None,
 ) -> dict:
     """Download one scout result (Wikimedia, Openverse, NASA, Internet Archive)."""
     direct = resolve_open_media_url(result)
@@ -1527,8 +2156,10 @@ def download_open_result(
         license_str=result.get("license"),
         license_url=result.get("license_url"),
         max_mb=max_mb,
+        max_duration=max_duration,
         method="open-direct",
         require_extension=False,
+        transcode=transcode,
         extra={
             "open_source": source,
             "open_kind": result.get("kind"),
@@ -1594,6 +2225,7 @@ def run_find(
     max_mb: int = 0,
     allow_install: bool = True,
     timeout: int = 900,
+    transcode: Optional[str] = None,
 ) -> dict:
     subject, auto_shots = split_best_shots_subject(subject_arg)
     if auto_shots and not pack and not angles_arg and not shots:
@@ -1726,10 +2358,12 @@ def run_find(
                             target_dir,
                             max_height=max_height,
                             max_mb=max_mb,
+                            max_duration=max_duration,
                             ytdlp=ytdlp,
                             allow_install=False,
                             source_url=candidate["url"],
                             timeout=timeout,
+                            transcode=transcode,
                         )
                         record["entry"]["angle"] = angle_obj["name"]
                         manifest_entries.append(record["entry"])
@@ -1772,6 +2406,7 @@ def run_find(
                     max_height=max_height,
                     timeout=timeout,
                     allow_install=allow_install,
+                    transcode=transcode,
                 )
                 record["entry"]["angle"] = f"open:{result.get('source')}"
                 manifest_entries.append(record["entry"])
@@ -1894,6 +2529,14 @@ def inspect_urls(urls: list[str], probe_ytdlp: bool = True) -> list[dict]:
 # Rendering
 # --------------------------------------------------------------------------
 
+def _render_codec_suffix(entry: dict) -> str:
+    bits = [str(entry.get(key)) for key in ("video_codec", "audio_codec", "container") if entry.get(key)]
+    suffix = f" — codecs: {'/'.join(bits)}" if bits else ""
+    if entry.get("editor_ready") is False:
+        suffix += f" — warning: {_one_line(entry.get('codec_note') or 'not H.264/AAC MP4')}"
+    return suffix
+
+
 def render_download_markdown(payload: dict) -> str:
     lines: list[str] = []
     downloads = payload.get("downloads") or []
@@ -1903,7 +2546,10 @@ def render_download_markdown(payload: dict) -> str:
         lines.append("")
         for item in downloads:
             entry = item.get("entry") or {}
-            lines.append(f"- `{item.get('path')}` — {_one_line(entry.get('title'))} — licence signal: {_one_line(entry.get('license'))}")
+            lines.append(
+                f"- `{item.get('path')}` — {_one_line(entry.get('title'))} — licence signal: "
+                f"{_one_line(entry.get('license'))}{_render_codec_suffix(entry)}"
+            )
         lines.append("")
         if payload.get("manifest"):
             lines.append(f"Provenance: `{payload['manifest']}` · Credits: `{payload.get('credits')}`")
@@ -2019,7 +2665,10 @@ def render_find_markdown(payload: dict) -> str:
         lines.append("")
         for item in downloads:
             entry = item.get("entry") or {}
-            lines.append(f"- `{item.get('path')}` — [{item.get('angle')}] {_one_line(entry.get('title'))}")
+            lines.append(
+                f"- `{item.get('path')}` — [{item.get('angle')}] {_one_line(entry.get('title'))}"
+                f"{_render_codec_suffix(entry)}"
+            )
         if payload.get("manifest"):
             lines.append("")
             lines.append(f"Provenance: `{payload['manifest']}` · Credits: `{payload.get('credits')}`")
@@ -2059,6 +2708,7 @@ def cmd_find(args: argparse.Namespace) -> int:
             max_height=args.max_height,
             max_mb=args.max_mb,
             allow_install=not args.no_install,
+            transcode=getattr(args, "transcode", None),
         )
     except ValueError as exc:
         eprint(f"[sa] {exc}")
@@ -2087,8 +2737,10 @@ def cmd_download(args: argparse.Namespace) -> int:
                 section=args.section,
                 max_height=args.max_height,
                 max_mb=args.max_mb,
+                max_duration=getattr(args, "max_duration", 0),
                 limit=args.limit,
                 allow_install=not args.no_install,
+                transcode=getattr(args, "transcode", None),
             )
             all_records.extend(records)
             for record in records:
@@ -2209,7 +2861,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_find.add_argument("--max-duration", type=int, default=1800, metavar="SECONDS", help="skip YouTube candidates longer than this when downloading; 0 = no limit (default: 1800)")
     p_find.add_argument("--out", help="output directory (default for downloads: footage/<subject>)")
     p_find.add_argument("--max-height", type=int, default=1080, metavar="P", help="max video height for yt-dlp downloads (default: 1080)")
-    p_find.add_argument("--max-mb", type=int, default=0, metavar="N", help="max file size in MB for direct downloads; 0 = unlimited (default: 0)")
+    p_find.add_argument("--max-mb", type=int, default=0, metavar="N", help="max file size in MB for downloads (direct and yt-dlp); 0 = unlimited (default: 0)")
+    p_find.add_argument("--transcode", choices=("h264",), default=None, help="transcode downloads that are not H.264/AAC MP4 with ffmpeg (off by default; needs ffmpeg and ffprobe)")
     p_find.add_argument("--no-install", action="store_true", help="do not auto-install yt-dlp if missing")
     p_find.add_argument("--json", action="store_true", help="emit machine-readable JSON (downloads go to stderr)")
     p_find.set_defaults(func=cmd_find)
@@ -2224,7 +2877,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_download.add_argument("--embedded", action="store_true", help="parse the page HTML for embedded media instead of letting yt-dlp handle the page URL first")
     p_download.add_argument("--section", metavar="START-END", help="download only this time range (needs ffmpeg), e.g. 00:04:25-00:04:43")
     p_download.add_argument("--max-height", type=int, default=1080, metavar="P", help="max video height for yt-dlp downloads (default: 1080)")
-    p_download.add_argument("--max-mb", type=int, default=0, metavar="N", help="max file size in MB for direct downloads; 0 = unlimited (default: 0)")
+    p_download.add_argument("--max-mb", type=int, default=0, metavar="N", help="max file size in MB for downloads (direct and yt-dlp); 0 = unlimited (default: 0)")
+    p_download.add_argument("--max-duration", type=int, default=0, metavar="SECONDS", help="reject downloads longer than this and remove the file; with --section the clip length is checked; 0 = no limit (default: 0)")
+    p_download.add_argument("--transcode", choices=("h264",), default=None, help="transcode downloads that are not H.264/AAC MP4 with ffmpeg (off by default; needs ffmpeg and ffprobe)")
     p_download.add_argument("--limit", type=int, default=1, metavar="N", help="with --embedded, download up to N embedded candidates (default: 1)")
     p_download.add_argument("--no-install", action="store_true", help="do not auto-install yt-dlp if missing")
     p_download.add_argument("--json", action="store_true", help="emit machine-readable JSON (progress goes to stderr)")
