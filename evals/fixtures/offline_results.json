@@ -1,0 +1,3004 @@
+{
+  "schema": 1,
+  "note": "Hand-authored mock/simulated candidate results for offline scorer regression. These are NOT live measurements and do NOT represent real retrieval quality; all URLs use example.invalid and no media is included.",
+  "results": {
+    "multiangle-hamilton-best-shots": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Lewis Hamilton's Best Moments | 2021 F1 Season",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "best moments",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/lewis-hamilton-s-best-moments-2021-f1-season"
+        },
+        {
+          "title": "Lewis Capaldi - Someone You Loved (Live at Glastonbury)",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "highlights",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/lewis-capaldi-someone-you-loved-live-at-glastonbur"
+        },
+        {
+          "title": "Lewis Hamilton Interview After 2021 Abu Dhabi Grand Prix",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "interview",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/lewis-hamilton-interview-after-2021-abu-dhabi-gran"
+        },
+        {
+          "title": "Lewis Hamilton 2021 portrait.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/lewis-hamilton-2021-portrait-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Lewis Hamilton",
+        "pack": "generic",
+        "angle_names": [
+          "highlights",
+          "best moments",
+          "skills",
+          "celebration",
+          "interview",
+          "behind the scenes",
+          "slow motion",
+          "iconic moments"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "multiangle-serena-best-shots": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Serena Williams vs Venus Williams | 2001 US Open Final Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "highlights",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/serena-williams-vs-venus-williams-2001-us-open-fin"
+        },
+        {
+          "title": "Serena Williams Top 10 Moments at Wimbledon",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "best moments",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/serena-williams-top-10-moments-at-wimbledon"
+        },
+        {
+          "title": "Serena Williams retirement speech 2022",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "interview",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/serena-williams-retirement-speech-2022"
+        },
+        {
+          "title": "Serena Williams 2013.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/serena-williams-2013-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Serena Williams",
+        "pack": "generic",
+        "angle_names": [
+          "highlights",
+          "best moments",
+          "skills",
+          "celebration",
+          "interview",
+          "behind the scenes",
+          "slow motion",
+          "iconic moments"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "multiangle-verstappen-motorsport-pack": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Max Verstappen Onboard Pole Lap | 2021 Abu Dhabi",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "onboard",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/max-verstappen-onboard-pole-lap-2021-abu-dhabi"
+        },
+        {
+          "title": "Max Verstappen Overtakes | 2021 Season",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "overtakes",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/max-verstappen-overtakes-2021-season"
+        },
+        {
+          "title": "Max Verstappen Podium Celebration | 2021 Abu Dhabi",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "podium celebration",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/max-verstappen-podium-celebration-2021-abu-dhabi"
+        },
+        {
+          "title": "Max Verstappen Helmet Design 2024",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "helmet",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/max-verstappen-helmet-design-2024"
+        },
+        {
+          "title": "Max Verstappen 2021.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/max-verstappen-2021-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Max Verstappen",
+        "pack": "motorsport",
+        "angle_names": [
+          "onboard",
+          "overtakes",
+          "pole lap",
+          "podium celebration",
+          "helmet",
+          "race start",
+          "interview",
+          "title win"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "motorsport-verstappen-abu-dhabi-2021": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Max Verstappen's Final Lap | 2021 Abu Dhabi Grand Prix",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/max-verstappen-s-final-lap-2021-abu-dhabi-grand-pr"
+        },
+        {
+          "title": "Verstappen vs Hamilton: 2021 Abu Dhabi Title Decider Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/verstappen-vs-hamilton-2021-abu-dhabi-title-decide"
+        },
+        {
+          "title": "Max Verstappen 2021 Abu Dhabi.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/max-verstappen-2021-abu-dhabi-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Max Verstappen 2021 Abu Dhabi Grand Prix final lap",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "motorsport-senna-1990-suzuka-archive": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Ayrton Senna vs Alain Prost | 1990 Japanese Grand Prix Suzuka",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/ayrton-senna-vs-alain-prost-1990-japanese-grand-pr"
+        },
+        {
+          "title": "Ayrton Senna 1990 Suzuka: The First Corner Incident",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/ayrton-senna-1990-suzuka-the-first-corner-incident"
+        },
+        {
+          "title": "Ayrton Senna 1990 Suzuka archive",
+          "snippet": "unknown - check the item page",
+          "source": "archive",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/archive/ayrton-senna-1990-suzuka-archive"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Ayrton Senna 1990 Japanese Grand Prix Suzuka archive",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "motorsport-motogp-rossi-highlights": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Valentino Rossi's Greatest MotoGP Moments",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/valentino-rossi-s-greatest-motogp-moments"
+        },
+        {
+          "title": "Valentino Rossi: All Nine MotoGP Titles in Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/valentino-rossi-all-nine-motogp-titles-in-highligh"
+        },
+        {
+          "title": "Valentino Rossi 2008.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/valentino-rossi-2008-jpg"
+        },
+        {
+          "title": "Luca Marini MotoGP 2024 highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/luca-marini-motogp-2024-highlights"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Valentino Rossi MotoGP highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "motorsport-wrc-group-b-archive": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Group B Rally: The Most Insane Era in WRC History",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/group-b-rally-the-most-insane-era-in-wrc-history"
+        },
+        {
+          "title": "World Rally Championship Group B archive",
+          "snippet": "unknown - check the item page",
+          "source": "archive",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/archive/world-rally-championship-group-b-archive"
+        },
+        {
+          "title": "Lancia Delta S4 Group B.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/lancia-delta-s4-group-b-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "World Rally Championship Group B archive footage",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "cricket-ind-aus-2023-world-cup-final": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "India vs Australia 2023 World Cup Final: Key Wickets",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "wicket",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/india-vs-australia-2023-world-cup-final-key-wicket"
+        },
+        {
+          "title": "India vs Australia | 2023 World Cup Final Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "celebration",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/india-vs-australia-2023-world-cup-final-highlights"
+        },
+        {
+          "title": "World Cup Final 2023: Ahmedabad Crowd Moments",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "crowd",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/world-cup-final-2023-ahmedabad-crowd-moments"
+        },
+        {
+          "title": "Cricket World Cup 2023 final stadium.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/cricket-world-cup-2023-final-stadium-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "India vs Australia 2023 World Cup final",
+        "pack": "custom",
+        "angle_names": [
+          "wicket",
+          "celebration",
+          "crowd"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "cricket-wpl-2024-final": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Delhi Capitals vs Royal Challengers Bangalore | WPL 2024 Final Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/delhi-capitals-vs-royal-challengers-bangalore-wpl-"
+        },
+        {
+          "title": "WPL 2024 Final: RCB's Winning Moment",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/wpl-2024-final-rcb-s-winning-moment"
+        },
+        {
+          "title": "Women's Premier League 2024 final.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/women-s-premier-league-2024-final-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Women's Premier League 2024 final highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "cricket-ashes-2005-archive": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "England vs Australia 2005 Ashes: Best Moments",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/england-vs-australia-2005-ashes-best-moments"
+        },
+        {
+          "title": "The Ashes 2005 England v Australia archive",
+          "snippet": "unknown - check the item page",
+          "source": "archive",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/archive/the-ashes-2005-england-v-australia-archive"
+        },
+        {
+          "title": "Andrew Flintoff 2005 Ashes.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/andrew-flintoff-2005-ashes-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "2005 Ashes England Australia archive highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "cricket-stadium-crowd-image": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Cricket match crowd at stadium.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/cricket-match-crowd-at-stadium-jpg"
+        },
+        {
+          "title": "Cricket stadium stands filled with spectators.jpg",
+          "snippet": "CC BY 2.0",
+          "source": "openverse",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/openverse/cricket-stadium-stands-filled-with-spectators-jpg"
+        },
+        {
+          "title": "Baseball stadium crowd at night.jpg",
+          "snippet": "CC0 1.0",
+          "source": "openverse",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/openverse/baseball-stadium-crowd-at-night-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "cricket stadium crowd",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": [
+          "wikimedia",
+          "openverse"
+        ]
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "football-messi-2022-world-cup-final": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Lionel Messi 2022 World Cup Final Highlights vs France",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/lionel-messi-2022-world-cup-final-highlights-vs-fr"
+        },
+        {
+          "title": "Argentina vs France | 2022 World Cup Final Extended Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/argentina-vs-france-2022-world-cup-final-extended-"
+        },
+        {
+          "title": "Cristiano Ronaldo Al Nassr Goals 2024",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/cristiano-ronaldo-al-nassr-goals-2024"
+        },
+        {
+          "title": "Lionel Messi with World Cup trophy 2022.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/lionel-messi-with-world-cup-trophy-2022-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Lionel Messi 2022 World Cup final highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "football-chelsea-arsenal-wsl-2024": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Chelsea vs Arsenal | Women's Super League 2024 Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/chelsea-vs-arsenal-women-s-super-league-2024-highl"
+        },
+        {
+          "title": "Arsenal Women 2024: Chelsea WSL clash extended highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/arsenal-women-2024-chelsea-wsl-clash-extended-high"
+        },
+        {
+          "title": "Chelsea v Arsenal WSL 2024",
+          "snippet": "unknown - check the item page",
+          "source": "archive",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/archive/chelsea-v-arsenal-wsl-2024"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Chelsea vs Arsenal Women's Super League 2024 highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "football-afcon-2024-final": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Ivory Coast vs Nigeria | AFCON 2024 Final Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/ivory-coast-vs-nigeria-afcon-2024-final-highlights"
+        },
+        {
+          "title": "Africa Cup of Nations 2024 Final: Ivory Coast comeback",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/africa-cup-of-nations-2024-final-ivory-coast-comeb"
+        },
+        {
+          "title": "AFCON 2024 Final Nigeria Ivory Coast",
+          "snippet": "unknown - check the item page",
+          "source": "archive",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/archive/afcon-2024-final-nigeria-ivory-coast"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Ivory Coast Nigeria AFCON 2024 final highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "football-ucl-2024-final": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Real Madrid vs Borussia Dortmund | 2024 Champions League Final Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/real-madrid-vs-borussia-dortmund-2024-champions-le"
+        },
+        {
+          "title": "Champions League Final 2024: Real Madrid win 15th title",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/champions-league-final-2024-real-madrid-win-15th-t"
+        },
+        {
+          "title": "Real Madrid Champions League 2024 celebration.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/real-madrid-champions-league-2024-celebration-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Real Madrid vs Borussia Dortmund 2024 Champions League final highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "amfootball-super-bowl-lix": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Eagles vs Chiefs | Super Bowl LIX Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/eagles-vs-chiefs-super-bowl-lix-highlights"
+        },
+        {
+          "title": "Super Bowl LIX: Philadelphia Eagles championship moments",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/super-bowl-lix-philadelphia-eagles-championship-mo"
+        },
+        {
+          "title": "Super Bowl LIX stadium.jpg",
+          "snippet": "CC BY-SA 3.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/super-bowl-lix-stadium-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Super Bowl LIX Eagles Chiefs highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "amfootball-nfl-micd-up-pack": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "NFL Mic'd Up: Week 1 (2024 Season)",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "mic'd up",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/nfl-mic-d-up-week-1-2024-season"
+        },
+        {
+          "title": "NFL Top Touchdowns 2024",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "touchdowns",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/nfl-top-touchdowns-2024"
+        },
+        {
+          "title": "Mic'd Up: Chiefs vs Ravens",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "mic'd up",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/mic-d-up-chiefs-vs-ravens"
+        },
+        {
+          "title": "NFL football helmet.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/nfl-football-helmet-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "NFL mic'd up",
+        "pack": "american-football",
+        "angle_names": [
+          "touchdowns",
+          "catches",
+          "celebration",
+          "interview",
+          "draft highlights",
+          "mic'd up"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "amfootball-army-navy-2024": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Army vs Navy | 2024 College Football Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/army-vs-navy-2024-college-football-highlights"
+        },
+        {
+          "title": "Army Black Knights vs Navy Midshipmen 2024 extended highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/army-black-knights-vs-navy-midshipmen-2024-extende"
+        },
+        {
+          "title": "Army-Navy football game 2024.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/army-navy-football-game-2024-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Army vs Navy college football 2024 highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "amfootball-super-bowl-lviii": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Chiefs vs 49ers | Super Bowl LVIII Highlights (Overtime)",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/chiefs-vs-49ers-super-bowl-lviii-highlights-overti"
+        },
+        {
+          "title": "Super Bowl LVIII: Kansas City Chiefs win in overtime",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/super-bowl-lviii-kansas-city-chiefs-win-in-overtim"
+        },
+        {
+          "title": "Super Bowl LVIII Allegiant Stadium.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/super-bowl-lviii-allegiant-stadium-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Super Bowl LVIII 2024 Chiefs 49ers overtime highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "rugby-all-blacks-springboks-2023-final": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "South Africa vs New Zealand | Rugby World Cup 2023 Final Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/south-africa-vs-new-zealand-rugby-world-cup-2023-f"
+        },
+        {
+          "title": "Springboks win Rugby World Cup 2023 final vs All Blacks",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/springboks-win-rugby-world-cup-2023-final-vs-all-b"
+        },
+        {
+          "title": "Rugby World Cup 2023 Final South Africa New Zealand",
+          "snippet": "unknown - check the item page",
+          "source": "archive",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/archive/rugby-world-cup-2023-final-south-africa-new-zealan"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "All Blacks vs Springboks Rugby World Cup 2023 final highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "rugby-state-of-origin-2024-pack": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Queensland vs New South Wales | State of Origin 2024 Game 3 Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "tries",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/queensland-vs-new-south-wales-state-of-origin-2024"
+        },
+        {
+          "title": "State of Origin 2024: Maroons big hits",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "big hits",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/state-of-origin-2024-maroons-big-hits"
+        },
+        {
+          "title": "State of Origin Game 3 2024 crowd scenes",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "crowd",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/state-of-origin-game-3-2024-crowd-scenes"
+        },
+        {
+          "title": "State of Origin 2024 Suncorp Stadium.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/state-of-origin-2024-suncorp-stadium-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "State of Origin 2024 Game 3 Queensland New South Wales highlights",
+        "pack": "rugby",
+        "angle_names": [
+          "tries",
+          "big hits",
+          "celebration",
+          "interview",
+          "scrum",
+          "crowd"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "rugby-ireland-six-nations-2024": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Ireland vs England | Six Nations 2024 Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/ireland-vs-england-six-nations-2024-highlights"
+        },
+        {
+          "title": "Ireland win Six Nations 2024 Grand Slam at Twickenham",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/ireland-win-six-nations-2024-grand-slam-at-twicken"
+        },
+        {
+          "title": "Ireland vs France rugby league test highlights 2024",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/ireland-vs-france-rugby-league-test-highlights-202"
+        },
+        {
+          "title": "Ireland Six Nations 2024 trophy.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/ireland-six-nations-2024-trophy-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Ireland Six Nations 2024 Grand Slam highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "rugby-nrl-grand-final-2024": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Penrith Panthers vs Melbourne Storm | 2024 NRL Grand Final Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/penrith-panthers-vs-melbourne-storm-2024-nrl-grand"
+        },
+        {
+          "title": "NRL Grand Final 2024: Panthers four-peat highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/nrl-grand-final-2024-panthers-four-peat-highlights"
+        },
+        {
+          "title": "NRL Grand Final 2024 Accor Stadium.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/nrl-grand-final-2024-accor-stadium-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Penrith Panthers Melbourne Storm 2024 NRL Grand Final highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "basketball-stephen-curry-threes": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Stephen Curry's Greatest Three-Pointers of All Time",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/stephen-curry-s-greatest-three-pointers-of-all-tim"
+        },
+        {
+          "title": "Steph Curry Career Three Pointers Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/steph-curry-career-three-pointers-highlights"
+        },
+        {
+          "title": "Stephen Curry 2019.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/stephen-curry-2019-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Stephen Curry career three pointers highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "basketball-wnba-finals-2024": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "New York Liberty vs Minnesota Lynx | WNBA Finals 2024 Game 5 Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/new-york-liberty-vs-minnesota-lynx-wnba-finals-202"
+        },
+        {
+          "title": "Liberty win first WNBA title 2024 Finals highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/liberty-win-first-wnba-title-2024-finals-highlight"
+        },
+        {
+          "title": "New York Liberty 2024 WNBA champions.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/new-york-liberty-2024-wnba-champions-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "WNBA Finals 2024 New York Liberty Minnesota Lynx highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "basketball-euroleague-final-four-2024": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Panathinaikos vs Real Madrid | EuroLeague Final 2024 Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/panathinaikos-vs-real-madrid-euroleague-final-2024"
+        },
+        {
+          "title": "EuroLeague Final Four 2024: Panathinaikos win seventh title",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/euroleague-final-four-2024-panathinaikos-win-seven"
+        },
+        {
+          "title": "Panathinaikos EuroLeague 2024 celebration.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/panathinaikos-euroleague-2024-celebration-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "EuroLeague Final Four 2024 Panathinaikos Real Madrid highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "niche-kabaddi-pkl-season-10-final": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Puneri Paltan vs Haryana Steelers | PKL Season 10 Final Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/puneri-paltan-vs-haryana-steelers-pkl-season-10-fi"
+        },
+        {
+          "title": "Pro Kabaddi League Season 10 Final: Puneri Paltan champions",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/pro-kabaddi-league-season-10-final-puneri-paltan-c"
+        },
+        {
+          "title": "Pro Kabaddi League 2024 final.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/pro-kabaddi-league-2024-final-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Pro Kabaddi League season 10 final highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "niche-snooker-world-championship-2024": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Kyren Wilson vs Jak Jones | World Snooker Championship 2024 Final Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/kyren-wilson-vs-jak-jones-world-snooker-championsh"
+        },
+        {
+          "title": "World Snooker Championship 2024: Kyren Wilson wins first title",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/world-snooker-championship-2024-kyren-wilson-wins-"
+        },
+        {
+          "title": "Kyren Wilson 2024.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/kyren-wilson-2024-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "World Snooker Championship 2024 final Kyren Wilson Jak Jones highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "niche-surfing-pipeline-2024": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Pipeline 2024: Best Waves and Final Highlights | WSL",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/pipeline-2024-best-waves-and-final-highlights-wsl"
+        },
+        {
+          "title": "Banzai Pipeline surfing highlights 2024",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/banzai-pipeline-surfing-highlights-2024"
+        },
+        {
+          "title": "Pipeline surfing 2024.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/pipeline-surfing-2024-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Pipeline surfing 2024 final highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "niche-volleyball-vnl-2024-women": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Italy vs Japan | Women's Volleyball Nations League 2024 Final Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/italy-vs-japan-women-s-volleyball-nations-league-2"
+        },
+        {
+          "title": "VNL 2024 Women's Final: Italy crowned champions",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/vnl-2024-women-s-final-italy-crowned-champions"
+        },
+        {
+          "title": "Italy women's volleyball team 2024.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/italy-women-s-volleyball-team-2024-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Women's Volleyball Nations League 2024 final Italy Japan highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "niche-pwhl-walter-cup-2024": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Minnesota vs Boston | PWHL Walter Cup Final 2024 Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/minnesota-vs-boston-pwhl-walter-cup-final-2024-hig"
+        },
+        {
+          "title": "PWHL Minnesota win first Walter Cup 2024",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/pwhl-minnesota-win-first-walter-cup-2024"
+        },
+        {
+          "title": "PWHL Minnesota Walter Cup 2024.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/pwhl-minnesota-walter-cup-2024-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "PWHL Minnesota 2024 Walter Cup final highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "niche-gaelic-football-2024-final": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Armagh vs Galway | All-Ireland Senior Football Final 2024 Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/armagh-vs-galway-all-ireland-senior-football-final"
+        },
+        {
+          "title": "All-Ireland 2024: Armagh win second Sam Maguire",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/all-ireland-2024-armagh-win-second-sam-maguire"
+        },
+        {
+          "title": "Armagh GAA 2024.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/armagh-gaa-2024-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "All-Ireland Senior Football Championship 2024 final Armagh Galway highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "launch-apple-iphone-16-keynote": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Apple Event - September 9, 2024 | iPhone 16 Keynote",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/apple-event-september-9-2024-iphone-16-keynote"
+        },
+        {
+          "title": "iPhone 16 Pro and iPhone 16 | Apple",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/iphone-16-pro-and-iphone-16-apple"
+        },
+        {
+          "title": "Apple iPhone 16 Pro.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/apple-iphone-16-pro-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Apple iPhone 16 September 2024 event keynote",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "launch-google-pixel-9-keynote": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Made by Google 2024 - Pixel 9 and Pixel 9 Pro Launch Keynote",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/made-by-google-2024-pixel-9-and-pixel-9-pro-launch"
+        },
+        {
+          "title": "Google Pixel 9 Pro: Official Launch Film",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/google-pixel-9-pro-official-launch-film"
+        },
+        {
+          "title": "Google Pixel 9 Pro.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/google-pixel-9-pro-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Google Pixel 9 launch event August 2024 keynote",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "launch-samsung-unpacked-s24": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Samsung Galaxy Unpacked 2024: Galaxy S24 Series Revealed",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/samsung-galaxy-unpacked-2024-galaxy-s24-series-rev"
+        },
+        {
+          "title": "Galaxy S24 Ultra | Official Samsung Launch Film",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/galaxy-s24-ultra-official-samsung-launch-film"
+        },
+        {
+          "title": "Samsung Galaxy S24 Ultra.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/samsung-galaxy-s24-ultra-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Samsung Galaxy Unpacked January 2024 Galaxy S24 launch keynote",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "launch-openai-devday-2024": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "OpenAI DevDay 2024 Opening Keynote",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/openai-devday-2024-opening-keynote"
+        },
+        {
+          "title": "OpenAI DevDay 2024: Everything announced",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/openai-devday-2024-everything-announced"
+        },
+        {
+          "title": "OpenAI DevDay 2024 stage.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/openai-devday-2024-stage-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "OpenAI DevDay 2024 keynote",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "launch-spacex-starship-flight-test": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "SpaceX Starship Integrated Flight Test: Launch and Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/spacex-starship-integrated-flight-test-launch-and-"
+        },
+        {
+          "title": "Starship Super Heavy | Flight Test Recap",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/starship-super-heavy-flight-test-recap"
+        },
+        {
+          "title": "SpaceX Starship Integrated Flight Test launch",
+          "snippet": "unknown - check the item page",
+          "source": "archive",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/archive/spacex-starship-integrated-flight-test-launch"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "SpaceX Starship Integrated Flight Test launch highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "archive-prelinger-factory-1950s": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Factory assembly line (1950s) - Prelinger Archives",
+          "snippet": "unknown - check the item page",
+          "source": "archive",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/archive/factory-assembly-line-1950s-prelinger-archives"
+        },
+        {
+          "title": "Automobile manufacturing plant, 1955",
+          "snippet": "unknown - check the item page",
+          "source": "archive",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/archive/automobile-manufacturing-plant-1955"
+        },
+        {
+          "title": "Industrial manufacturing footage, 1950s",
+          "snippet": "unknown - check the item page",
+          "source": "archive",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/archive/industrial-manufacturing-footage-1950s"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "1950s factory assembly line",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": [
+          "archive"
+        ]
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "archive-apollo-11-nasa": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Apollo 11 Moonwalk (1969)",
+          "snippet": "NASA media usage guidelines",
+          "source": "nasa",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/nasa/apollo-11-moonwalk-1969"
+        },
+        {
+          "title": "Apollo 11: Landing on the Moon",
+          "snippet": "NASA media usage guidelines",
+          "source": "nasa",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/nasa/apollo-11-landing-on-the-moon"
+        },
+        {
+          "title": "Apollo 11 Eyewitness News coverage",
+          "snippet": "unknown - check the item page",
+          "source": "archive",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/archive/apollo-11-eyewitness-news-coverage"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Apollo 11 Moon landing",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": [
+          "nasa",
+          "archive"
+        ]
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "archive-1928-amsterdam-olympics": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [],
+      "errors": [
+        {
+          "source": "open:archive/video",
+          "message": "HTTP 503 from archive.org (mock upstream error)"
+        }
+      ],
+      "observed": {
+        "subject": "1928 Amsterdam Olympics archive film",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "archive-1966-world-cup-final": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "1966 World Cup Final | England vs West Germany | Archive Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/1966-world-cup-final-england-vs-west-germany-archi"
+        },
+        {
+          "title": "1966 FIFA World Cup Final - Wembley archive film",
+          "snippet": "unknown - check the item page",
+          "source": "archive",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/archive/1966-fifa-world-cup-final-wembley-archive-film"
+        },
+        {
+          "title": "Wembley Stadium 1966 World Cup final.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/wembley-stadium-1966-world-cup-final-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "1966 World Cup final archive film England West Germany",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "archive-1906-san-francisco-earthquake": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "San Francisco 1906 Earthquake: Rare Archive Film",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/san-francisco-1906-earthquake-rare-archive-film"
+        },
+        {
+          "title": "San Francisco Earthquake and Fire, April 18, 1906",
+          "snippet": "unknown - check the item page",
+          "source": "archive",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/archive/san-francisco-earthquake-and-fire-april-18-1906"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "San Francisco 1906 earthquake archive film",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "people-marie-curie-archive": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Marie Curie in her laboratory.jpg",
+          "snippet": "Public domain",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/marie-curie-in-her-laboratory-jpg"
+        },
+        {
+          "title": "Marie Curie 1920.jpg",
+          "snippet": "Public domain",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/marie-curie-1920-jpg"
+        },
+        {
+          "title": "Marie Curie Nobel Prize 1911",
+          "snippet": "unknown - check the item page",
+          "source": "archive",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/archive/marie-curie-nobel-prize-1911"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Marie Curie archive photographs",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "people-nelson-mandela-1994": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Nelson Mandela 1994 Inauguration | Archive Footage",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/nelson-mandela-1994-inauguration-archive-footage"
+        },
+        {
+          "title": "Nelson Mandela inauguration 1994",
+          "snippet": "unknown - check the item page",
+          "source": "archive",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/archive/nelson-mandela-inauguration-1994"
+        },
+        {
+          "title": "Nelson Mandela 1994.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/nelson-mandela-1994-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Nelson Mandela 1994 inauguration archive",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "people-ada-lovelace-image": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Ada Lovelace portrait by Margaret Sarah Carpenter.jpg",
+          "snippet": "Public domain",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/ada-lovelace-portrait-by-margaret-sarah-carpenter-"
+        },
+        {
+          "title": "Ada Lovelace, 1840 portrait",
+          "snippet": "CC0 1.0",
+          "source": "openverse",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/openverse/ada-lovelace-1840-portrait"
+        },
+        {
+          "title": "Linda Lovelace movie poster",
+          "snippet": "CC BY 2.0",
+          "source": "openverse",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/openverse/linda-lovelace-movie-poster"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Ada Lovelace portrait",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": [
+          "wikimedia",
+          "openverse"
+        ]
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "people-queen-elizabeth-coronation-1953": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "The Coronation of Queen Elizabeth II (1953) | Archive Film",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/the-coronation-of-queen-elizabeth-ii-1953-archive-"
+        },
+        {
+          "title": "Coronation of Queen Elizabeth II 1953",
+          "snippet": "unknown - check the item page",
+          "source": "archive",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/archive/coronation-of-queen-elizabeth-ii-1953"
+        },
+        {
+          "title": "Queen Elizabeth II Coronation 1953 newsreel",
+          "snippet": "unknown - check the item page",
+          "source": "archive",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/archive/queen-elizabeth-ii-coronation-1953-newsreel"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Queen Elizabeth II coronation 1953 archive film",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "product-pixel-10-press-renders": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Google Pixel 10 Pro XL: Official Hands-On",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/google-pixel-10-pro-xl-official-hands-on"
+        },
+        {
+          "title": "Google Pixel 10 Pro official render.png",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/google-pixel-10-pro-official-render-png"
+        },
+        {
+          "title": "Pixel 10 press render",
+          "snippet": "CC BY 4.0",
+          "source": "openverse",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/openverse/pixel-10-press-render"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Google Pixel 10 official press renders",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "product-iphone-17-pro-press-images": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "iPhone 17 Pro and iPhone 17 Pro Max | Apple",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/iphone-17-pro-and-iphone-17-pro-max-apple"
+        },
+        {
+          "title": "iPhone 17 Pro colors.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/iphone-17-pro-colors-jpg"
+        },
+        {
+          "title": "Apple iPhone 17 Pro press image",
+          "snippet": "CC0 1.0",
+          "source": "openverse",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/openverse/apple-iphone-17-pro-press-image"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "iPhone 17 Pro official press images",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "product-tesla-cybertruck-delivery-event": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Tesla Cybertruck Delivery Event 2023 | Full Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/tesla-cybertruck-delivery-event-2023-full-highligh"
+        },
+        {
+          "title": "Cybertruck delivery event: first Tesla Cybertrucks handed over",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/cybertruck-delivery-event-first-tesla-cybertrucks-"
+        },
+        {
+          "title": "Tesla Cybertruck 2023.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/tesla-cybertruck-2023-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Tesla Cybertruck delivery event 2023 highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "product-playstation-5-pro-reveal": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "PlayStation 5 Pro | Technical Presentation Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/playstation-5-pro-technical-presentation-highlight"
+        },
+        {
+          "title": "PS5 Pro Reveal Trailer | PlayStation",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/ps5-pro-reveal-trailer-playstation"
+        },
+        {
+          "title": "PlayStation 5 Pro.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/playstation-5-pro-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "PlayStation 5 Pro reveal September 2024 trailer",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "place-fushimi-inari-kyoto": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Fushimi Inari Taisha: Walking Through 10,000 Torii Gates in Kyoto",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/fushimi-inari-taisha-walking-through-10-000-torii-"
+        },
+        {
+          "title": "Fushimi Inari Taisha torii gates.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/fushimi-inari-taisha-torii-gates-jpg"
+        },
+        {
+          "title": "Kyoto Fushimi Inari shrine path.jpg",
+          "snippet": "CC BY 2.0",
+          "source": "openverse",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/openverse/kyoto-fushimi-inari-shrine-path-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Fushimi Inari Taisha torii gates Kyoto",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "place-machu-picchu-aerial": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Machu Picchu from Above | 4K Aerial Drone Footage",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/machu-picchu-from-above-4k-aerial-drone-footage"
+        },
+        {
+          "title": "Machu Picchu aerial view.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/machu-picchu-aerial-view-jpg"
+        },
+        {
+          "title": "Machu Picchu Peru: Inca Citadel drone tour",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/machu-picchu-peru-inca-citadel-drone-tour"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Machu Picchu aerial drone footage",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "place-venice-grand-canal": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Venice Grand Canal Gondola Ride | 4K Walking Tour",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/venice-grand-canal-gondola-ride-4k-walking-tour"
+        },
+        {
+          "title": "Grand Canal Venice gondola.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/grand-canal-venice-gondola-jpg"
+        },
+        {
+          "title": "Venice Canal Grande gondola.jpg",
+          "snippet": "CC BY 2.0",
+          "source": "openverse",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/openverse/venice-canal-grande-gondola-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Venice Grand Canal gondola footage",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "place-sydney-opera-house-timelapse": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Sydney Opera House Timelapse | Sydney Harbour Day to Night",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/sydney-opera-house-timelapse-sydney-harbour-day-to"
+        },
+        {
+          "title": "Sydney Opera House from harbour.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/sydney-opera-house-from-harbour-jpg"
+        },
+        {
+          "title": "Sydney Opera House harbour sunset",
+          "snippet": "CC BY 2.0",
+          "source": "openverse",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/openverse/sydney-opera-house-harbour-sunset"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Sydney Opera House harbour timelapse",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "place-hawa-mahal-jaipur": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Taj Mahal Agra sunrise tour 4K",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/taj-mahal-agra-sunrise-tour-4k"
+        },
+        {
+          "title": "Udaipur City Palace.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/udaipur-city-palace-jpg"
+        },
+        {
+          "title": "Delhi street food morning",
+          "snippet": "CC BY 2.0",
+          "source": "openverse",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/openverse/delhi-street-food-morning"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Hawa Mahal Jaipur morning streets",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "nonenglish-boca-river-superclasico": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Boca Juniors vs River Plate | Superclasico Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/boca-juniors-vs-river-plate-superclasico-highlight"
+        },
+        {
+          "title": "Resumen Boca vs River en La Bombonera",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/resumen-boca-vs-river-en-la-bombonera"
+        },
+        {
+          "title": "Real Madrid vs Barcelona | El Clasico 2024 Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/real-madrid-vs-barcelona-el-clasico-2024-highlight"
+        },
+        {
+          "title": "Boca Juniors River Plate La Bombonera.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/boca-juniors-river-plate-la-bombonera-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Boca Juniors vs River Plate superclasico highlights La Bombonera",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "nonenglish-koshien-2024-japanese": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "【2024夏】全国高校野球選手権 決勝 京都国際×関東第一 ハイライト",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/2024"
+        },
+        {
+          "title": "甲子園 2024 決勝 京都国際 関東第一 ハイライト",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/2024"
+        },
+        {
+          "title": "MLB 2024 開幕戦 ハイライト",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/mlb-2024"
+        },
+        {
+          "title": "Koshien Stadium 2024.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/koshien-stadium-2024-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "甲子園 決勝 2024 高校野球 ハイライト",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "nonenglish-real-madrid-barcelona-clasico": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Real Madrid vs Barcelona | El Clasico 2024 Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/real-madrid-vs-barcelona-el-clasico-2024-highlight"
+        },
+        {
+          "title": "Resumen Real Madrid 0-4 Barcelona El Clasico",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/resumen-real-madrid-0-4-barcelona-el-clasico"
+        },
+        {
+          "title": "El Clasico 2024 Santiago Bernabeu.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/el-clasico-2024-santiago-bernabeu-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Real Madrid vs Barcelona El Clasico 2024 highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "nonenglish-ipl-2024-hindi": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "KKR vs SRH | IPL 2024 Final Highlights | आईपीएल फाइनल",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/kkr-vs-srh-ipl-2024-final-highlights"
+        },
+        {
+          "title": "IPL 2024 फाइनल: Kolkata Knight Riders का खिताबी जीत",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/ipl-2024-kolkata-knight-riders"
+        },
+        {
+          "title": "Kolkata Knight Riders IPL 2024.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/kolkata-knight-riders-ipl-2024-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "आईपीएल 2024 फाइनल KKR SRH हाइलाइट्स",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "nonenglish-tour-de-france-2024-french": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Tour de France 2024 - Etape 21 : Nice / Monaco contre-la-montre, resume",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/tour-de-france-2024-etape-21-nice-monaco-contre-la"
+        },
+        {
+          "title": "Resume etape 21 Tour de France 2024 : victoire de Pogacar a Nice",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/resume-etape-21-tour-de-france-2024-victoire-de-po"
+        },
+        {
+          "title": "Tadej Pogacar Tour de France 2024.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/tadej-pogacar-tour-de-france-2024-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Tour de France 2024 etape 21 Nice contre-la-montre resume",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "nonenglish-flamengo-palmeiras-portuguese": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Flamengo x Palmeiras | Melhores Momentos | Brasileirao 2024",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/flamengo-x-palmeiras-melhores-momentos-brasileirao"
+        },
+        {
+          "title": "Resumo Flamengo 1 x 0 Palmeiras no Maracana",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/resumo-flamengo-1-x-0-palmeiras-no-maracana"
+        },
+        {
+          "title": "Flamengo x Palmeiras Maracana 2024.jpg",
+          "snippet": "CC BY-SA 4.0",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/flamengo-x-palmeiras-maracana-2024-jpg"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Flamengo x Palmeiras 2024 melhores momentos Brasileirao",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "noresult-martian-cricket-world-cup": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "ICC Cricket World Cup 2023 Final Highlights",
+          "snippet": "",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/icc-cricket-world-cup-2023-final-highlights"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "1897 Martian Cricket World Cup final highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "noresult-westeros-premier-league": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [],
+      "errors": [],
+      "observed": {
+        "subject": "Westeros Premier League 2025 cup final highlights",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "noresult-underwater-badminton-1823": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [],
+      "errors": [],
+      "observed": {
+        "subject": "Underwater badminton championship final 1823",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "noresult-jupiter-lacrosse-2025": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [],
+      "errors": [],
+      "observed": {
+        "subject": "Fourth Moon of Jupiter intercollegiate lacrosse final 2025",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline scorer regression"
+    },
+    "page-static-html-video": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [],
+      "errors": [],
+      "observed": {
+        "media_kinds": [
+          "direct"
+        ],
+        "candidate_paths": [
+          "/clip.mp4"
+        ],
+        "license_url": "https://creativecommons.org/licenses/by/4.0/",
+        "title": "Static Video Demo",
+        "downloaded": true,
+        "download_method": "embedded-direct",
+        "manifest_written": true,
+        "credits_written": true
+      },
+      "note": "hand-authored mock CLI observation for offline regression; live values come from --check-fixtures"
+    },
+    "page-js-embedded-player": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [],
+      "errors": [],
+      "observed": {
+        "media_kinds": [
+          "direct"
+        ],
+        "candidate_paths": [
+          "/clip.mp4"
+        ],
+        "title": "JS Player Demo"
+      },
+      "note": "hand-authored mock CLI observation for offline regression; live values come from --check-fixtures"
+    },
+    "page-iframe-player": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [],
+      "errors": [],
+      "observed": {
+        "media_kinds": [
+          "iframe"
+        ],
+        "candidate_paths": [
+          "/embed/abc123"
+        ],
+        "candidate_hosts": [
+          "www.youtube.com"
+        ],
+        "title": "Iframe Player Demo"
+      },
+      "note": "hand-authored mock CLI observation for offline regression; live values come from --check-fixtures"
+    },
+    "page-empty-no-media": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [],
+      "errors": [],
+      "observed": {
+        "empty_candidates": true,
+        "note_present": true,
+        "title": "Empty Page"
+      },
+      "note": "hand-authored mock CLI observation for offline regression; live values come from --check-fixtures"
+    },
+    "download-direct-mp4": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [],
+      "errors": [],
+      "observed": {
+        "exit_code": 0,
+        "downloaded": true,
+        "method": "direct",
+        "manifest_written": true,
+        "credits_written": true,
+        "rights_note_present": true,
+        "disclaimer_present": true
+      },
+      "note": "hand-authored mock CLI observation for offline regression; live values come from --check-fixtures"
+    },
+    "download-section-ytdlp": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [],
+      "errors": [],
+      "observed": {
+        "exit_code": 0,
+        "downloaded": true,
+        "method": "yt-dlp",
+        "section": "00:04:25-00:04:43",
+        "section_forwarded": true,
+        "manifest_section_matches": true,
+        "manifest_written": true
+      },
+      "note": "hand-authored mock CLI observation for offline regression; live values come from --check-fixtures"
+    },
+    "download-section-missing-tools": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [],
+      "errors": [],
+      "observed": {
+        "exit_code": 1,
+        "failed_cleanly": true,
+        "error_mentions_ytdlp": true,
+        "downloaded_nothing": true
+      },
+      "note": "hand-authored mock CLI observation for offline regression; live values come from --check-fixtures"
+    }
+  }
+}

@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.9", "3.12", "3.14"]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Unit tests (offline, no network)
+        run: python -m unittest discover -s tests -v
+
+      - name: Syntax check all scripts
+        run: python -m py_compile skills/source-anything/scripts/sa.py skills/source-anything/scripts/embed.py skills/source-anything/scripts/scout.py scripts/run_evals.py scripts/check_docs.py
+
+      - name: Documentation and CLI consistency
+        run: python scripts/check_docs.py
+
+      - name: Offline evals with local loopback fixture checks
+        run: python scripts/run_evals.py --check-fixtures --fail-under-top3-usable 0.9 --max-wrong-entity-rate 0.2 --fail-under-behavior-pass 0.95 --out evals/ci-report.md --json-out evals/ci-report.json
