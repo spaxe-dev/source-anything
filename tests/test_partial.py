@@ -470,6 +470,7 @@ class Mp4PartialTests(unittest.TestCase):
         fake_record = {"entry": {"file": "fallback.mp4", "method": "yt-dlp", "section": "2-4"}, "path": "/tmp/fallback.mp4"}
         stderr = io.StringIO()
         with mock.patch.object(partial, "partial_download", side_effect=partial.PartialFallback("not supported")), \
+                mock.patch.object(sa, "find_ytdlp", return_value="/fake/yt-dlp"), \
                 mock.patch.object(sa, "download_via_ytdlp", return_value=fake_record) as legacy, \
                 contextlib.redirect_stderr(stderr):
             records = sa.download_any(
