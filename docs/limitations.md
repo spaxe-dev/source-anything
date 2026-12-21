@@ -89,7 +89,7 @@ Current as of **Source Anything v0.3.0** (merged flaw-fix build, 2026-12-22; dir
 
 - **Unit/integration tests:** offline suite (`python3 -m unittest discover -s tests`) covers CLI, research, verification, open search, embedded extraction, optional render adapters (mocked), downloads (local servers/fake yt-dlp), licence signals, manifests, evals and docs consistency. Local loopback fixtures only; no external network required.
 - **Evals:** `evals/` contains 72 cases across sports, launches, archives, people, products, places, non-English queries, no-result queries, embedded pages and downloads. `scripts/run_evals.py` runs an offline fixture regression (hand-authored mock results — **not a live quality claim**) and an opt-in, metadata-only live baseline.
-- **Live baseline is small and volatile.** The recorded 10-case live sample (2026-12-21, pre-merge v0.2.1 code) measured top-3 usable 88.9%, wrong-entity 20.0%, graceful no-result 0/1, behaviour pass 90.0%, mean latency ~6.4 s; earlier same-day runs varied (top-3 9/9 twice, wrong-entity 2/10 and 1/10). Openverse 429s and YouTube ranking drift affect numbers. A refreshed merged-build baseline is in `evals/live-report.md` when generated.
+- **Live baseline is small and volatile.** The refreshed 10-case live sample (generated 2026-12-21 18:56 UTC at commit `c9ecd0f`; see `evals/live-report.md`) measured top-3 usable 100.0% (9/9), wrong-entity 10.0% (1/10), graceful no-result 0/1, behaviour pass 90.0% (9/10), mean latency ~14.6 s, with one Openverse 429. Earlier same-day runs varied widely (top-3 9/9, 9/9 and 8/9; wrong-entity 1/10–2/10; graceful no-result 0/1 or 1/1; source errors 1–5; mean latency 5.7–7.7 s). Search ranking, upstream rate limits and network latency drive the differences. A fictional no-result query still returned a real highlight and needs human/agent filtering.
 - **Scorer limits:** keyword/alias/forbidden heuristic over title/snippet only; no frame quality, duration or licence judgement. Offline numbers must never be presented as live quality.
 - **CI:** `.github/workflows/ci.yml` defines Ubuntu/macOS/Windows × Python 3.9/3.12/3.14: unit tests, `py_compile` of all scripts, `check_docs.py`, offline evals with loopback fixture checks and thresholds. `live-evals.yml` is manual/weekly, no secrets. These workflows were authored and tested locally, not yet executed on GitHub-hosted runners in this build.
 
@@ -99,8 +99,8 @@ Current as of **Source Anything v0.3.0** (merged flaw-fix build, 2026-12-22; dir
 
 | Area | Status in this build (2026-12-22, Linux environment) |
 |---|---|
-| Linux, Python 3.14.10 | Full offline suite and live smokes passed; final counts are reported with the release commit. |
-| Python 3.9 / 3.12 | Checked via `uv` in this integration pass when available (see release notes/CI); scripts target 3.9+ stdlib syntax. |
+| Linux, Python 3.14.10 | 381 unit tests pass; docs checks 6/6; offline fixture checks pass and bounded live evals ran locally (reports in `evals/`); live smokes for research, deep verification, downloads and codec fields passed. |
+| Python 3.9 / 3.12 | 381 unit tests pass under `uv run --no-project --python 3.9` and `--python 3.12` on Linux (2026-12-21); scripts target 3.9+ stdlib syntax. |
 | `yt-dlp` | 2026.12.12 from `/tmp/yt-dlp` via `YT_DLP`; auto-install + SHA-256 verification was exercised live on Linux. |
 | `ffmpeg` / `ffprobe` | 9.1 on `PATH`; H.264/AAC selection, codec fields, `--section`, `--max-duration` and `--transcode h264` verified live for supported paths. |
 | Optional render backends | Neither Playwright nor Obscura installed; adapters and missing-backend errors are unit-tested/mocked, not live-rendered here. |
