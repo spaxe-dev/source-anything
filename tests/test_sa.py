@@ -286,9 +286,11 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(entry["license_checked_on"], "https://example.org/page")
 
         platform_entry = {"license": sa.NO_LICENSE, "license_url": None, "extractor": "Youtube"}
-        with mock.patch.object(sa.embed, "fetch_html") as fetch:
+        with mock.patch.object(
+            sa.embed, "fetch_html", return_value=("https://www.youtube.com/watch?v=x", "<html></html>")
+        ) as fetch:
             sa._enrich_page_license(platform_entry, "https://www.youtube.com/watch?v=x")
-            fetch.assert_not_called()
+            fetch.assert_called_once()
         self.assertIsNone(platform_entry["license_url"])
 
     def test_render_find_markdown_without_youtube(self) -> None:

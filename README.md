@@ -76,7 +76,7 @@ source-anything/
 ├── docs/
 │   ├── showcase.md                   # dated real runs and outputs
 │   └── limitations.md                # honest limits with mitigations
-├── evals/                            # 72-case dataset, offline fixtures, labelled baselines, README
+├── evals/                            # 82-case dataset, offline fixtures, labelled baselines, README
 ├── tests/                            # offline unittest suite and local loopback fixtures
 ├── scripts/
 │   ├── run_evals.py                  # offline/live eval runner + loopback fixture checks
@@ -232,8 +232,8 @@ The agent-facing workflow is in [SKILL.md](skills/source-anything/SKILL.md), bac
 - **Verification is heuristic, not visual.** Confidence/signals and `--deep` use titles, channels, descriptions, durations, chapters and English captions only; there is no frame/audio understanding. Alias tables and weights are hand-tuned. Clickbait, mislabelled clips and non-English titles can still fool it — check frames.
 - **Open archives remain noisy and rate-limited.** Openverse may return `429`, Wikimedia CirrusSearch can be busy, Archive full-text is noisy (mitigated by title-first search and fallbacks) and NASA renditions vary in size. Failures are surfaced.
 - **Optional render requires a user-installed backend.** No Playwright, browser or Obscura binary is bundled or auto-installed; JS-only/MSE/DRM pages still fail cleanly without a backend, and no stealth/anti-detection or access-control bypass is supported.
-- **Licence signals are not clearance.** Normalization covers Creative Commons/CC0/PDM plus standard YouTube/NASA labels; stock/editorial/press-kit/custom licences stay raw text. Page evidence can be incomplete or wrong; verify at source.
-- **Benchmarks are early.** The eval harness ships 72 cases, offline fixture checks and a 10-case live baseline (small and volatile — live results drift by day/region/rate limits). The CI matrix passes on GitHub-hosted Ubuntu 24.04, macOS and Windows with Python 3.9/3.12/3.14; Windows skips 35 POSIX-only fake-tool tests and the fake-tool section fixture check.
+- **Licence signals are not clearance.** Normalization covers Creative Commons/CC0/PDM plus standard YouTube/NASA labels; source-page rights evidence (Wikimedia Commons templates, Library of Congress rights statements, page rights statements) is recorded separately from uploader/platform metadata as page-level evidence, while stock/editorial/press-kit/custom licences stay raw text. Page evidence can be incomplete or wrong; verify at source.
+- **Benchmarks are early.** The eval harness ships 82 cases (including offline research-guard, licence-order, quality-filter and confidence-gate regression cases), offline fixture checks and a 10-case live baseline (small and volatile — live results drift by day/region/rate limits). The CI matrix passes on GitHub-hosted Ubuntu 24.04, macOS and Windows with Python 3.9/3.12/3.14; Windows skips 35 POSIX-only fake-tool tests and the fake-tool section fixture check.
 - **Downloads still depend on third parties.** yt-dlp formats/403s change over time; H.264 preference can pick a lower resolution than VP9/AV1 when only low-res H.264 exists (`--transcode h264` helps); without ffmpeg there is no merge/section/codec check; occasional YouTube 403s are normal and reported.
 
 Full list with mitigations: [docs/limitations.md](docs/limitations.md).

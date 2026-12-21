@@ -32,23 +32,41 @@ Licence signals can be incomplete, stale or wrong, and **scope matters**: a Crea
 
 ## 2. Structured licence signals
 
-`skills/source-anything/scripts/licensing.py` builds the signal layer used by `embed.py` and `sa.py`. It reads three kinds of evidence:
+`skills/source-anything/scripts/licensing.py` builds the signal layer used by `embed.py` and `sa.py`. It reads four kinds of evidence:
 
 - **HTML** (embedded pages and `sa.py inspect`):
   - explicit `<link rel="license">`, `<a rel="license">` and `<meta name="license">` (also `property="license"` / `itemprop="license"`);
   - JSON-LD `license` — `media-level` when attached to a `VideoObject`/`MediaObject` node, `page-level` on `WebPage`/`CreativeWork` and other page nodes;
+  - **source-page rights evidence**: Wikimedia Commons licence/PD templates (`class="licensetpl"` templates, licence/PD statements on Commons pages), Library of Congress rights statements (`No known restrictions on publication`, `No known U.S. copyright restrictions`, etc., including the Rights & Access section), and visible page-level licence/rights statements (Creative Commons licence names or public-domain/no-known-restrictions statements). These are recorded as `page-level` evidence for the underlying work, with `high` confidence for explicit Commons templates and LOC rights statements;
   - a low-confidence fallback for Creative Commons URLs in visible page text or plain `<a href>` links without `rel="license"` (flagged as footer text when it sits in `<footer>` or `role="contentinfo"`).
-  - Scripts, styles, `<noscript>`, `<template>`, comments, image/iframe/tracker URLs and Open Graph image attributes are ignored by the fallback. JSON-LD is parsed structurally only from `application/ld+json` scripts.
-- **yt-dlp metadata**: the extractor's `license` and `license_url` fields.
+  - Scripts, styles, `<noscript>`, `<template>`, comments, image/iframe/tracker URLs and Open Graph image attributes are ignored by the fallback. JSON-LD is parsed structurally only from `application/ld+json` scripts. Page `<meta name="description">` / `og:description` metadata is scanned only for explicit rights statements (never for generic tracker/link URLs).
+- **yt-dlp metadata**: the extractor's `license` and `license_url` fields, plus explicit rights statements in the uploader `description` (recorded separately as `yt-dlp:description` page-level evidence, never as the platform licence).
 - **Open-source metadata**: Wikimedia Commons, Openverse, Internet Archive and NASA fields returned by `scout.py`.
+
+### Uploader/platform licence versus underlying-work rights
+
+A platform licence is not the copyright status of the work inside the video. A Library of Congress YouTube upload can carry YouTube's default `standard YouTube licence / not detected` (uploader/platform metadata) while the underlying 1906 film is public domain according to the Library of Congress item page or Wikimedia Commons license template. Both facts are recorded separately:
+
+| `rights_basis` | Meaning | Examples |
+|---|---|---|
+| `uploader-platform` | The uploader's platform selection or platform default | yt-dlp `license`, `standard YouTube licence / not detected` |
+| `underlying-work` | Source-page rights evidence about the work itself | Wikimedia Commons license/PD templates, Library of Congress rights statements, page `Public domain` statements, uploader-description rights statements, open-source item licences |
+| `page` | Page-level markup/link that may describe the page rather than the media | `<link rel="license">`, `<meta name="license">`, page JSON-LD, plain CC links/footer text |
+| `unknown` | Scope unclear | caller-supplied legacy values, untyped JSON-LD |
+
+Rules:
+
+- **Page-level signals remain secondary when player/platform metadata exists.** `_enrich_page_license` and `inspect` keep the yt-dlp platform signal as primary on a player page and add the source-page rights signal to `license_signals`; they never overwrite the platform signal. For a page-hosted direct video/stream with no player metadata, the page-level source-page rights signal may be the best available primary, always marked `scope: page-level`.
+- **Inspect and manifests surface both.** `sa.py inspect` sets the top-level `license` from the yt-dlp probe when the page has no signal (not `null`), and when both exist it shows the primary plus `Also recorded:` entries with scope, confidence, source, basis, URL and evidence. Manifest entries record `license_rights_basis` for the primary and keep every secondary signal in `license_signals`; `CREDITS.md` and download output label secondary rights as source-page/underlying-work rights rather than the uploader/platform licence.
+- **Never cleared.** A page-level public-domain or LOC `No known restrictions` statement is a recorded signal, not legal clearance or permission; `license_spdx` stays `null` unless the evidence maps to Creative Commons/CC0/PDM. The user still decides and is responsible for verification.
 
 ### Scope — what the signal actually covers
 
 | `license_scope` | Meaning | Typical evidence | What it says about the downloaded file |
 |---|---|---|---|
 | `media-level` | Licence metadata attached to the item/work itself | JSON-LD `license` on a `VideoObject`/`MediaObject`; Wikimedia/Openverse item licence metadata | Best available signal, but still only item metadata. Verify at the source. |
-| `page-level` | Signal belongs to the page, its template/footer or a plain link | `<link rel="license">`, `<a rel="license">`, `<meta name="license">`, page JSON-LD, footer text, plain CC link | Describes the page, **not proof** that media embedded or streamed on it carries that licence. |
-| `platform-metadata` | Platform/extractor metadata or generic provider guidance | yt-dlp `license` field, standard YouTube licence, NASA usage guidelines | Describes a platform record or usage page, not verified ownership or a reuse licence. |
+| `page-level` | Signal belongs to the source page, its template/footer, a plain link or a rights statement | Wikimedia Commons license/PD templates and page rights, Library of Congress rights statements, `<link rel="license">`, `<a rel="license">`, `<meta name="license">`, page JSON-LD, footer text, plain CC link, page description rights statements | Describes the page/underlying work, **not proof** that media embedded or streamed on it carries that licence or is cleared. Kept secondary when player/platform metadata exists. |
+| `platform-metadata` | Platform/extractor metadata or generic provider guidance | yt-dlp `license` field, standard YouTube licence, NASA usage guidelines | Describes a platform record or usage page, not verified ownership or a reuse licence. Primary for a player page's uploader/platform selection; it does not tell you the underlying work's copyright status. |
 | `unknown` | No licence signal, or evidence with unclear scope | no signal detected; JSON-LD `license` on an untyped node | Nothing established. |
 
 Rules that follow from scope:
@@ -62,9 +80,9 @@ Rules that follow from scope:
 
 | `license_confidence` | Meaning |
 |---|---|
-| `high` | Explicit structured metadata attached to the item itself: JSON-LD `license` on a `VideoObject`/`MediaObject`, or a recognized item-level licence from Wikimedia/Openverse API metadata. Still a recorded signal, not clearance. |
-| `medium` | Explicit page-level markup (`link`/`a` `rel="license"`, `meta name="license"`, page JSON-LD); yt-dlp platform metadata (uploader-declared or platform default); item-level free-text rights fields such as Internet Archive metadata; explicit non-CC licence links. |
-| `low` | Page-text or plain-link footer fallback; untyped JSON-LD; unrecognized, conflicting or custom licence text; bare public-domain claims; generic usage guidelines; no signal detected. |
+| `high` | Explicit structured metadata attached to the item itself or to its source item page: JSON-LD `license` on a `VideoObject`/`MediaObject`, a recognized item-level licence from Wikimedia/Openverse API metadata, a Wikimedia Commons license/PD template, or a Library of Congress rights statement. Still a recorded signal, not clearance. |
+| `medium` | Explicit page-level markup (`link`/`a` `rel="license"`, `meta name="license"`, page JSON-LD); yt-dlp platform metadata (uploader-declared or platform default); generic page public-domain/rights statements; explicit rights statements in uploader/page descriptions; item-level free-text rights fields such as Internet Archive metadata; explicit non-CC licence links. |
+| `low` | Page-text or plain-link footer fallback; untyped JSON-LD; unrecognized, conflicting or custom licence text; bare public-domain claims in platform/archive metadata; generic usage guidelines; footer rights statements; no signal detected. |
 
 Confidence describes how direct and structured the evidence is — **not** whether the asset is safe or permitted to use. A `high` confidence CC BY-SA signal still carries conditions, and a media-level label can still be wrong (for example a reuploader mislabels footage). Read scope and confidence together, then verify at the source.
 
@@ -87,6 +105,11 @@ Confidence describes how direct and structured the evidence is — **not** wheth
 | `creativecommons.org/publicdomain/zero/1.0/` / `CC0 1.0` | `CC0-1.0` | `CC0-1.0` | as context | as context | as context |
 | `creativecommons.org/publicdomain/mark/1.0/` / `Public Domain Mark 1.0` | `PDM-1.0` | `PDM-1.0` | as context | as context | as context |
 | Wikimedia/Openverse item licence `CC BY-SA 4.0` | `CC-BY-SA-4.0` | `CC-BY-SA-4.0` | `media-level` | `high` | `open-source:wikimedia` / `open-source:openverse` |
+| Wikimedia Commons license template (`class="licensetpl"` or Commons file page) | normalized CC/PDM id, else `null` | identifier, or `Public domain (declared on Wikimedia Commons page; verify)` | `page-level` | `high` | `wikimedia:license-template` / `wikimedia:page-rights` |
+| Library of Congress rights statement (e.g. `No known restrictions on publication`) | `null` (declared rights statement, not a CC identifier) | `No known restrictions on publication (Library of Congress rights statement; verify)` | `page-level` | `high` | `loc:rights-statement` |
+| Page visible body says `This film is in the public domain` | `null` (declared claim, not PDM-1.0) | `Public domain (declared on source page; verify)` | `page-level` | `medium` | `page-rights` |
+| Explicit rights statement in yt-dlp uploader description (e.g. `No known restrictions on publication`) | `null` | label ending `(declared in uploader description; verify)` | `page-level` (secondary) | `medium` | `yt-dlp:description` |
+| YouTube upload with standard platform licence + LOC rights page / Commons PD template | `null` for platform primary | `standard YouTube licence / not detected` | `platform-metadata` (primary), `page-level` (secondary in `license_signals`) | `medium` primary, `high` secondary | `yt-dlp` + `loc:rights-statement` / `wikimedia:license-template` |
 | Internet Archive `rights` / `licenseurl` | normalized if unambiguous, else `null` | identifier or raw label | `media-level` | `medium` | `open-source:archive` |
 | Internet Archive or other source says only "Public domain" | `null` (declared claim, not PDM-1.0) | `Public domain (declared in source metadata; verify)` | `media-level` | `low` | `open-source:archive` |
 | NASA usage guidelines | `null` | `NASA media usage guidelines` | `platform-metadata` | `low` | `open-source:nasa` |
@@ -183,9 +206,10 @@ Recording a low-confidence, page-level, unknown or "not detected" signal never b
 | `license_display` | Normalized display form, for example `CC-BY-4.0` or `CC-BY (version unspecified)`. |
 | `license_scope` | `media-level`, `page-level`, `platform-metadata` or `unknown`. |
 | `license_confidence` | `high`, `medium` or `low` — evidence quality, not permission. |
-| `license_source` | Where the evidence came from: `json-ld:video`, `json-ld:page`, `link:rel=license`, `a:rel=license`, `meta:name=license`, `page-link`, `page-text`, `yt-dlp`, `open-source:wikimedia`/`openverse`/`archive`/`nasa`, `caller`, or `none`. |
+| `license_source` | Where the evidence came from: `json-ld:video`, `json-ld:page`, `wikimedia:license-template`, `wikimedia:page-rights`, `loc:rights-statement`, `link:rel=license`, `a:rel=license`, `meta:name=license`, `page-rights`, `page-link`, `page-text`, `yt-dlp`, `yt-dlp:description`, `open-source:wikimedia`/`openverse`/`archive`/`nasa`, `caller`, or `none`. |
+| `license_rights_basis` | What the primary signal describes: `uploader-platform` (platform/uploader licence), `underlying-work` (source-page rights for the work), `page`, or `unknown`. Secondary signals carry their own `rights_basis`. |
 | `license_reason` | Short explanation and caution (page-level not proof for embedded media, unverified platform metadata, unrecognized text, etc.). |
-| `license_signals` | All recorded signals for the asset, primary first, then secondary ones such as a page-level link beside an embedded player's own metadata. Each signal has `spdx`, `label`, `version`, `display`, `scope`, `confidence`, `source`, `reason`, `url` and `raw`. Empty list when nothing was detected. |
+| `license_signals` | All recorded signals for the asset, primary first, then secondary ones such as a page-level Wikimedia/LOC rights statement beside an embedded player's platform metadata. Each signal has `spdx`, `label`, `version`, `display`, `scope`, `confidence`, `source`, `reason`, `url`, `raw` and `rights_basis`. Empty list when nothing was detected. |
 | `rights_note` | Records the signal, not clearance; states that the user is responsible. |
 | `section` | Clipped range when `--section` was used. |
 | `method` | How it was fetched: `yt-dlp`, `embedded-direct`, `embedded-ytdlp`, `open-direct`, or `direct` for a plain direct-URL download. |
@@ -194,7 +218,7 @@ Recording a low-confidence, page-level, unknown or "not detected" signal never b
 | `duration` | Real duration of the downloaded file when `ffprobe` is available, else the extractor's value. |
 | `id` | Extractor or source identifier when available. |
 
-`sa.py` may also add context fields: `angle` for `find` downloads; `extractor`, `webpage_url` and `source_duration` for yt-dlp downloads; `embedded_source`, `embedded_on`, `embedded_url` (the iframe/stream player URL), and `page_title` for embedded pages; `license_checked_on` when the source page was scanned for licence evidence after yt-dlp handled a page directly; and `open_source` and `open_kind` for open-source results. Download, transcoding and rendering fields (`video_codec`, `audio_codec`, `container`, `editor_ready`, `codec_note`, `resumed_from_bytes`, `transcode*`, `rendered`, nested `research`) are documented in [download-reliability.md](download-reliability.md) and [research-playbook.md](research-playbook.md).
+`sa.py` may also add context fields: `angle` for `find` downloads; `extractor`, `webpage_url` and `source_duration` for yt-dlp downloads; `embedded_source`, `embedded_on`, `embedded_url` (the iframe/stream player URL), and `page_title` for embedded pages; `license_checked_on` when the source page was scanned for licence/rights evidence after yt-dlp handled a page directly; and `open_source` and `open_kind` for open-source results. When secondary signals exist, the legacy top-level `license` string also includes an `Also recorded (secondary): ...` summary so source-page rights are visible next to the primary platform signal. Download, transcoding and rendering fields (`video_codec`, `audio_codec`, `container`, `editor_ready`, `codec_note`, `resumed_from_bytes`, `transcode*`, `rendered`, nested `research`) are documented in [download-reliability.md](download-reliability.md) and [research-playbook.md](research-playbook.md).
 
 Every entry produced by `sa.py` carries the structured licence fields (`license_spdx`, `license_scope`, `license_confidence`, `license_source`, `license_reason`, `license_signals`), including entries with no detected licence (`license_spdx: null`, `license_scope: "unknown"`, `license_confidence: "low"`, `license_source: "none"`). Older entries that only have `license` and `license_url` still load and render; `write_manifest` does not rewrite them.
 
@@ -219,6 +243,7 @@ You can add project-level fields and extra per-asset fields yourself. A fuller e
       "license_scope": "platform-metadata",
       "license_confidence": "medium",
       "license_source": "yt-dlp",
+      "license_rights_basis": "uploader-platform",
       "license_reason": "yt-dlp reports a Standard YouTube licence — the platform default, not a reuse licence. No Creative Commons or other reuse licence was detected; the user is responsible for verifying permitted use.",
       "license_signals": [
         {
@@ -231,7 +256,8 @@ You can add project-level fields and extra per-asset fields yourself. A fuller e
           "source": "yt-dlp",
           "reason": "yt-dlp reports a Standard YouTube licence — the platform default, not a reuse licence. No Creative Commons or other reuse licence was detected; the user is responsible for verifying permitted use.",
           "url": null,
-          "raw": "Standard YouTube License"
+          "raw": "Standard YouTube License",
+          "rights_basis": "uploader-platform"
         },
         {
           "spdx": "CC-BY-4.0",
@@ -243,7 +269,8 @@ You can add project-level fields and extra per-asset fields yourself. A fuller e
           "source": "link:rel=license",
           "reason": "Explicit <link rel=\"license\"> markup on the page. Normalized to CC-BY-4.0 from the licence URL. Page-level signal only: it describes the page and is not proof that media embedded in it carries that licence. This page embeds an external player (e.g. YouTube/Vimeo); do not treat the page signal as the embedded video's licence.",
           "url": "https://creativecommons.org/licenses/by/4.0/",
-          "raw": "https://creativecommons.org/licenses/by/4.0/"
+          "raw": "https://creativecommons.org/licenses/by/4.0/",
+          "rights_basis": "page"
         }
       ],
       "rights_note": "Licence signal recorded only; Source Anything grants no licence. The user is responsible for verifying rights, obtaining any needed permissions, and complying with applicable terms and law.",
@@ -312,7 +339,8 @@ These check the record, not the user's permissions:
 
 - [ ] Every downloaded or used file has a `sources.json` entry and a matching credit line (or a recorded "credit not required" licence note).
 - [ ] No flagged asset is described as "free", "licensed", "CC" or "public domain" unless the evidence says so.
-- [ ] `license_scope` is respected: a page-level, footer or plain-link signal is never presented as the licence of an embedded/iframe video; secondary signals in `license_signals` are reported as secondary.
+- [ ] `license_scope` is respected: a page-level, footer, plain-link or source-page rights signal is never presented as the licence of an embedded/iframe video; secondary signals in `license_signals` are reported as secondary.
+- [ ] Uploader/platform metadata (`standard YouTube licence / not detected`, yt-dlp CC declaration) is kept distinct from source-page/underlying-work rights (Wikimedia Commons template, Library of Congress rights statement, page public-domain statement); neither is described as clearance.
 - [ ] `license_confidence` is read as evidence quality, not permission; `low`/`medium` signals and any `high` signal that matters to the user are verified at the source before being relied on.
 - [ ] `standard YouTube licence / not detected` and `license_spdx: null` are not described as reuse licences.
 - [ ] NC/ND/SA conditions and editorial-only terms are recorded so the user can judge them against their intended use.

@@ -74,6 +74,49 @@ HTML_JSONLD_PAGE = (
     '</script></head><body><p>Text</p></body></html>'
 )
 
+HTML_WIKIMEDIA_PD = (
+    '<!doctype html><html><head><title>File:San Francisco Earthquake 1906.webm</title></head>'
+    '<body><div class="licensetpl"><span class="licensetpl_short">Public domain</span>'
+    '<span class="licensetpl_long">This work is in the public domain in the United States because '
+    'it was published before 1931.</span></div>'
+    '<video controls src="/w/video/SF1906.webm"></video></body></html>'
+)
+
+HTML_WIKIMEDIA_CC = (
+    '<!doctype html><html><head><title>File:City Hall 1906.webm</title></head>'
+    '<body><div class="licensetpl"><span class="licensetpl_short">CC BY-SA 4.0</span>'
+    '<p>This file is licensed under the Creative Commons Attribution-Share Alike 4.0 International '
+    'license.</p><a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a></div>'
+    '<video controls src="/w/video/CityHall.webm"></video></body></html>'
+)
+
+HTML_LOC_RIGHTS = (
+    '<!doctype html><html><head><title>San Francisco earthquake, 1906</title></head>'
+    '<body><div class="item-rights"><h3>Rights &amp; Access</h3>'
+    '<p>No known restrictions on publication.</p></div>'
+    '<video controls src="/item/1906/clip.mp4"></video></body></html>'
+)
+
+HTML_LOC_YOUTUBE = (
+    '<!doctype html><html><head><title>San Francisco earthquake, 1906</title></head>'
+    '<body><iframe src="https://www.youtube.com/embed/abc123"></iframe>'
+    '<div class="item-rights"><h3>Rights &amp; Access</h3>'
+    '<p>No known restrictions on publication.</p></div></body></html>'
+)
+
+HTML_GENERIC_PUBLIC_DOMAIN = (
+    '<!doctype html><html><head><title>Archive item</title></head>'
+    '<body><p>This film is in the public domain.</p>'
+    '<video controls src="/clip.mp4"></video></body></html>'
+)
+
+HTML_NEGATED_PUBLIC_DOMAIN = (
+    '<!doctype html><html><head><title>Rights unclear</title></head>'
+    '<body><p>This film is not in the public domain; rights status not evaluated.</p>'
+    '<p>It may be in the public domain in some countries.</p>'
+    '<video controls src="/clip.mp4"></video></body></html>'
+)
+
 
 class LicenseNormalizationTests(unittest.TestCase):
     def test_cc_url_variants(self) -> None:
@@ -374,6 +417,124 @@ class HtmlLicenseTests(unittest.TestCase):
         self.assertIsNone(result["license_url"])
         self.assertEqual(result["signals"], [])
 
+    def test_wikimedia_public_domain_template_is_high_confidence_page_evidence(self) -> None:
+        result = licensing.analyze_html(
+            HTML_WIKIMEDIA_PD, "https://commons.wikimedia.org/wiki/File:San_Francisco_Earthquake_1906.webm"
+        )
+        signal = result["license"]
+        self.assertIsNone(signal["spdx"])
+        self.assertIn("Public domain", signal["label"])
+        self.assertIn("Wikimedia Commons", signal["label"])
+        self.assertEqual(signal["scope"], "page-level")
+        self.assertEqual(signal["confidence"], "high")
+        self.assertEqual(signal["source"], "wikimedia:license-template")
+        self.assertEqual(signal["rights_basis"], "underlying-work")
+        self.assertIsNone(result["license_url"])
+        self.assertIn("not legal clearance", signal["reason"])
+        self.assertIn("underlying work", signal["reason"])
+        self.assertNotIn("cleared", signal["reason"].lower())
+
+    def test_wikimedia_cc_template_normalizes_and_keeps_licence_url(self) -> None:
+        result = licensing.analyze_html(
+            HTML_WIKIMEDIA_CC, "https://commons.wikimedia.org/wiki/File:City_Hall_1906.webm"
+        )
+        signal = result["license"]
+        self.assertEqual(signal["spdx"], "CC-BY-SA-4.0")
+        self.assertEqual(signal["scope"], "page-level")
+        self.assertEqual(signal["confidence"], "high")
+        self.assertEqual(signal["source"], "wikimedia:license-template")
+        self.assertEqual(signal["rights_basis"], "underlying-work")
+        self.assertEqual(result["license_url"], "https://creativecommons.org/licenses/by-sa/4.0/")
+        self.assertIn("underlying work", signal["reason"])
+        self.assertIn("not legal clearance", signal["reason"])
+
+    def test_loc_rights_statement_is_parsed_as_high_confidence_page_evidence(self) -> None:
+        result = licensing.analyze_html(HTML_LOC_RIGHTS, "https://www.loc.gov/item/00694369/")
+        signal = result["license"]
+        self.assertIsNone(signal["spdx"])
+        self.assertIn("No known restrictions on publication", signal["label"])
+        self.assertIn("Library of Congress", signal["label"])
+        self.assertEqual(signal["scope"], "page-level")
+        self.assertEqual(signal["confidence"], "high")
+        self.assertEqual(signal["source"], "loc:rights-statement")
+        self.assertEqual(signal["rights_basis"], "underlying-work")
+        self.assertIsNone(result["license_url"])
+        self.assertIn("not legal clearance", signal["reason"])
+        self.assertIn("separate from any uploader/platform licence", signal["reason"])
+
+        # A page with an embedded YouTube player adds the page-level caution while keeping
+        # the LOC statement as separate work-rights evidence.
+        embedded = licensing.analyze_html(
+            HTML_LOC_YOUTUBE, "https://www.loc.gov/item/00694369/", embedded_player=True
+        )
+        self.assertEqual(embedded["license"]["source"], "loc:rights-statement")
+        self.assertIn("embedded player", embedded["license"]["reason"])
+
+    def test_generic_public_domain_statement_and_negative_statements(self) -> None:
+        result = licensing.analyze_html(HTML_GENERIC_PUBLIC_DOMAIN, "https://example.org/item")
+        signal = result["license"]
+        self.assertIsNone(signal["spdx"])
+        self.assertEqual(signal["label"], "Public domain (declared on source page; verify)")
+        self.assertEqual(signal["scope"], "page-level")
+        self.assertEqual(signal["confidence"], "medium")
+        self.assertEqual(signal["source"], "page-rights")
+        self.assertEqual(signal["rights_basis"], "underlying-work")
+
+        negated = licensing.analyze_html(HTML_NEGATED_PUBLIC_DOMAIN, "https://example.org/item")
+        self.assertIsNone(negated["license"])
+        self.assertEqual(negated["signals"], [])
+
+    def test_rights_signals_from_uploader_description_are_separate_page_level_evidence(self) -> None:
+        signals = licensing.rights_signals_from_text(
+            "Apollo 11 landing. Rights: No known restrictions on publication. Public domain.",
+            source="yt-dlp:description",
+            confidence="medium",
+            rights_basis="underlying-work",
+            context_label="yt-dlp uploader description",
+            pd_phrase="declared in uploader description",
+            rights_phrase="declared in uploader description",
+        )
+        self.assertEqual(len(signals), 2)
+        labels = [signal["label"] for signal in signals]
+        self.assertTrue(any("No known restrictions on publication" in label for label in labels))
+        self.assertTrue(any("Public domain" in label and "uploader description" in label for label in labels))
+        for signal in signals:
+            self.assertIsNone(signal["spdx"])
+            self.assertEqual(signal["scope"], "page-level")
+            self.assertEqual(signal["confidence"], "medium")
+            self.assertEqual(signal["source"], "yt-dlp:description")
+            self.assertEqual(signal["rights_basis"], "underlying-work")
+            self.assertIn("not legal clearance", signal["reason"])
+
+    def test_negative_or_hedged_rights_text_is_not_parsed(self) -> None:
+        for text in (
+            "This film is not in the public domain.",
+            "It may be in the public domain; check with the rights holder.",
+            "Public domain status not evaluated.",
+            "Whether this is public domain is unclear.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(licensing.rights_signals_from_text(text), [])
+
+    def test_page_description_metadata_rights_statement_on_embedded_player_page(self) -> None:
+        html = (
+            '<html><head><title>LOC upload</title>'
+            '<meta property="og:description" content="1906 film. Rights: No known restrictions on publication.">'
+            '</head><body><iframe src="https://www.youtube.com/embed/abc"></iframe></body></html>'
+        )
+        result = licensing.analyze_html(
+            html, "https://www.youtube.com/watch?v=abc", embedded_player=True
+        )
+        signal = result["license"]
+        self.assertIn("No known restrictions on publication", signal["label"])
+        self.assertIn("page description", signal["label"])
+        self.assertEqual(signal["scope"], "page-level")
+        self.assertEqual(signal["confidence"], "medium")
+        self.assertEqual(signal["source"], "page-rights")
+        self.assertEqual(signal["rights_basis"], "underlying-work")
+        self.assertIn("embedded player", signal["reason"])
+        self.assertIn("not legal clearance", signal["reason"])
+
     def test_explicit_beats_text_fallback_and_records_both(self) -> None:
         html = (
             '<html><body>'
@@ -655,6 +816,9 @@ elif mode == "cc":
             "extractor_key": "Youtube"}
 else:
     info = {"license": None, "license_url": None, "extractor_key": "Vimeo"}
+description = os.environ.get("FAKE_DESCRIPTION")
+if description:
+    info["description"] = description
 info.update({"title": "Embedded Clip", "uploader": "Uploader", "channel": "Channel", "id": "abc123",
              "duration": 12.5, "webpage_url": "https://www.youtube.com/watch?v=abc123"})
 final = out / "Embedded Clip [abc123].mp4"
@@ -788,6 +952,188 @@ print(str(final))
         self.assertEqual(entry["license_source"], "link:rel=license")
         self.assertEqual(entry["license_checked_on"], self.base + "/cc-page")
 
+    def test_enrich_page_license_records_loc_rights_beside_ytdlp_platform_signal(self) -> None:
+        entry = {
+            "license": "standard YouTube licence / not detected",
+            "license_url": None,
+            "extractor": "Youtube",
+        }
+        entry.update(
+            licensing.entry_fields(
+                licensing.from_ytdlp({"license": "Standard YouTube License", "extractor_key": "Youtube"})
+            )
+        )
+        with mock.patch.object(
+            sa.embed,
+            "fetch_html",
+            return_value=("https://www.loc.gov/item/00694369/", HTML_LOC_YOUTUBE),
+        ):
+            sa._enrich_page_license(entry, "https://www.loc.gov/item/00694369/")
+        # Platform/uploader metadata remains the primary signal.
+        self.assertEqual(entry["license_label"], "standard YouTube licence / not detected")
+        self.assertEqual(entry["license_scope"], "platform-metadata")
+        self.assertEqual(entry["license_source"], "yt-dlp")
+        self.assertEqual(entry["license_rights_basis"], "uploader-platform")
+        self.assertIsNone(entry["license_url"])
+        # The LOC rights statement is kept as separate, higher-confidence secondary evidence.
+        self.assertEqual(len(entry["license_signals"]), 2)
+        page_signal = entry["license_signals"][1]
+        self.assertIn("No known restrictions on publication", page_signal["label"])
+        self.assertIn("Library of Congress", page_signal["label"])
+        self.assertEqual(page_signal["scope"], "page-level")
+        self.assertEqual(page_signal["confidence"], "high")
+        self.assertEqual(page_signal["source"], "loc:rights-statement")
+        self.assertEqual(page_signal["rights_basis"], "underlying-work")
+        self.assertIn("embedded player", page_signal["reason"])
+        self.assertIn("not legal clearance", page_signal["reason"])
+        self.assertEqual(entry["license_checked_on"], "https://www.loc.gov/item/00694369/")
+        # The top-level legacy string makes the secondary page-level rights visible too.
+        self.assertIn("standard YouTube licence / not detected", entry["license"])
+        self.assertIn("Also recorded (secondary):", entry["license"])
+        self.assertIn("No known restrictions on publication", entry["license"])
+        self.assertIn("underlying work", entry["license"])
+        # CREDITS labels the evidence as underlying-work rights, not the player licence.
+        with tempfile.TemporaryDirectory() as tmp:
+            _, credits_path = sa.write_manifest(Path(tmp), [entry])
+            credits = credits_path.read_text(encoding="utf-8")
+        self.assertIn("**Licence signal:** standard YouTube licence / not detected", credits)
+        self.assertIn("**Also recorded (secondary signal):**", credits)
+        self.assertIn("applies to: source-page rights for the underlying work", credits)
+
+    def test_enrich_page_license_adds_wikimedia_pd_even_when_ytdlp_has_license_url(self) -> None:
+        entry = {
+            "license": "CC BY 4.0 (yt-dlp metadata; verify on source page)",
+            "license_url": CC_BY_4,
+            "extractor": "Generic",
+        }
+        entry.update(
+            licensing.entry_fields(
+                licensing.from_ytdlp(
+                    {"license": "Creative Commons Attribution", "license_url": CC_BY_4, "extractor_key": "Generic"}
+                )
+            )
+        )
+        with mock.patch.object(
+            sa.embed,
+            "fetch_html",
+            return_value=("https://commons.wikimedia.org/wiki/File:SF1906.webm", HTML_WIKIMEDIA_PD),
+        ):
+            sa._enrich_page_license(entry, "https://commons.wikimedia.org/wiki/File:SF1906.webm")
+        self.assertEqual(entry["license_spdx"], "CC-BY-4.0")
+        self.assertEqual(entry["license_scope"], "platform-metadata")
+        self.assertEqual(entry["license_source"], "yt-dlp")
+        self.assertEqual(entry["license_url"], CC_BY_4)
+        self.assertEqual(len(entry["license_signals"]), 2)
+        page_signal = entry["license_signals"][1]
+        self.assertIn("Public domain", page_signal["label"])
+        self.assertEqual(page_signal["scope"], "page-level")
+        self.assertEqual(page_signal["confidence"], "high")
+        self.assertEqual(page_signal["source"], "wikimedia:license-template")
+        self.assertEqual(page_signal["rights_basis"], "underlying-work")
+
+    @requires_posix_fake_ytdlp
+    def test_download_via_ytdlp_records_description_rights_as_secondary(self) -> None:
+        fake = self._fake_ytdlp()
+        out = self.tmp / "ytdlp-desc-out"
+        with mock.patch.dict(
+            os.environ,
+            {
+                "FAKE_LICENSE_MODE": "standard",
+                "FAKE_DESCRIPTION": "Rights: No known restrictions on publication. Public domain.",
+            },
+        ):
+            record = sa.download_via_ytdlp(
+                "https://www.youtube.com/watch?v=abc123",
+                out,
+                ytdlp=str(fake),
+                allow_install=False,
+            )
+        entry = record["entry"]
+        self.assertEqual(entry["license_label"], "standard YouTube licence / not detected")
+        self.assertEqual(entry["license_scope"], "platform-metadata")
+        self.assertEqual(entry["license_source"], "yt-dlp")
+        self.assertEqual(entry["license_rights_basis"], "uploader-platform")
+        self.assertEqual(len(entry["license_signals"]), 3)
+        extra_sources = [signal["source"] for signal in entry["license_signals"][1:]]
+        self.assertEqual(extra_sources, ["yt-dlp:description", "yt-dlp:description"])
+        for extra in entry["license_signals"][1:]:
+            self.assertEqual(extra["scope"], "page-level")
+            self.assertEqual(extra["confidence"], "medium")
+            self.assertEqual(extra["rights_basis"], "underlying-work")
+            self.assertIn("uploader description", extra["label"])
+        self.assertIn("Also recorded (secondary):", entry["license"])
+        self.assertIn("No known restrictions on publication", entry["license"])
+
+    def test_inspect_reconciles_ytdlp_primary_with_loc_rights_secondary(self) -> None:
+        yt_signal = licensing.from_ytdlp(
+            {"license": "Standard YouTube License", "extractor_key": "Youtube"}
+        )
+        probe = {
+            "title": "San Francisco earthquake, 1906",
+            "uploader": "Library of Congress",
+            "duration": 120,
+            "extractor": "Youtube",
+            "license": "Standard YouTube License",
+            "license_signal": yt_signal,
+            "license_signals": [yt_signal],
+            "description_signals": [],
+        }
+        with mock.patch.object(sa, "find_ytdlp", return_value="/fake/yt-dlp"), mock.patch.object(
+            sa.embed,
+            "fetch_html",
+            return_value=("https://www.loc.gov/item/00694369/", HTML_LOC_YOUTUBE),
+        ), mock.patch.object(sa, "ytdlp_probe", return_value=probe):
+            reports = sa.inspect_urls(["https://www.loc.gov/item/00694369/"])
+        report = reports[0]
+        # Player/platform metadata stays primary; page-level work rights stay secondary.
+        self.assertEqual(report["license"]["label"], "standard YouTube licence / not detected")
+        self.assertEqual(report["license"]["scope"], "platform-metadata")
+        self.assertEqual(report["license"]["source"], "yt-dlp")
+        self.assertEqual(report["license"]["rights_basis"], "uploader-platform")
+        sources = [(signal["source"], signal["scope"]) for signal in report["license_signals"]]
+        self.assertIn(("yt-dlp", "platform-metadata"), sources)
+        self.assertIn(("loc:rights-statement", "page-level"), sources)
+        page_signal = next(
+            signal for signal in report["license_signals"] if signal["source"] == "loc:rights-statement"
+        )
+        self.assertEqual(page_signal["confidence"], "high")
+        self.assertEqual(page_signal["rights_basis"], "underlying-work")
+        markdown = sa.render_inspect_markdown(reports)
+        self.assertIn("Licence signal: standard YouTube licence / not detected", markdown)
+        self.assertIn("Also recorded:", markdown)
+        self.assertIn("loc:rights-statement", markdown)
+        self.assertIn("source-page rights for the underlying work", markdown)
+        self.assertIn("No known restrictions on publication", markdown)
+
+    def test_inspect_sets_top_level_license_from_ytdlp_probe_when_page_has_none(self) -> None:
+        yt_signal = licensing.from_ytdlp(
+            {"license": "Creative Commons Attribution license (reuse allowed)", "extractor_key": "Youtube"}
+        )
+        probe = {
+            "title": "Probe clip",
+            "uploader": "Mock channel",
+            "duration": 10,
+            "extractor": "Youtube",
+            "license": "Creative Commons Attribution license (reuse allowed)",
+            "license_signal": yt_signal,
+            "license_signals": [yt_signal],
+            "description_signals": [],
+        }
+        with mock.patch.object(sa, "find_ytdlp", return_value="/fake/yt-dlp"), mock.patch.object(
+            sa.embed,
+            "fetch_html",
+            return_value=("https://www.youtube.com/watch?v=abc", "<html><body></body></html>"),
+        ), mock.patch.object(sa, "ytdlp_probe", return_value=probe):
+            reports = sa.inspect_urls(["https://www.youtube.com/watch?v=abc"])
+        report = reports[0]
+        self.assertIsNotNone(report["license"])
+        self.assertEqual(report["license"]["spdx"], "CC-BY")
+        self.assertEqual(report["license"]["scope"], "platform-metadata")
+        self.assertEqual(report["license_signals"][0]["source"], "yt-dlp")
+        markdown = sa.render_inspect_markdown(reports)
+        self.assertIn("Licence signal: CC-BY (version unspecified)", markdown)
+        self.assertIn("applies to: uploader/platform licence metadata", markdown)
+
     # -- yt-dlp wrapper and open source ---------------------------------------
 
     @requires_posix_fake_ytdlp
@@ -884,7 +1230,10 @@ print(str(final))
         fields = licensing.entry_fields(primary, [page])
         self.assertEqual(fields["license_spdx"], None)
         self.assertEqual(fields["license_scope"], "platform-metadata")
+        self.assertEqual(fields["license_rights_basis"], "uploader-platform")
         self.assertEqual(len(fields["license_signals"]), 2)
+        self.assertEqual(fields["license_signals"][0]["rights_basis"], "uploader-platform")
+        self.assertEqual(fields["license_signals"][1]["rights_basis"], "page")
         entry = dict(fields, license_url=None, license="standard YouTube licence / not detected")
         secondary = licensing.secondary_signals_for_entry(entry)
         self.assertEqual(len(secondary), 1)
@@ -893,6 +1242,15 @@ print(str(final))
         rebuilt = licensing.signal_from_entry(entry)
         self.assertEqual(rebuilt["label"], "standard YouTube licence / not detected")
         self.assertEqual(rebuilt["scope"], "platform-metadata")
+        self.assertEqual(rebuilt["rights_basis"], "uploader-platform")
+
+    def test_signal_rights_basis_for_ytdlp_and_open_source(self) -> None:
+        yt = licensing.from_ytdlp({"license": "Standard YouTube License"})
+        self.assertEqual(yt["rights_basis"], "uploader-platform")
+        wiki = licensing.from_open_source("wikimedia", "CC BY-SA 4.0", "https://creativecommons.org/licenses/by-sa/4.0/")
+        self.assertEqual(wiki["rights_basis"], "underlying-work")
+        nasa = licensing.from_open_source("nasa", "NASA media usage guidelines", None)
+        self.assertEqual(nasa["rights_basis"], "underlying-work")
 
 
 if __name__ == "__main__":

@@ -81,6 +81,7 @@ FIXTURE_CHECK_IDS = {
     "page_js": "page-js-embedded-player",
     "page_iframe": "page-iframe-player",
     "page_empty": "page-empty-no-media",
+    "page_rights": "page-rights-statement-licence",
     "download_direct": "download-direct-mp4",
     "download_section": "download-section-ytdlp",
     "section_missing_tools": "download-section-missing-tools",
@@ -294,28 +295,60 @@ def load_scorer(spec: Optional[str]) -> Any:
 # payload parsing + behaviour checks
 # --------------------------------------------------------------------------
 
+_CANDIDATE_PASSTHROUGH_KEYS = (
+    "height",
+    "width",
+    "resolution",
+    "formats",
+    "confidence",
+    "score",
+    "signals",
+    "duration",
+    "views",
+    "verified",
+    "license",
+    "license_url",
+    "license_spdx",
+    "license_label",
+    "license_display",
+    "license_scope",
+    "license_confidence",
+    "license_reason",
+    "license_source",
+    "license_rights_basis",
+)
+
+
+def _copy_candidate_fields(mapped: Dict[str, Any], item: Dict[str, Any]) -> Dict[str, Any]:
+    for key in _CANDIDATE_PASSTHROUGH_KEYS:
+        if key in item and item[key] is not None:
+            mapped[key] = item[key]
+    return mapped
+
+
 def candidates_from_find_payload(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Flatten a sa.py find JSON payload into display order.
 
     Shot-angle groups are interleaved round-robin (rank 1 of each angle, then
     rank 2, ...) so a top-3 judgement sees the best hit from different angles
     rather than three hits from the first angle. Open-source results follow.
+    Candidate fields such as height/resolution, confidence and licence signals
+    are passed through when the CLI exposes them.
     """
     groups: List[List[Dict[str, Any]]] = []
     for angle in payload.get("angles") or []:
         group: List[Dict[str, Any]] = []
         for item in angle.get("candidates") or []:
-            group.append(
-                {
-                    "title": item.get("title") or "",
-                    "snippet": "",
-                    "source": "youtube",
-                    "kind": "video",
-                    "angle": angle.get("name"),
-                    "channel": item.get("channel") or "",
-                    "url": item.get("url") or "",
-                }
-            )
+            mapped = {
+                "title": item.get("title") or "",
+                "snippet": "",
+                "source": "youtube",
+                "kind": "video",
+                "angle": angle.get("name"),
+                "channel": item.get("channel") or "",
+                "url": item.get("url") or "",
+            }
+            group.append(_copy_candidate_fields(mapped, item))
         if group:
             groups.append(group)
     flattened: List[Dict[str, Any]] = []
@@ -330,22 +363,21 @@ def candidates_from_find_payload(payload: Dict[str, Any]) -> List[Dict[str, Any]
         snippet = " ".join(
             str(value) for value in (item.get("author"), item.get("provider"), item.get("license")) if value
         )
-        flattened.append(
-            {
-                "title": item.get("title") or "",
-                "snippet": snippet,
-                "source": item.get("source") or "open",
-                "kind": item.get("kind") or "",
-                "angle": None,
-                "channel": item.get("author") or "",
-                "url": item.get("page_url") or item.get("media_url") or "",
-            }
-        )
+        mapped = {
+            "title": item.get("title") or "",
+            "snippet": snippet,
+            "source": item.get("source") or "open",
+            "kind": item.get("kind") or "",
+            "angle": None,
+            "channel": item.get("author") or "",
+            "url": item.get("page_url") or item.get("media_url") or "",
+        }
+        flattened.append(_copy_candidate_fields(mapped, item))
     return flattened
 
 
 def observed_from_find_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
-    return {
+    observed: Dict[str, Any] = {
         "subject": payload.get("subject"),
         "pack": payload.get("pack"),
         "angle_names": [angle.get("name") for angle in payload.get("angles") or []],
@@ -353,6 +385,36 @@ def observed_from_find_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         "youtube_searched": payload.get("youtube_searched"),
         "open_searched": payload.get("open_searched"),
     }
+    research = payload.get("research")
+    if isinstance(research, dict):
+        entity = research.get("entity") if isinstance(research.get("entity"), dict) else {}
+        observed["research_entity"] = {
+            "name": entity.get("name"),
+            "description": entity.get("description"),
+            "summary": entity.get("summary"),
+            "resolved": bool(entity.get("resolved")),
+            "subject": entity.get("subject"),
+            "official_website": entity.get("official_website"),
+        }
+        research_candidates: List[Dict[str, Any]] = []
+        for cand in research.get("candidates") or []:
+            if not isinstance(cand, dict):
+                continue
+            research_candidates.append(
+                {
+                    "title": cand.get("title") or "",
+                    "url": cand.get("url") or "",
+                    "kind": cand.get("kind") or "",
+                    "category": cand.get("category") or "",
+                    "confidence": cand.get("confidence"),
+                    "reason": cand.get("reason") or "",
+                    "found_on": cand.get("found_on") or "",
+                    "official": bool(cand.get("official")),
+                    "downloadable": bool(cand.get("downloadable")),
+                }
+            )
+        observed["research_candidates"] = research_candidates
+    return observed
 
 
 def check_find_behavior(case: Dict[str, Any], result: Dict[str, Any]) -> Tuple[bool, str]:
@@ -396,6 +458,211 @@ def subset_match(expected: Dict[str, Any], observed: Dict[str, Any]) -> Tuple[bo
     return True, ""
 
 
+_LICENSE_CC_BY_RE = re.compile(
+    r"\bcc[\s\-_]?by\b|\bcreative\s+commons\s+attribution\b|\bcc[\s\-_]?by[\s\-_](?:sa|nc|nd)\b",
+    re.IGNORECASE,
+)
+_LICENSE_OPEN_RE = re.compile(
+    r"\b(?:cc0|cc[\s\-_]?0|public\s+domain\s+mark|pdm(?:[\s\-_]?1\.0)?|public\s+domain|"
+    r"no\s+known\s+(?:copyright\s+)?restrictions(?:\s+on\s+publication)?|free\s+to\s+use\s+and\s+reuse)\b",
+    re.IGNORECASE,
+)
+_LICENSE_PLATFORM_RE = re.compile(
+    r"\bstandard\s+youtube\b|\byoutube\s+licen[cs]e\b|\bnot\s+detected\b",
+    re.IGNORECASE,
+)
+_LICENSE_UNKNOWN_RE = re.compile(
+    r"^(?:unknown|not detected|n/?a|none)$|unknown\s*[-—]|check the (?:source|item) page|not recorded",
+    re.IGNORECASE,
+)
+
+
+def candidate_height(candidate: Dict[str, Any]) -> Optional[int]:
+    """Best available vertical resolution from candidate metadata, or None."""
+    if not isinstance(candidate, dict):
+        return None
+    for key in ("height", "video_height", "max_height"):
+        value = candidate.get(key)
+        if isinstance(value, (int, float)) and value > 0:
+            return int(value)
+    resolution = candidate.get("resolution")
+    if isinstance(resolution, str):
+        match = re.search(r"(\d{3,4})\s*[x×]\s*(\d{3,4})", resolution)
+        if match:
+            return int(match.group(2))
+        match = re.search(r"(\d{3,4})\s*[pP]\b", resolution)
+        if match:
+            return int(match.group(1))
+    formats = candidate.get("formats")
+    heights: List[int] = []
+    if isinstance(formats, list):
+        for item in formats:
+            if not isinstance(item, dict):
+                continue
+            for key in ("height", "max_height"):
+                value = item.get(key)
+                if isinstance(value, (int, float)) and value > 0:
+                    heights.append(int(value))
+    if heights:
+        return max(heights)
+    return None
+
+
+def candidate_license_info(candidate: Dict[str, Any]) -> Dict[str, Any]:
+    """Classify a candidate's recorded licence signal without judging clearance.
+
+    Classes: open (CC0/PDM/public domain/no-known-restrictions), conditional
+    (CC BY family), platform (standard YouTube/not detected), other (recognized
+    non-CC terms) or unknown.
+    """
+    if not isinstance(candidate, dict):
+        candidate = {}
+    spdx = str(candidate.get("license_spdx") or "").strip()
+    label = str(candidate.get("license_label") or candidate.get("license") or "").strip()
+    raw_parts = [
+        candidate.get("license"),
+        candidate.get("license_label"),
+        candidate.get("license_display"),
+        candidate.get("license_spdx"),
+    ]
+    raw = " ".join(str(part) for part in raw_parts if part).strip()
+    source = str(candidate.get("license_source") or "").strip()
+    confidence = str(candidate.get("license_confidence") or "").strip()
+    combined = normalize_text(" ".join([spdx, label, raw]))
+    spdx_upper = spdx.upper()
+    if spdx_upper in ("CC0-1.0", "PDM-1.0"):
+        license_class = "open"
+    elif spdx_upper.startswith("CC-BY"):
+        license_class = "conditional"
+    elif _LICENSE_PLATFORM_RE.search(combined):
+        license_class = "platform"
+    elif _LICENSE_CC_BY_RE.search(combined):
+        license_class = "conditional"
+    elif _LICENSE_OPEN_RE.search(combined):
+        license_class = "open"
+    elif not combined or _LICENSE_UNKNOWN_RE.search(normalize_text(raw or label)) or source.lower() in ("", "none"):
+        license_class = "unknown"
+    else:
+        license_class = "other"
+    return {
+        "class": license_class,
+        "known": license_class in ("open", "conditional"),
+        "spdx": spdx or None,
+        "label": label or None,
+        "source": source or None,
+        "confidence": confidence or None,
+    }
+
+
+def candidate_quality(case: Dict[str, Any], candidate: Dict[str, Any]) -> Dict[str, Any]:
+    """Evaluate case-level resolution/content quality constraints for one candidate."""
+    min_height = case.get("min_height")
+    height = candidate_height(candidate)
+    low_resolution = bool(min_height and height is not None and height < int(min_height))
+    height_unknown = bool(min_height and height is None)
+    text = candidate_text(candidate)
+    quality_terms = [
+        term for term in (case.get("quality_forbidden_terms") or []) if term_matches(text, term)
+    ]
+    reasons: List[str] = []
+    if low_resolution:
+        reasons.append(f"height {height} < min_height {min_height}")
+    if quality_terms:
+        reasons.append("quality term: " + ", ".join(quality_terms))
+    if height_unknown:
+        reasons.append("height unknown")
+    return {
+        "ok": not low_resolution and not quality_terms,
+        "height": height,
+        "low_resolution": low_resolution,
+        "height_unknown": height_unknown,
+        "quality_terms": quality_terms,
+        "reason": "; ".join(reasons),
+    }
+
+
+def candidate_confidence(candidate: Dict[str, Any]) -> Optional[float]:
+    value = candidate.get("confidence") if isinstance(candidate, dict) else None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    return None
+
+
+def _is_homepage_url(url: Any) -> bool:
+    try:
+        parts = urllib.parse.urlsplit(str(url or ""))
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and parts.path.strip("/") == "" and not parts.query
+
+
+def evaluate_research_guard(
+    guard: Dict[str, Any], observed: Dict[str, Any]
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """Check research entity resolution and research candidates against a case guard."""
+    forbidden = [str(term) for term in (guard.get("forbidden_terms") or []) if str(term).strip()]
+    required = [str(term) for term in (guard.get("require_subject_terms") or []) if str(term).strip()]
+    entity = observed.get("research_entity")
+    entity = entity if isinstance(entity, dict) else {}
+    raw_candidates = observed.get("research_candidates")
+    candidates = [item for item in raw_candidates if isinstance(item, dict)] if isinstance(raw_candidates, list) else []
+    entity_name = str(entity.get("name") or "")
+    entity_description = str(entity.get("description") or "")
+    entity_summary = str(entity.get("summary") or "")
+    entity_text = normalize_text(" ".join([entity_name, entity_description, entity_summary]))
+    entity_resolved = bool(entity.get("resolved"))
+    details = {
+        "entity": {"name": entity_name or None, "resolved": entity_resolved},
+        "candidate_count": len(candidates),
+    }
+    for term in forbidden:
+        if entity_text and term_matches(entity_text, term):
+            return (
+                False,
+                f"research entity matched forbidden term {term!r}: {entity_name or entity_description}",
+                details,
+            )
+    if guard.get("forbid_entity_resolution") and entity_resolved and entity_text.strip():
+        return False, f"generic/event query resolved to an entity: {entity_name or entity_description}", details
+    if entity_resolved and required and entity_text.strip():
+        if not any(term_matches(entity_text, term) for term in required):
+            return (
+                False,
+                f"research entity does not match subject terms {required}: {entity_name or entity_description}",
+                details,
+            )
+    for candidate in candidates:
+        title = str(candidate.get("title") or "")
+        found_on = str(candidate.get("found_on") or "")
+        url = str(candidate.get("url") or "")
+        cand_text = normalize_text(
+            " ".join([title, str(candidate.get("reason") or ""), found_on, url])
+        )
+        for term in forbidden:
+            if term_matches(cand_text, term):
+                return (
+                    False,
+                    f"research candidate matched forbidden term {term!r}: {title or url}",
+                    details,
+                )
+        if candidate.get("downloadable"):
+            if guard.get("forbid_homepage_media") and _is_homepage_url(found_on) and not candidate.get("official"):
+                return (
+                    False,
+                    f"downloadable research candidate came from a non-official homepage: {found_on or url}",
+                    details,
+                )
+            if required and not any(term_matches(cand_text, term) for term in required):
+                return (
+                    False,
+                    f"downloadable research candidate does not match subject terms {required}: {title or url}",
+                    details,
+                )
+    return True, "", details
+
+
 def evaluate_case(case: Dict[str, Any], result: Dict[str, Any], scorer: Any) -> Dict[str, Any]:
     behavior = case["expected_behavior"]
     errors = list(result.get("errors") or [])
@@ -413,12 +680,18 @@ def evaluate_case(case: Dict[str, Any], result: Dict[str, Any], scorer: Any) -> 
         "no_result_graceful": None,
         "behavior_ok": False,
         "behavior_reason": "",
+        "research_guard_ok": None,
+        "license_order_ok": None,
+        "quality_ok": None,
+        "auto_download_gate_ok": None,
     }
     if behavior in ENTITY_FIND_BEHAVIORS or behavior == NO_RESULT_BEHAVIOR:
         candidates = list(result.get("candidates") or [])
         scored: List[Dict[str, Any]] = []
         for candidate in candidates:
             verdict = scorer.score(case, candidate)
+            quality = candidate_quality(case, candidate)
+            license_info = candidate_license_info(candidate)
             scored.append(
                 {
                     "title": candidate.get("title") or "",
@@ -429,6 +702,17 @@ def evaluate_case(case: Dict[str, Any], result: Dict[str, Any], scorer: Any) -> 
                     "usable": bool(verdict.get("usable")),
                     "wrong_entity": bool(verdict.get("wrong_entity")),
                     "reason": verdict.get("reason") or "",
+                    "confidence": candidate_confidence(candidate),
+                    "height": quality["height"],
+                    "license_class": license_info["class"],
+                    "license_known": license_info["known"],
+                    "license_label": license_info["label"],
+                    "license_source": license_info["source"],
+                    "license_confidence": license_info["confidence"],
+                    "quality_ok": quality["ok"],
+                    "low_resolution": quality["low_resolution"],
+                    "quality_terms": quality["quality_terms"],
+                    "quality_reason": quality["reason"],
                 }
             )
         top3 = scored[:3]
@@ -440,6 +724,101 @@ def evaluate_case(case: Dict[str, Any], result: Dict[str, Any], scorer: Any) -> 
         row["wrong_entity_total"] = sum(1 for item in scored if item["wrong_entity"])
         row["candidate_count"] = len(scored)
         row["top3"] = top3
+
+        # Research entity / research candidate guard.
+        guard = case.get("research_guard")
+        if isinstance(guard, dict):
+            guard_ok, guard_reason, guard_details = evaluate_research_guard(guard, result.get("observed") or {})
+            row["research_guard_ok"] = guard_ok
+            row["research_guard_reason"] = guard_reason
+            row["research_entity"] = guard_details.get("entity")
+            row["research_candidate_count"] = guard_details.get("candidate_count")
+
+        # Licence-aware ordering / top-licence checks.
+        license_rules = case.get("licence_ordering")
+        if isinstance(license_rules, dict):
+            expected_top = str(license_rules.get("expected_top") or "known")
+            accepted = {"open"} if expected_top == "open" else {"open", "conditional"}
+            order_ok = bool(scored) and scored[0]["license_class"] in accepted
+            order_reason = ""
+            known_indices = [index for index, item in enumerate(scored) if item["license_known"]]
+            if not scored:
+                order_ok = False
+                order_reason = "no candidates to evaluate licence ordering"
+            elif not known_indices and expected_top in ("known", "open"):
+                order_ok = False
+                order_reason = "no open/CC licensed candidate found in the result list"
+            elif not order_ok:
+                order_reason = (
+                    f"top candidate licence class {scored[0]['license_class']!r} does not satisfy "
+                    f"expected_top={expected_top!r}"
+                )
+            elif known_indices and known_indices[0] > 0:
+                first_known = known_indices[0]
+                offenders = [item for item in scored[:first_known] if not item["license_known"]]
+                if offenders:
+                    order_ok = False
+                    order_reason = (
+                        f"{offenders[0]['license_class']}-licence candidate ranked above a known open/CC candidate"
+                    )
+            row["license_order_ok"] = order_ok
+            row["license_order_reason"] = order_reason
+            row["license_top_class"] = scored[0]["license_class"] if scored else None
+
+        # Resolution / quality content checks.
+        quality_constrained = bool(
+            case.get("require_top_quality") or case.get("min_height") or case.get("quality_forbidden_terms")
+        )
+        if quality_constrained and top3:
+            top_item = top3[0]
+            row["top_pick_quality_ok"] = bool(top_item["quality_ok"] and not top_item["wrong_entity"])
+            row["top_pick_height"] = top_item["height"]
+            row["top_pick_quality_reason"] = (
+                top_item["quality_reason"]
+                if not top_item["quality_ok"]
+                else ("wrong entity" if top_item["wrong_entity"] else "")
+            )
+            row["low_quality_top3_count"] = sum(1 for item in top3 if not item["quality_ok"])
+            if case.get("require_top_quality"):
+                row["quality_ok"] = row["top_pick_quality_ok"]
+                row["quality_reason"] = row["top_pick_quality_reason"]
+
+        # Confidence calibration / auto-download gating.
+        gate_expectation = case.get("auto_download_expectation")
+        if isinstance(gate_expectation, str) and gate_expectation in ("allow", "block"):
+            try:
+                min_confidence = float(case.get("min_confidence", 0.0))
+            except (TypeError, ValueError):
+                min_confidence = 0.0
+            eligible = [
+                item
+                for item in scored
+                if item["usable"]
+                and not item["wrong_entity"]
+                and item["quality_ok"]
+                and item["confidence"] is not None
+                and float(item["confidence"]) + 1e-9 >= min_confidence
+            ]
+            selected = eligible[0] if eligible else None
+            row["auto_download_min_confidence"] = min_confidence
+            row["auto_download_selected"] = (
+                {"title": selected["title"], "confidence": selected["confidence"]}
+                if selected
+                else None
+            )
+            gate_ok = selected is not None if gate_expectation == "allow" else selected is None
+            row["auto_download_gate_ok"] = gate_ok
+            if not gate_ok:
+                if gate_expectation == "allow":
+                    row["auto_download_gate_reason"] = (
+                        f"no usable/quality candidate reached min_confidence {min_confidence}"
+                    )
+                else:
+                    row["auto_download_gate_reason"] = (
+                        f"gate would auto-select {selected['title']!r} at confidence "
+                        f"{selected['confidence']} (expected block below {min_confidence})"
+                    )
+
         if behavior == NO_RESULT_BEHAVIOR:
             graceful = (
                 result.get("status") == "ok"
@@ -459,8 +838,19 @@ def evaluate_case(case: Dict[str, Any], result: Dict[str, Any], scorer: Any) -> 
             row["top3_usable"] = bool(result.get("status") != "skipped" and usable_top3 > 0)
             row["wrong_entity_top3"] = wrong_top3 > 0
             ok, reason = check_find_behavior(case, result)
-            row["behavior_ok"] = ok
-            row["behavior_reason"] = reason
+            failures: List[str] = []
+            if not ok:
+                failures.append(reason)
+            if row.get("research_guard_ok") is False:
+                failures.append("research guard: " + str(row.get("research_guard_reason") or "failed"))
+            if row.get("license_order_ok") is False:
+                failures.append("licence ordering: " + str(row.get("license_order_reason") or "failed"))
+            if row.get("quality_ok") is False:
+                failures.append("quality: " + str(row.get("quality_reason") or "failed"))
+            if row.get("auto_download_gate_ok") is False:
+                failures.append("confidence gate: " + str(row.get("auto_download_gate_reason") or "failed"))
+            row["behavior_ok"] = not failures
+            row["behavior_reason"] = "; ".join(failures)
     else:
         observed = result.get("observed") or {}
         expected_observed = case.get("expected_observed") or {}
@@ -553,6 +943,17 @@ def _handler_for(base_holder: Dict[str, str]) -> type:
                     200,
                     "text/html; charset=utf-8",
                     b"<!doctype html><html><head><title>Empty Page</title></head><body><p>No media here.</p></body></html>",
+                ),
+                "/rights.html": (
+                    200,
+                    "text/html; charset=utf-8",
+                    (
+                        "<!doctype html><html><head><title>Rights Statement Demo</title></head><body>"
+                        '<div class="item-rights"><h3>Rights &amp; Access</h3>'
+                        "<p>No known restrictions on publication.</p></div>"
+                        '<video controls><source src="/clip.mp4" type="video/mp4"></video>'
+                        "</body></html>"
+                    ).encode("utf-8"),
                 ),
                 "/clip.mp4": (200, "video/mp4", MP4_BYTES),
             }
@@ -745,6 +1146,56 @@ def _run_local_check(
             }
         )
         result["exit_code"] = proc.get("returncode")
+        result["observed"] = observed
+    elif fixture_name == "page_rights":
+        proc, page, error = inspect_route("/rights.html")
+        if page is None:
+            return dict(result, status="error", exit_code=proc.get("returncode"), latency_ms=total_latency, errors=[{"source": "fixture", "message": error}])
+        signal = page.get("license") if isinstance(page.get("license"), dict) else {}
+        observed.update(
+            {
+                "title": page.get("title"),
+                "license_url": page.get("license_url"),
+                "license_label": signal.get("label"),
+                "license_scope": signal.get("scope"),
+                "license_confidence": signal.get("confidence"),
+                "license_source": signal.get("source"),
+                "license_rights_basis": signal.get("rights_basis"),
+            }
+        )
+        out_dir = tmp / "out_rights"
+        dl = run(
+            [
+                "download",
+                base + "/rights.html",
+                "--embedded",
+                "--limit",
+                "1",
+                "--out",
+                str(out_dir),
+                "--json",
+            ]
+        )
+        dl_data, dl_error = _parse_json_output(dl)
+        downloads = (dl_data or {}).get("downloads") or []
+        observed["downloaded"] = bool(dl_data) and dl["returncode"] == 0 and len(downloads) > 0
+        observed["download_method"] = downloads[0].get("entry", {}).get("method") if downloads else None
+        observed["credits_written"] = (out_dir / "CREDITS.md").is_file()
+        manifest_path = out_dir / "sources.json"
+        asset: Dict[str, Any] = {}
+        if manifest_path.is_file():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                assets = manifest.get("assets") or []
+                asset = assets[0] if assets else {}
+            except (OSError, ValueError):
+                asset = {}
+        observed["manifest_license_scope"] = asset.get("license_scope")
+        observed["manifest_license_source"] = asset.get("license_source")
+        observed["manifest_license_rights_basis"] = asset.get("license_rights_basis")
+        result["exit_code"] = 0 if (page and dl["returncode"] == 0) else 1
+        if not dl_data:
+            result["errors"].append({"source": "fixture", "message": f"download: {dl_error}"})
         result["observed"] = observed
     elif fixture_name == "download_direct":
         out_dir = tmp / "out_direct"
@@ -990,6 +1441,10 @@ def compute_summary(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     wrong_cases = sum(1 for row in wrong_denominator if row.get("wrong_entity_top3"))
     graceful_hits = sum(1 for row in no_result if row.get("no_result_graceful"))
     behavior_hits = sum(1 for row in evaluated if row.get("behavior_ok"))
+    research_rows = [row for row in evaluated if row.get("research_guard_ok") is not None]
+    license_order_rows = [row for row in evaluated if row.get("license_order_ok") is not None]
+    quality_rows = [row for row in evaluated if row.get("quality_ok") is not None]
+    confidence_rows = [row for row in evaluated if row.get("auto_download_gate_ok") is not None]
     error_cases = [row for row in evaluated if row.get("error_count", 0) > 0]
     source_error_count = sum(int(row.get("error_count") or 0) for row in evaluated)
     latencies = [float(row["latency_ms"]) for row in evaluated if isinstance(row.get("latency_ms"), (int, float))]
@@ -1042,6 +1497,32 @@ def compute_summary(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         "wrong_entity_rate": _rate(wrong_cases, len(wrong_denominator)),
         "no_result_graceful_cases": graceful_hits,
         "no_result_graceful_rate": _rate(graceful_hits, len(no_result)),
+        "research_guard_cases": len(research_rows),
+        "research_guard_passed": sum(1 for row in research_rows if row.get("research_guard_ok")),
+        "research_guard_rate": _rate(
+            sum(1 for row in research_rows if row.get("research_guard_ok")), len(research_rows)
+        ),
+        "license_order_cases": len(license_order_rows),
+        "license_order_passed": sum(1 for row in license_order_rows if row.get("license_order_ok")),
+        "license_order_rate": _rate(
+            sum(1 for row in license_order_rows if row.get("license_order_ok")), len(license_order_rows)
+        ),
+        "quality_cases": len(quality_rows),
+        "quality_passed": sum(1 for row in quality_rows if row.get("quality_ok")),
+        "quality_pass_rate": _rate(
+            sum(1 for row in quality_rows if row.get("quality_ok")), len(quality_rows)
+        ),
+        "quality_bad_top3_candidates": sum(
+            int(row.get("low_quality_top3_count") or 0) for row in evaluated
+        ),
+        "confidence_gate_cases": len(confidence_rows),
+        "confidence_gate_passed": sum(
+            1 for row in confidence_rows if row.get("auto_download_gate_ok")
+        ),
+        "confidence_gate_rate": _rate(
+            sum(1 for row in confidence_rows if row.get("auto_download_gate_ok")),
+            len(confidence_rows),
+        ),
         "behavior_passed": behavior_hits,
         "behavior_pass_rate": _rate(behavior_hits, len(evaluated)),
         "cases_with_source_errors": len(error_cases),
@@ -1071,7 +1552,7 @@ def _mode_description(mode: str, check_fixtures: bool) -> str:
             "they are NOT a measurement of live retrieval quality."
         )
         if check_fixtures:
-            text += " Local-loopback CLI fixture checks replaced the supplied observations for the 7 behaviour cases."
+            text += " Local-loopback CLI fixture checks replaced the supplied observations for the 8 behaviour cases."
         return text
     text = (
         "Live mode: actual `sa.py find` metadata searches (no downloads) with strict limits; "
@@ -1128,8 +1609,24 @@ def render_markdown(report: Dict[str, Any]) -> str:
         "| No-result cases that exit 0 with no usable and no wrong-entity candidate in the top 3 |"
     )
     lines.append(
+        f"| Research guard pass rate | {_fmt_count_rate(summary['research_guard_passed'], summary['research_guard_cases'], summary['research_guard_rate'])} "
+        "| Research cases whose resolved entity and downloadable research candidates match the subject and avoid forbidden wrong entities |"
+    )
+    lines.append(
+        f"| Licence-order pass rate | {_fmt_count_rate(summary['license_order_passed'], summary['license_order_cases'], summary['license_order_rate'])} "
+        "| Open-licence ordering cases where an open/CC candidate outranks unknown/platform candidates and sits on top |"
+    )
+    lines.append(
+        f"| Quality gate pass rate | {_fmt_count_rate(summary['quality_passed'], summary['quality_cases'], summary['quality_pass_rate'])} "
+        "| Quality-constrained cases whose top pick is not below min_height or matched by a quality-forbidden term |"
+    )
+    lines.append(
+        f"| Confidence gate pass rate | {_fmt_count_rate(summary['confidence_gate_passed'], summary['confidence_gate_cases'], summary['confidence_gate_rate'])} "
+        "| Auto-download gate cases where the simulated gate allows/blocks as expected at min_confidence |"
+    )
+    lines.append(
         f"| Behaviour pass rate | {_fmt_count_rate(summary['behavior_passed'], summary['cases_evaluated'], summary['behavior_pass_rate'])} "
-        "| Evaluated cases matching expected CLI behaviour (pack/angles/sources, embedded extraction, download provenance) |"
+        "| Evaluated cases matching expected CLI behaviour (pack/angles/sources, embedded extraction, download provenance) plus research/licence/quality/confidence guards |"
     )
     lines.append(
         f"| Source error count | {summary['source_error_count']} across {summary['cases_with_source_errors']} case(s) "
@@ -1235,6 +1732,44 @@ def render_markdown(report: Dict[str, Any]) -> str:
             lines.append(f"- `{row['id']}`: {row.get('behavior_reason') or 'skipped'}")
         lines.append("")
 
+    guard_rows = [
+        row
+        for row in report["cases"]
+        if row.get("research_guard_ok") is not None
+        or row.get("license_order_ok") is not None
+        or row.get("quality_ok") is not None
+        or row.get("auto_download_gate_ok") is not None
+    ]
+    lines.append("## Research, licence, quality and confidence guards")
+    lines.append("")
+    if guard_rows:
+        for row in guard_rows:
+            notes: List[str] = []
+            if row.get("research_guard_ok") is not None:
+                notes.append(
+                    "research guard: "
+                    + ("pass" if row["research_guard_ok"] else "FAIL " + str(row.get("research_guard_reason") or ""))
+                )
+            if row.get("license_order_ok") is not None:
+                notes.append(
+                    f"licence order: top={row.get('license_top_class')} -> "
+                    + ("pass" if row["license_order_ok"] else "FAIL " + str(row.get("license_order_reason") or ""))
+                )
+            if row.get("quality_ok") is not None:
+                notes.append(
+                    "quality: "
+                    + ("pass" if row["quality_ok"] else "FAIL " + str(row.get("quality_reason") or ""))
+                )
+            if row.get("auto_download_gate_ok") is not None:
+                notes.append(
+                    "confidence gate: "
+                    + ("pass" if row["auto_download_gate_ok"] else "FAIL " + str(row.get("auto_download_gate_reason") or ""))
+                )
+            lines.append(f"- `{row['id']}`: " + "; ".join(notes))
+    else:
+        lines.append("No guard cases were evaluated in this run.")
+    lines.append("")
+
     lines.append("## How to read this")
     lines.append("")
     if mode == "offline":
@@ -1245,6 +1780,10 @@ def render_markdown(report: Dict[str, Any]) -> str:
         lines.append(
             "- A wrong-entity hit needs a forbidden term without the exact expected entity; an unusable miss has no "
             "accepted alias in the top 3."
+        )
+        lines.append(
+            "- Guard cases evaluate fixture metadata (research entity/candidates, licence class ordering, resolution and "
+            "quality terms, confidence gate) to catch harness/scorer regressions; they are not live suitability claims."
         )
     else:
         lines.append(
@@ -1285,6 +1824,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fail-under-top3-usable", type=float, help="exit 1 if top-3 usable rate is below this")
     parser.add_argument("--max-wrong-entity-rate", type=float, help="exit 1 if wrong-entity rate is above this")
     parser.add_argument("--fail-under-behavior-pass", type=float, help="exit 1 if behaviour pass rate is below this")
+    parser.add_argument("--fail-under-research-guard", type=float, help="exit 1 if research-guard pass rate is below this")
+    parser.add_argument("--fail-under-license-order", type=float, help="exit 1 if open-licence ordering pass rate is below this")
+    parser.add_argument("--fail-under-quality-pass", type=float, help="exit 1 if top-pick quality gate pass rate is below this")
+    parser.add_argument("--fail-under-confidence-gate", type=float, help="exit 1 if confidence auto-download gate pass rate is below this")
     return parser
 
 
@@ -1485,6 +2028,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             failed_thresholds.append(
                 f"behavior_pass_rate {summary['behavior_pass_rate']} < {args.fail_under_behavior_pass}"
             )
+    guard_thresholds = (
+        ("research_guard_rate", args.fail_under_research_guard),
+        ("license_order_rate", args.fail_under_license_order),
+        ("quality_pass_rate", args.fail_under_quality_pass),
+        ("confidence_gate_rate", args.fail_under_confidence_gate),
+    )
+    for metric_name, threshold in guard_thresholds:
+        if threshold is not None:
+            value = summary.get(metric_name)
+            if value is None or value < threshold:
+                failed_thresholds.append(f"{metric_name} {value} < {threshold}")
     if failed_thresholds:
         for item in failed_thresholds:
             print(f"[evals] threshold failed: {item}", file=sys.stderr)

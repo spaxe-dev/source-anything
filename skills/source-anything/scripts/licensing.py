@@ -30,6 +30,7 @@ from typing import Any, Optional
 
 SCOPES = ("media-level", "page-level", "platform-metadata", "unknown")
 CONFIDENCES = ("high", "medium", "low")
+RIGHTS_BASES = ("underlying-work", "uploader-platform", "page", "unknown")
 
 NO_SIGNAL_REASON = (
     "No licence signal detected; verify at the source page or with the rights holder. "
@@ -45,6 +46,60 @@ _CC_URL_IN_TEXT_RE = re.compile(
 )
 _STANDARD_YOUTUBE_RE = re.compile(r"\bstandard\s+youtube\s+licen[cs]e\b", re.IGNORECASE)
 _PUBLIC_DOMAIN_RE = re.compile(r"\bpublic\s+domain\b", re.IGNORECASE)
+_PUBLIC_DOMAIN_STATEMENT_RE = re.compile(
+    r"\bpublic\s+domain\b(?!\s+mark\b)",
+    re.IGNORECASE,
+)
+_NEGATIVE_RIGHTS_CONTEXT_RE = re.compile(
+    r"\b(?:not|never|no\s+longer|unknown|unclear|uncertain|unverified|whether|if|unless|"
+    r"determine|verify|check|possible|possibly|may\s+be|may\s+not|could\s+be|assuming)\b",
+    re.IGNORECASE,
+)
+_NEGATIVE_RIGHTS_FOLLOW_RE = re.compile(
+    r"^\s*(?:status\s+)?(?:is\s+|are\s+)?(?:unknown|unclear|uncertain|not\s+evaluated|"
+    r"not\s+determined|may\s+not|not\s+verified)",
+    re.IGNORECASE,
+)
+_CC_TEXT_CUE_RE = re.compile(
+    r"\b(?:licen[cs]ed|licen[cs]e|creative\s+commons|cc[\s\-_]*by|cc0|public\s+domain\s+mark)\b",
+    re.IGNORECASE,
+)
+_RIGHTS_STATEMENT_PATTERNS = (
+    (
+        re.compile(r"\bno\s+known\s+restrictions\s+on\s+publication\b", re.IGNORECASE),
+        "No known restrictions on publication",
+    ),
+    (
+        re.compile(
+            r"\bno\s+known\s+u\.?\s?s\.?\s+copyright\s+(?:protection|restrictions?)\b|"
+            r"\blibrary\s+of\s+congress\s+is\s+not\s+aware\s+of\s+any\s+u\.?\s?s\.?\s+"
+            r"copyright\s+protection\b",
+            re.IGNORECASE,
+        ),
+        "No known U.S. copyright restrictions",
+    ),
+    (
+        re.compile(r"\bno\s+known\s+copyright\s+restrictions?\b", re.IGNORECASE),
+        "No known copyright restrictions",
+    ),
+    (
+        re.compile(r"\bfree\s+to\s+use\s+and\s+reuse\b", re.IGNORECASE),
+        "Free to use and reuse",
+    ),
+)
+_WIKIMEDIA_HOST_SUFFIXES = (
+    ".wikimedia.org",
+    ".wikipedia.org",
+    ".wikisource.org",
+    ".wiktionary.org",
+    ".wikiquote.org",
+    ".wikibooks.org",
+    ".wikinews.org",
+    ".wikiversity.org",
+    ".wikivoyage.org",
+    ".wikidata.org",
+)
+_LOC_HOST_SUFFIXES = (".loc.gov",)
 
 _TRACKER_MAX_SIGNALS = 12
 _RAW_MAX_LEN = 300
@@ -296,6 +351,242 @@ def _display_for_spdx(spdx: Optional[str]) -> Optional[str]:
     return spdx
 
 
+def _hostname(url: Optional[str]) -> str:
+    if not url:
+        return ""
+    try:
+        return (urllib.parse.urlsplit(str(url)).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _is_wikimedia_host(host: str) -> bool:
+    return host in ("wikimedia.org", "www.wikimedia.org") or any(
+        host.endswith(suffix) for suffix in _WIKIMEDIA_HOST_SUFFIXES
+    )
+
+
+def _is_loc_host(host: str) -> bool:
+    return host == "loc.gov" or any(host.endswith(suffix) for suffix in _LOC_HOST_SUFFIXES)
+
+
+def _sentence_around(text: str, start: int, end: int) -> str:
+    """Return the sentence-like fragment around a match, bounded for raw evidence."""
+    left = 0
+    for mark in (". ", "; ", "! ", "? ", "\n"):
+        found = text.rfind(mark, 0, start)
+        if found != -1 and found + len(mark) > left:
+            left = found + len(mark)
+    right = len(text)
+    for mark in (". ", "; ", "! ", "? ", "\n"):
+        found = text.find(mark, end)
+        if found != -1 and found + len(mark) < right:
+            right = found + len(mark)
+    fragment = re.sub(r"\s+", " ", text[left:right]).strip()
+    return fragment[: _RAW_MAX_LEN - 1].rstrip() + "…" if len(fragment) > _RAW_MAX_LEN else fragment
+
+
+def _match_is_negated(text: str, start: int, end: int) -> bool:
+    before = text[max(0, start - 48) : start]
+    if _NEGATIVE_RIGHTS_CONTEXT_RE.search(before):
+        return True
+    after = text[end : end + 32]
+    return bool(_NEGATIVE_RIGHTS_FOLLOW_RE.search(after))
+
+
+def _extract_rights_statement_matches(text: str) -> list[dict]:
+    """Find explicit licence/rights statements in one text block."""
+    if not text or not str(text).strip():
+        return []
+    cleaned = re.sub(r"\s+", " ", html.unescape(str(text))).strip()
+    if not cleaned:
+        return []
+    results: list[dict] = []
+    seen_labels: set[str] = set()
+
+    has_cc_url = "creativecommons.org" in cleaned.lower()
+    if not has_cc_url and _CC_TEXT_CUE_RE.search(cleaned):
+        match = normalize_license_text(cleaned)
+        if match:
+            cue = _CC_TEXT_CUE_RE.search(cleaned)
+            raw = (
+                _sentence_around(cleaned, cue.start(), cue.end())
+                if cue
+                else _clean_raw(cleaned)
+            )
+            results.append({"kind": "license", "match": match, "raw": raw or _clean_raw(cleaned)})
+            seen_labels.add(str(match.get("spdx") or ""))
+
+    for regex, label in _RIGHTS_STATEMENT_PATTERNS:
+        for found in regex.finditer(cleaned):
+            if _match_is_negated(cleaned, found.start(), found.end()):
+                continue
+            if label in seen_labels:
+                continue
+            seen_labels.add(label)
+            results.append(
+                {
+                    "kind": "statement",
+                    "label": label,
+                    "raw": _sentence_around(cleaned, found.start(), found.end()),
+                }
+            )
+
+    license_matches = [item for item in results if item.get("kind") == "license"]
+    has_pdm = any(
+        str((item.get("match") or {}).get("spdx") or "") == "PDM-1.0" for item in license_matches
+    )
+    if not has_pdm and "Public domain" not in seen_labels:
+        for found in _PUBLIC_DOMAIN_STATEMENT_RE.finditer(cleaned):
+            if _match_is_negated(cleaned, found.start(), found.end()):
+                continue
+            before = cleaned[max(0, found.start() - 24) : found.start()].lower()
+            if "not" in before.split() or "whether" in before or "if" in before.split():
+                continue
+            if "public domain" in seen_labels:
+                break
+            seen_labels.add("Public domain")
+            results.append(
+                {
+                    "kind": "statement",
+                    "label": "Public domain",
+                    "raw": _sentence_around(cleaned, found.start(), found.end()),
+                }
+            )
+            break
+    return results
+
+
+def _statement_label(base: str, *, pd_phrase: str, rights_phrase: str) -> str:
+    if base == "Public domain":
+        return f"Public domain ({pd_phrase}; verify)"
+    return f"{base} ({rights_phrase}; verify)"
+
+
+def _statement_signals(
+    text: str,
+    *,
+    source: str,
+    confidence: str,
+    rights_basis: str,
+    context_label: str,
+    pd_phrase: str,
+    rights_phrase: str,
+) -> list[dict]:
+    """Convert explicit rights/licence statements in a text block into signals."""
+    signals: list[dict] = []
+    for item in _extract_rights_statement_matches(text):
+        if item.get("kind") == "license":
+            match = item.get("match") or {}
+            basis_note = (
+                "Source-page rights evidence for the underlying work, recorded separately from any "
+                "player/platform licence; not legal clearance."
+                if rights_basis == "underlying-work"
+                else "Recorded separately from any player/platform licence; not legal clearance."
+            )
+            reason = " ".join(
+                part
+                for part in (
+                    f"{context_label} declares {match.get('display') or match.get('spdx')}.",
+                    basis_note,
+                    _scope_caution("page-level", False),
+                )
+                if part
+            )
+            signals.append(
+                make_signal(
+                    spdx=match.get("spdx"),
+                    label=match.get("label"),
+                    version=match.get("version"),
+                    display=match.get("display"),
+                    scope="page-level",
+                    confidence=confidence,
+                    source=source,
+                    reason=reason,
+                    raw=item.get("raw"),
+                    rights_basis=rights_basis,
+                )
+            )
+            continue
+        base = str(item.get("label") or "Rights statement")
+        label = _statement_label(base, pd_phrase=pd_phrase, rights_phrase=rights_phrase)
+        raw = item.get("raw") or base
+        reason = (
+            f"{context_label}: {raw} Recorded as page-level source-page rights evidence "
+            + ("for the underlying work, separate from any uploader/platform licence" if rights_basis == "underlying-work" else "separate from any uploader/platform licence")
+            + "; not legal clearance. Verify at the source."
+        )
+        signals.append(
+            make_signal(
+                spdx=None,
+                label=label,
+                scope="page-level",
+                confidence=confidence,
+                source=source,
+                reason=reason,
+                raw=raw,
+                rights_basis=rights_basis,
+            )
+        )
+    return signals
+
+
+def rights_signals_from_text(
+    text: Optional[str],
+    *,
+    source: str = "page-rights",
+    confidence: str = "medium",
+    rights_basis: str = "underlying-work",
+    context_label: str = "Uploader-provided description",
+    pd_phrase: str = "declared in uploader description",
+    rights_phrase: str = "declared in uploader description",
+) -> list[dict]:
+    """Parse explicit rights statements from description-like free text.
+
+    Used for yt-dlp uploader descriptions and the enrichment hooks so a
+    source-page/LOC/public-domain statement is recorded next to platform
+    metadata instead of being lost. It never upgrades a signal to media-level
+    and never overwrites the platform licence by itself.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return []
+    return _statement_signals(
+        text,
+        source=source,
+        confidence=confidence,
+        rights_basis=rights_basis,
+        context_label=context_label,
+        pd_phrase=pd_phrase,
+        rights_phrase=rights_phrase,
+    )
+
+
+def secondary_summary(signal: dict) -> str:
+    """Compact one-line summary for a secondary signal in legacy/UI output."""
+    head = describe_signal(signal)
+    source = signal.get("source") or "unknown"
+    basis = signal.get("rights_basis") or "unknown"
+    if basis == "underlying-work":
+        tail = "source-page rights for the underlying work, separate from the uploader/platform licence"
+    elif basis == "uploader-platform":
+        tail = "uploader/platform metadata"
+    elif basis == "page":
+        tail = "page-level evidence, not necessarily the embedded media's licence"
+    else:
+        tail = "scope unclear"
+    return f"{head}; source: {source}; {tail}"
+
+
+def rights_basis_label(basis: Optional[str]) -> str:
+    """Human-readable label for a signal's rights basis."""
+    return {
+        "underlying-work": "source-page rights for the underlying work (not the uploader/platform licence)",
+        "uploader-platform": "uploader/platform licence metadata",
+        "page": "page-level evidence (not necessarily the media's licence)",
+        "unknown": "scope unclear",
+    }.get(str(basis or "unknown"), "scope unclear")
+
+
 def _version_from_spdx(spdx: Optional[str]) -> Optional[str]:
     if not spdx:
         return None
@@ -335,12 +626,15 @@ def make_signal(
     reason: str = "",
     url: Optional[str] = None,
     raw: Optional[str] = None,
+    rights_basis: str = "unknown",
 ) -> dict:
-    """Create a normalized signal record with validated scope/confidence."""
+    """Create a normalized signal record with validated scope/confidence/basis."""
     if scope not in SCOPES:
         scope = "unknown"
     if confidence not in CONFIDENCES:
         confidence = "low"
+    if rights_basis not in RIGHTS_BASES:
+        rights_basis = "unknown"
     return {
         "spdx": spdx or None,
         "label": label or None,
@@ -352,6 +646,7 @@ def make_signal(
         "reason": _clean_reason(reason),
         "url": url or None,
         "raw": _clean_raw(raw),
+        "rights_basis": rights_basis,
     }
 
 
@@ -387,6 +682,9 @@ def _has_evidence(signal: Optional[dict]) -> bool:
 def _same_signal(left: dict, right: dict) -> bool:
     for key in ("spdx", "scope", "confidence", "source"):
         if (left.get(key) or None) != (right.get(key) or None):
+            return False
+    if not (left.get("spdx") or right.get("spdx")):
+        if (left.get("label") or None) != (right.get("label") or None):
             return False
     left_url, right_url = left.get("url") or None, right.get("url") or None
     if left_url and right_url and left_url != right_url:
@@ -453,6 +751,7 @@ def entry_fields(signal: Optional[dict], extra_signals: Optional[list[dict]] = N
         "license_confidence": primary.get("confidence") or "low",
         "license_source": primary.get("source") or "none",
         "license_reason": primary.get("reason") or NO_SIGNAL_REASON,
+        "license_rights_basis": primary.get("rights_basis") or "unknown",
         "license_signals": listed,
     }
 
@@ -474,6 +773,7 @@ def signal_from_entry(entry: dict) -> dict:
         reason=entry.get("license_reason") or NO_SIGNAL_REASON,
         url=entry.get("license_url"),
         raw=None,
+        rights_basis=entry.get("license_rights_basis") or "unknown",
     )
 
 
@@ -567,6 +867,7 @@ def signal_from_evidence(
     raw: Optional[str] = None,
     label: Optional[str] = None,
     embedded_player: bool = False,
+    rights_basis: str = "unknown",
 ) -> dict:
     """Build a signal from URL and/or text evidence with a cautious reason."""
     match = _normalize_evidence(text=text, url=url)
@@ -593,6 +894,7 @@ def signal_from_evidence(
             reason=final_reason,
             url=url,
             raw=raw if raw is not None else (text or url),
+            rights_basis=rights_basis,
         )
 
     extra = ""
@@ -619,6 +921,7 @@ def signal_from_evidence(
         reason=final_reason,
         url=url,
         raw=raw if raw is not None else (text or url),
+        rights_basis=rights_basis,
     )
 
 
@@ -647,6 +950,7 @@ def _standard_youtube_signal(raw: Optional[str], url: Optional[str], reason: str
         reason=reason,
         url=url,
         raw=raw,
+        rights_basis="uploader-platform",
     )
 
 
@@ -727,6 +1031,7 @@ def from_ytdlp(info: Optional[dict]) -> dict:
             reason=reason,
             url=url,
             raw=raw or url,
+            rights_basis="uploader-platform",
         )
 
     if raw and is_public_domain_claim(raw):
@@ -743,6 +1048,7 @@ def from_ytdlp(info: Optional[dict]) -> dict:
             ),
             url=url,
             raw=raw,
+            rights_basis="uploader-platform",
         )
 
     if raw:
@@ -764,6 +1070,7 @@ def from_ytdlp(info: Optional[dict]) -> dict:
         reason=reason + conflict_note,
         url=url,
         raw=raw or url,
+        rights_basis="uploader-platform",
     )
 
 
@@ -798,6 +1105,7 @@ def from_open_source(source: Optional[str], license_text: Optional[str], license
             ),
             url=url,
             raw=text or url,
+            rights_basis="underlying-work",
         )
 
     if text and text.lower().startswith("unknown") and not url:
@@ -832,6 +1140,7 @@ def from_open_source(source: Optional[str], license_text: Optional[str], license
             ),
             url=url,
             raw=text or url,
+            rights_basis="underlying-work",
         )
 
     if text and is_public_domain_claim(text):
@@ -847,6 +1156,7 @@ def from_open_source(source: Optional[str], license_text: Optional[str], license
             ),
             url=url,
             raw=text,
+            rights_basis="underlying-work",
         )
 
     if text:
@@ -862,6 +1172,7 @@ def from_open_source(source: Optional[str], license_text: Optional[str], license
             ),
             url=url,
             raw=text,
+            rights_basis="underlying-work",
         )
     if url:
         return make_signal(
@@ -876,6 +1187,7 @@ def from_open_source(source: Optional[str], license_text: Optional[str], license
             ),
             url=url,
             raw=url,
+            rights_basis="underlying-work",
         )
     return no_license_signal(
         source="none",
@@ -899,6 +1211,7 @@ def from_loose(text: Optional[str], url: Optional[str]) -> Optional[dict]:
         confidence="low",
         source="caller",
         reason="Licence text/URL supplied without page or item context; scope unknown.",
+        rights_basis="unknown",
     )
 
 
@@ -945,10 +1258,11 @@ class _LicenseHTMLParser(HTMLParser):
         self.evidence: list[dict] = []
         self.plain_anchors: list[dict] = []
         self.visible_runs: list[dict] = []
+        self.meta_descriptions: list[dict] = []
         self.jsonld_blocks: list[dict] = []
         self._order = 0
         self._skip_counts: dict[str, int] = {}
-        self._element_stack: list[tuple[str, bool]] = []
+        self._element_stack: list[tuple[str, bool, bool, bool]] = []
         self._open_anchors: list[dict] = []
         self._jsonld_buf: Optional[list[str]] = None
         self._jsonld_order = 0
@@ -961,7 +1275,13 @@ class _LicenseHTMLParser(HTMLParser):
         return any(count > 0 for count in self._skip_counts.values())
 
     def _in_footer(self) -> bool:
-        return any(is_footer for _, is_footer in self._element_stack)
+        return any(item[1] for item in self._element_stack)
+
+    def _in_wikimedia_template(self) -> bool:
+        return any(item[2] for item in self._element_stack)
+
+    def _in_rights_section(self) -> bool:
+        return any(item[3] for item in self._element_stack)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
         tag = tag.lower()
@@ -981,6 +1301,7 @@ class _LicenseHTMLParser(HTMLParser):
                 )
             return
         if tag == "meta" and not was_skipped:
+            found_license = False
             for attr_name in ("name", "property", "itemprop"):
                 if (a.get(attr_name) or "").strip().lower() == "license":
                     content = (a.get("content") or a.get("value") or "").strip()
@@ -993,7 +1314,25 @@ class _LicenseHTMLParser(HTMLParser):
                                 "order": self._next_order(),
                             }
                         )
+                    found_license = True
                     break
+            if not found_license:
+                for attr_name in ("name", "property"):
+                    if (a.get(attr_name) or "").strip().lower() in (
+                        "description",
+                        "og:description",
+                        "twitter:description",
+                    ):
+                        content = (a.get("content") or a.get("value") or "").strip()
+                        if content:
+                            self.meta_descriptions.append(
+                                {
+                                    "attr": attr_name,
+                                    "content": content,
+                                    "order": self._next_order(),
+                                }
+                            )
+                        break
             return
         if tag == "a" and not was_skipped:
             self._open_anchors.append(
@@ -1004,6 +1343,8 @@ class _LicenseHTMLParser(HTMLParser):
                     "text_parts": [],
                     "order": self._next_order(),
                     "in_footer": self._in_footer(),
+                    "wikimedia_template": self._in_wikimedia_template(),
+                    "rights_section": self._in_rights_section(),
                 }
             )
             return
@@ -1018,7 +1359,27 @@ class _LicenseHTMLParser(HTMLParser):
         if not was_skipped and tag not in _VOID_TAGS:
             role_tokens = a.get("role", "").lower().split()
             starts_footer = tag == "footer" or "contentinfo" in role_tokens
-            self._element_stack.append((tag, starts_footer))
+            classes = (a.get("class") or "").lower().split()
+            ident = (a.get("id") or "").lower()
+            in_template = any("licensetpl" in token for token in classes) or "licensetpl" in ident
+            rightsish = (
+                any(
+                    token == "rights"
+                    or token.startswith("rights")
+                    or token in ("item-rights", "rights-access", "rights-statement", "copyright")
+                    for token in classes
+                )
+                or ident.startswith("rights")
+                or "rights" in ident.split("-")
+            )
+            self._element_stack.append(
+                (
+                    tag,
+                    starts_footer,
+                    self._in_wikimedia_template() or in_template,
+                    self._in_rights_section() or rightsish,
+                )
+            )
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
         # Self-closing tags (e.g. <svg/>) must not leave a skip/footer entry open.
@@ -1074,10 +1435,17 @@ class _LicenseHTMLParser(HTMLParser):
             for anchor in self._open_anchors:
                 anchor["text_parts"].append(data)
         if data and data.strip():
+            license_anchor = any(
+                "creativecommons.org" in str(anchor.get("href") or "").lower()
+                for anchor in self._open_anchors
+            )
             self.visible_runs.append(
                 {
                     "text": data,
                     "in_footer": self._in_footer(),
+                    "wikimedia_template": self._in_wikimedia_template(),
+                    "rights_section": self._in_rights_section(),
+                    "license_anchor": license_anchor,
                     "order": self._next_order(),
                 }
             )
@@ -1195,8 +1563,16 @@ def _walk_jsonld(node: Any, order: int, out: list[dict]) -> None:
 
 def _priority(signal: dict) -> int:
     source = str(signal.get("source") or "")
+    if source == "page-rights" and str(signal.get("confidence") or "") == "low":
+        return 5
     if source == "json-ld:video":
         return 100
+    if source == "wikimedia:license-template":
+        return 82
+    if source == "loc:rights-statement":
+        return 78
+    if source == "wikimedia:page-rights":
+        return 72
     if source == "link:rel=license":
         return 70
     if source.startswith("meta:"):
@@ -1207,6 +1583,10 @@ def _priority(signal: dict) -> int:
         return 55
     if source == "json-ld":
         return 50
+    if source == "page-rights":
+        return 45
+    if source == "yt-dlp:description":
+        return 40
     if source == "page-link":
         return 20
     if source == "page-text":
@@ -1224,6 +1604,7 @@ def _build_link_like(
     source: str,
     label_prefix: str,
     embedded_player: bool,
+    rights_basis: str = "page",
 ) -> Optional[dict]:
     resolved = _resolve_url(raw_url, base_url) if raw_url else None
     if not raw_url and not text:
@@ -1246,7 +1627,124 @@ def _build_link_like(
         reason=reason,
         raw=text or raw_url,
         embedded_player=embedded_player,
+        rights_basis=rights_basis,
     )
+
+
+def _visible_text_chunks(parser: _LicenseHTMLParser) -> list[dict]:
+    """Join adjacent visible text runs that share footer/template/rights context."""
+    chunks: list[dict] = []
+    for run in parser.visible_runs:
+        text = html.unescape(str(run.get("text") or ""))
+        if not text.strip():
+            continue
+        flags = (
+            bool(run.get("in_footer")),
+            bool(run.get("wikimedia_template")),
+            bool(run.get("rights_section")),
+            bool(run.get("license_anchor")),
+        )
+        if chunks and chunks[-1]["flags"] == flags:
+            chunks[-1]["text"] = chunks[-1]["text"] + " " + text
+        else:
+            chunks.append({"text": text, "flags": flags})
+    return chunks
+
+
+def _page_rights_signals(
+    parser: _LicenseHTMLParser,
+    base: str,
+    *,
+    embedded_player: bool,
+) -> list[dict]:
+    """Parse Wikimedia/LOC/generic source-page rights statements and templates."""
+    host = _hostname(base)
+    wikimedia_page = _is_wikimedia_host(host)
+    loc_page = _is_loc_host(host)
+    signals: list[dict] = []
+
+    for chunk in _visible_text_chunks(parser):
+        text = chunk["text"]
+        in_footer, in_template, in_rights_section, license_anchor = chunk["flags"]
+        if license_anchor and not in_template:
+            # Link text of a Creative Commons anchor is already handled by the
+            # explicit/plain anchor pass; do not duplicate it as page text.
+            continue
+        if in_template:
+            source = "wikimedia:license-template"
+            confidence = "high"
+            context_label = "Wikimedia Commons license template on the source page"
+            pd_phrase = "declared on Wikimedia Commons page"
+            rights_phrase = "declared on Wikimedia Commons page"
+            rights_basis = "underlying-work"
+        elif loc_page and not in_footer:
+            source = "loc:rights-statement"
+            confidence = "high"
+            context_label = "Library of Congress rights statement on the source page"
+            pd_phrase = "declared on Library of Congress page"
+            rights_phrase = "Library of Congress rights statement"
+            rights_basis = "underlying-work"
+        elif wikimedia_page and not in_footer:
+            source = "wikimedia:page-rights"
+            confidence = "high" if host == "commons.wikimedia.org" else "medium"
+            context_label = "Wikimedia Commons page rights statement"
+            pd_phrase = "declared on Wikimedia Commons page"
+            rights_phrase = "declared on Wikimedia Commons page"
+            rights_basis = "underlying-work"
+        else:
+            source = "page-rights"
+            confidence = "low" if in_footer else "medium"
+            context_label = (
+                "Page footer rights statement"
+                if in_footer
+                else "Visible page rights statement"
+            )
+            pd_phrase = "declared on source page"
+            rights_phrase = "declared on source page"
+            rights_basis = "underlying-work"
+        produced = _statement_signals(
+            text,
+            source=source,
+            confidence=confidence,
+            rights_basis=rights_basis,
+            context_label=context_label,
+            pd_phrase=pd_phrase,
+            rights_phrase=rights_phrase,
+        )
+        for signal in produced:
+            if embedded_player:
+                signal = mark_embedded_player_caution(signal)
+            signals.append(signal)
+
+    for meta in parser.meta_descriptions:
+        content = html.unescape(str(meta.get("content") or "")).strip()
+        if not content:
+            continue
+        if loc_page:
+            source = "loc:rights-statement"
+            confidence = "medium"
+            context_label = "Library of Congress page description metadata"
+            pd_phrase = "declared in Library of Congress page description"
+            rights_phrase = "Library of Congress page description"
+        else:
+            source = "page-rights"
+            confidence = "medium"
+            context_label = "Page description metadata"
+            pd_phrase = "declared in page description"
+            rights_phrase = "declared in page description"
+        for signal in _statement_signals(
+            content,
+            source=source,
+            confidence=confidence,
+            rights_basis="underlying-work",
+            context_label=context_label,
+            pd_phrase=pd_phrase,
+            rights_phrase=rights_phrase,
+        ):
+            if embedded_player:
+                signal = mark_embedded_player_caution(signal)
+            signals.append(signal)
+    return signals
 
 
 def analyze_html(html_text: str, base_url: str = "", *, embedded_player: bool = False) -> dict:
@@ -1254,8 +1752,12 @@ def analyze_html(html_text: str, base_url: str = "", *, embedded_player: bool = 
 
     Returns ``{"license": primary_signal | None, "license_url": str | None,
     "signals": [signal, ...]}``. Explicit media-level JSON-LD wins over explicit
-    page-level markup, which wins over page-text/footer fallbacks. Scripts, styles,
-    templates, comments and non-link attributes do not contribute evidence.
+    source-page rights evidence (Wikimedia Commons templates, Library of Congress
+    rights statements), then page-level markup, which wins over page-text/footer
+    fallbacks. Scripts, styles, templates, comments and non-link attributes do not
+    contribute evidence. Source-page rights statements keep ``scope: page-level``
+    and record a ``rights_basis`` distinguishing underlying-work rights from
+    uploader/platform metadata.
     """
     parser = _LicenseHTMLParser()
     try:
@@ -1265,6 +1767,8 @@ def analyze_html(html_text: str, base_url: str = "", *, embedded_player: bool = 
         pass
 
     base = urllib.parse.urljoin(base_url, parser.base_href) if parser.base_href else base_url
+    host = _hostname(base)
+    wikimedia_page = _is_wikimedia_host(host)
     raw_evidence: list[dict] = list(parser.evidence)
 
     for block in parser.jsonld_blocks:
@@ -1292,6 +1796,7 @@ def analyze_html(html_text: str, base_url: str = "", *, embedded_player: bool = 
                 source="link:rel=license",
                 label_prefix='Explicit <link rel="license"> markup on the page',
                 embedded_player=embedded_player,
+                rights_basis="page",
             )
         elif kind == "a-rel-license":
             href = item.get("href") or ""
@@ -1310,6 +1815,7 @@ def analyze_html(html_text: str, base_url: str = "", *, embedded_player: bool = 
                     ),
                     raw=item.get("text") or href,
                     embedded_player=embedded_player,
+                    rights_basis="page",
                 )
             else:
                 signal = None
@@ -1331,24 +1837,28 @@ def analyze_html(html_text: str, base_url: str = "", *, embedded_player: bool = 
                 ),
                 raw=content,
                 embedded_player=embedded_player,
+                rights_basis="page",
             )
         elif kind == "json-ld":
             scope = item.get("scope") or "unknown"
             if scope == "media-level":
                 source = "json-ld:video"
                 confidence = "high"
+                rights_basis = "underlying-work"
                 label_prefix = (
                     "JSON-LD license attached to a VideoObject/MediaObject node (media-level metadata)."
                 )
             elif scope == "page-level":
                 source = "json-ld:page"
                 confidence = "medium"
+                rights_basis = "page"
                 label_prefix = (
                     "JSON-LD license on a page-level node (WebPage/CreativeWork); page-level only."
                 )
             else:
                 source = "json-ld"
                 confidence = "low"
+                rights_basis = "unknown"
                 label_prefix = (
                     "JSON-LD license on a node with unclear scope; not necessarily the media or the page."
                 )
@@ -1363,11 +1873,16 @@ def analyze_html(html_text: str, base_url: str = "", *, embedded_player: bool = 
                 reason=label_prefix,
                 raw=item.get("raw"),
                 embedded_player=embedded_player,
+                rights_basis=rights_basis,
             )
         else:
             signal = None
         if signal:
             signals.append(signal)
+
+    # Source-page rights statements: Wikimedia Commons templates, Library of
+    # Congress rights statements and generic page rights text.
+    signals.extend(_page_rights_signals(parser, base, embedded_player=embedded_player))
 
     # Fallback: plain <a href> links to Creative Commons licence URLs (no rel=license).
     for anchor in parser.plain_anchors:
@@ -1376,19 +1891,43 @@ def analyze_html(html_text: str, base_url: str = "", *, embedded_player: bool = 
         if not resolved or not _is_cc_license_url(resolved):
             continue
         where = "in the page footer" if anchor.get("in_footer") else "on the page"
+        is_template = bool(anchor.get("wikimedia_template"))
+        if is_template:
+            source = "wikimedia:license-template"
+            confidence = "high"
+            reason = (
+                "Creative Commons licence link inside a Wikimedia Commons license template on the "
+                "source page. Page-level source-page rights evidence for the underlying work, "
+                "recorded separately from any player/platform licence."
+            )
+            rights_basis = "underlying-work"
+        elif wikimedia_page and not anchor.get("in_footer"):
+            source = "wikimedia:page-rights"
+            confidence = "high" if host == "commons.wikimedia.org" else "medium"
+            reason = (
+                "Creative Commons licence link on a Wikimedia Commons page. Page-level source-page "
+                "rights evidence, recorded separately from any player/platform licence."
+            )
+            rights_basis = "underlying-work"
+        else:
+            source = "page-link"
+            confidence = "low"
+            reason = (
+                f"Plain Creative Commons link {where} without rel=\"license\"; fallback "
+                "page-level signal, possibly template/footer text."
+            )
+            rights_basis = "page"
         signals.append(
             signal_from_evidence(
                 text=anchor.get("text") or None,
                 url=resolved,
                 scope="page-level",
-                confidence="low",
-                source="page-link",
-                reason=(
-                    f"Plain Creative Commons link {where} without rel=\"license\"; fallback "
-                    "page-level signal, possibly template/footer text."
-                ),
+                confidence=confidence,
+                source=source,
+                reason=reason,
                 raw=anchor.get("text") or href,
                 embedded_player=embedded_player,
+                rights_basis=rights_basis,
             )
         )
 
@@ -1412,6 +1951,7 @@ def analyze_html(html_text: str, base_url: str = "", *, embedded_player: bool = 
                     ),
                     raw=url,
                     embedded_player=embedded_player,
+                    rights_basis="page",
                 )
             )
 
@@ -1419,12 +1959,24 @@ def analyze_html(html_text: str, base_url: str = "", *, embedded_player: bool = 
     signals.sort(key=lambda item: -_priority(item))
 
     deduped: list[dict] = []
-    seen_keys: set[tuple] = set()
     for signal in signals:
-        key = (signal.get("spdx"), signal.get("url") or "", signal.get("scope"))
-        if key in seen_keys:
+        duplicate: Optional[dict] = None
+        signal_key = signal.get("spdx") or signal.get("label") or ""
+        for existing in deduped:
+            if existing.get("scope") != signal.get("scope"):
+                continue
+            if (existing.get("spdx") or existing.get("label") or "") != signal_key:
+                continue
+            existing_url = existing.get("url") or ""
+            signal_url = signal.get("url") or ""
+            if existing_url and signal_url and existing_url != signal_url:
+                continue
+            duplicate = existing
+            break
+        if duplicate is not None:
+            if not duplicate.get("url") and signal.get("url"):
+                duplicate["url"] = signal["url"]
             continue
-        seen_keys.add(key)
         deduped.append(signal)
         if len(deduped) >= _TRACKER_MAX_SIGNALS:
             break
