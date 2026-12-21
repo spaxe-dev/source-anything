@@ -48,6 +48,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import embed  # noqa: E402  (local module next to this script)
+import licensing  # noqa: E402
 import scout  # noqa: E402
 
 VERSION = "0.2.1"
@@ -764,6 +765,50 @@ def split_best_shots_subject(subject: str) -> tuple[str, bool]:
 # Direct downloads and manifest
 # --------------------------------------------------------------------------
 
+def _legacy_signal_text(signal: Optional[dict]) -> str:
+    """Human-readable legacy `license` string derived from a structured signal."""
+    if not signal:
+        return NO_LICENSE
+    spdx = signal.get("spdx")
+    display = signal.get("display") or spdx
+    label = signal.get("label")
+    if spdx and display:
+        if label and label != display and "version unspecified" not in str(display).lower():
+            head = f"{display} ({label})"
+        else:
+            head = str(display)
+    else:
+        head = str(display or label or "Licence signal recorded")
+    scope = signal.get("scope") or "unknown"
+    confidence = signal.get("confidence") or "low"
+    if scope == "page-level":
+        caveat = "not proof of clearance or for embedded media"
+    else:
+        caveat = "not proof of clearance"
+    return f"{head} — {scope} signal, {confidence} confidence; {caveat} — verify at source"
+
+
+def _legacy_ytdlp_license_text(signal: Optional[dict]) -> str:
+    """Legacy `license` string that keeps the raw yt-dlp text alongside normalization."""
+    signal = signal or licensing.no_license_signal()
+    raw = _one_line(signal.get("raw"), 200)
+    label = str(signal.get("label") or "")
+    if label == "standard YouTube licence / not detected":
+        raw_note = f"yt-dlp metadata: {raw!r}; " if raw else "yt-dlp metadata; "
+        return (
+            f"standard YouTube licence / not detected ({raw_note}platform default is not a reuse "
+            "licence; verify on source page)"
+        )
+    if signal.get("spdx"):
+        display = signal.get("display") or signal.get("spdx")
+        if raw and raw.upper() != "NA":
+            return f"{raw} → {display} (yt-dlp metadata; verify on source page)"
+        return f"{display} (yt-dlp metadata; verify on source page)"
+    if raw and raw.upper() != "NA":
+        return f"{raw} (yt-dlp metadata; verify on source page)"
+    return NO_LICENSE
+
+
 def _valid_timestamp(value: str) -> bool:
     value = value.strip()
     if re.fullmatch(r"\d+(?:\.\d+)?", value):
@@ -1202,6 +1247,8 @@ def download_direct(
     creator: Optional[str] = None,
     license_str: Optional[str] = None,
     license_url: Optional[str] = None,
+    license_signal: Optional[dict] = None,
+    license_signals: Optional[list[dict]] = None,
     max_mb: int = 0,
     max_duration: int = 0,
     method: str = "direct",
@@ -1338,6 +1385,18 @@ def download_direct(
     final_url = final.get("final_url") or media_url
     page = source_page or final_url
     host = urllib.parse.urlsplit(page).hostname or ""
+    signal = license_signal
+    extra_signals = list(license_signals or [])
+    if signal is None and (license_str or license_url):
+        signal = licensing.from_loose(license_str, license_url)
+    if signal is not None:
+        structured = licensing.entry_fields(signal, extra_signals)
+        entry_license_url = signal.get("url") or license_url
+        entry_license = license_str or _legacy_signal_text(signal)
+    else:
+        structured = licensing.entry_fields(None)
+        entry_license_url = license_url
+        entry_license = license_str or NO_LICENSE
     entry = {
         "file": target.name,
         "source_url": page,
@@ -1345,8 +1404,8 @@ def download_direct(
         "title": title or target.name,
         "publisher": publisher or host,
         "creator": creator or publisher or host,
-        "license": license_str or NO_LICENSE,
-        "license_url": license_url,
+        "license": entry_license,
+        "license_url": entry_license_url,
         "rights_note": RIGHTS_NOTE,
         "section": None,
         "method": method,
@@ -1358,6 +1417,7 @@ def download_direct(
     entry.update(transcode_fields)
     if final.get("resumed_from"):
         entry["resumed_from_bytes"] = final["resumed_from"]
+    entry.update(structured)
     if extra:
         entry.update(extra)
     return {"entry": entry, "path": str(target)}
@@ -1576,11 +1636,16 @@ def download_via_ytdlp(
             transcode_fields = {"transcode": "h264", "transcode_source": source_codecs}
             eprint(f"[sa] transcoded {old_path.name} -> {file_path.name} (H.264/AAC MP4)")
 
-    license_signal = info.get("license")
-    if not isinstance(license_signal, str) or not license_signal.strip() or license_signal.strip() == "NA":
-        license_signal = NO_LICENSE
-    else:
-        license_signal = f"{license_signal.strip()} (yt-dlp metadata; verify on source page)"
+    signal = licensing.from_ytdlp(info)
+    license_signal = _legacy_ytdlp_license_text(signal)
+    raw_license_url = info.get("license_url")
+    license_url = (
+        raw_license_url.strip()
+        if isinstance(raw_license_url, str) and raw_license_url.strip()
+        else None
+    )
+    if not license_url and signal.get("url"):
+        license_url = signal["url"]
 
     duration = probe.get("duration") or info.get("duration")
     _warn_if_not_editor_ready(file_path, probe)
@@ -1593,7 +1658,7 @@ def download_via_ytdlp(
         "publisher": _one_line(info.get("channel") or info.get("uploader")) or (urllib.parse.urlsplit(url).hostname or ""),
         "creator": _one_line(info.get("uploader") or info.get("channel")),
         "license": license_signal,
-        "license_url": info.get("license_url") or None,
+        "license_url": license_url,
         "rights_note": RIGHTS_NOTE,
         "section": section,
         "method": "yt-dlp",
@@ -1607,11 +1672,14 @@ def download_via_ytdlp(
     }
     entry.update(_media_manifest_fields(probe))
     entry.update(transcode_fields)
+    entry.update(licensing.entry_fields(signal))
     return {"entry": entry, "path": str(file_path)}
 
 
 MANIFEST_DISCLAIMER = (
-    "Licence fields record signals found by Source Anything at download time; they are not "
+    "Licence fields (license, license_url, license_spdx, license_scope, license_confidence, "
+    "license_source, license_reason, license_signals) record signals found by Source Anything at "
+    "download time; scope and confidence describe the evidence, not permission. They are not "
     "legal clearance. The user is responsible for verifying rights, obtaining any needed "
     "permissions, and complying with applicable terms and law."
 )
@@ -1694,9 +1762,10 @@ def write_manifest(out_dir: Any, entries: list[dict]) -> tuple[Path, Path]:
     lines = [
         "# Credits and rights",
         "",
-        "_Generated by Source Anything from `sources.json`. Licence fields record signals found at "
-        "download time, not legal clearance. Verify each asset and obtain any needed permissions "
-        "before publishing; the user is responsible for how the footage is used._",
+        "_Generated by Source Anything from `sources.json`. Licence signals record what was found "
+        "at download time — normalized identifiers, scope and confidence describe the evidence, "
+        "not permission — and are not legal clearance. Verify each asset and obtain any needed "
+        "permissions before publishing; the user is responsible for how the footage is used._",
         "",
     ]
     if not assets:
@@ -1706,14 +1775,53 @@ def write_manifest(out_dir: Any, entries: list[dict]) -> tuple[Path, Path]:
         publisher = _one_line(asset.get("publisher")) or "Unknown"
         creator = _one_line(asset.get("creator"))
         people = publisher if not creator or creator == publisher else f"{publisher} / {creator}"
-        licence = _one_line(asset.get("license")) or "Not recorded"
-        if asset.get("license_url"):
-            licence = f"{licence} — {asset['license_url']}"
+        structured = any(
+            asset.get(key) not in (None, "")
+            for key in (
+                "license_spdx",
+                "license_label",
+                "license_display",
+                "license_scope",
+                "license_confidence",
+                "license_source",
+            )
+        )
         lines.append(f"## {number}. `{asset.get('file', '(no file)')}`")
         lines.append("")
         lines.append(f"- **Title:** {title}")
         lines.append(f"- **Publisher / creator:** {people}")
-        lines.append(f"- **Licence signal:** {licence}")
+        if structured:
+            primary = licensing.signal_from_entry(asset)
+            lines.append(f"- **Licence signal:** {licensing.describe_signal(primary)}")
+            evidence = _one_line(primary.get("reason"))
+            if evidence:
+                lines.append(
+                    f"- **Licence evidence:** {evidence} (source: {primary.get('source') or 'none'})"
+                )
+            licence_url = asset.get("license_url") or primary.get("url")
+            if licence_url:
+                lines.append(f"- **Licence URL:** {licence_url}")
+            legacy_text = _one_line(asset.get("license"))
+            if legacy_text and legacy_text != NO_LICENSE and legacy_text not in {
+                str(primary.get("display") or ""),
+                str(primary.get("label") or ""),
+                str(primary.get("spdx") or ""),
+            }:
+                lines.append(f"- **Recorded licence text:** {legacy_text}")
+            for extra in licensing.secondary_signals_for_entry(asset):
+                extra_line = (
+                    f"{licensing.describe_signal(extra)}; source: {extra.get('source') or 'unknown'}"
+                )
+                if extra.get("url"):
+                    extra_line += f"; {extra['url']}"
+                if extra.get("reason"):
+                    extra_line += f"; {_one_line(extra['reason'], 240)}"
+                lines.append(f"- **Also recorded (secondary signal):** {extra_line}")
+        else:
+            licence = _one_line(asset.get("license")) or "Not recorded"
+            if asset.get("license_url"):
+                licence = f"{licence} — {asset['license_url']}"
+            lines.append(f"- **Licence signal:** {licence}")
         lines.append(f"- **Source:** {asset.get('source_url') or 'Unknown'}")
         if asset.get("direct_url") and asset.get("direct_url") != asset.get("source_url"):
             lines.append(f"- **File URL:** {asset['direct_url']}")
@@ -1762,8 +1870,10 @@ def download_embedded_page(
             "(the player may need JavaScript; try a direct URL or another source)"
         )
     page_title = extracted.get("title") or urllib.parse.urlsplit(final_page).hostname or "embedded-media"
+    page_signal = extracted.get("license") if isinstance(extracted.get("license"), dict) else None
+    page_signals = licensing.merge_signals(extracted.get("license_signals"), page_signal)
     license_url = extracted.get("license_url")
-    license_str = DETECTED_LICENSE if license_url else None
+    legacy_license_str = DETECTED_LICENSE if (license_url and not page_signal) else None
     target_dir = Path(out_dir).expanduser().resolve()
     host = urllib.parse.urlsplit(final_page).hostname or ""
     limit = max(1, int(limit or 1))
@@ -1790,8 +1900,10 @@ def download_embedded_page(
                     title=page_title,
                     publisher=host,
                     creator=host,
-                    license_str=license_str,
+                    license_str=legacy_license_str,
                     license_url=license_url,
+                    license_signal=page_signal,
+                    license_signals=page_signals,
                     max_mb=max_mb,
                     max_duration=max_duration,
                     method="embedded-direct",
@@ -1822,17 +1934,52 @@ def download_embedded_page(
                     timeout=timeout,
                     transcode=transcode,
                 )
-                record["entry"]["method"] = "embedded-ytdlp"
-                record["entry"]["embedded_source"] = source_label
-                record["entry"]["embedded_on"] = final_page
-                record["entry"]["embedded_url"] = candidate_url
-                record["entry"]["page_title"] = page_title
-                if license_url:
-                    if not record["entry"].get("license_url"):
-                        record["entry"]["license_url"] = license_url
-                    current = str(record["entry"].get("license") or "")
-                    if not current or "Not detected" in current:
-                        record["entry"]["license"] = DETECTED_LICENSE
+                entry = record["entry"]
+                entry["method"] = "embedded-ytdlp"
+                entry["embedded_source"] = source_label
+                entry["embedded_on"] = final_page
+                entry["embedded_url"] = candidate_url
+                entry["page_title"] = page_title
+                if page_signals:
+                    is_external_player = kind == "iframe" or embed.is_known_player(candidate_url)
+                    candidate_page_signals = page_signals
+                    if is_external_player:
+                        candidate_page_signals = [
+                            licensing.mark_embedded_player_caution(sig) for sig in page_signals
+                        ]
+                    has_primary = _entry_has_primary_signal(entry)
+                    if not has_primary and not is_external_player and page_signal is not None:
+                        # Page-hosted stream/section: page signal is the best available evidence,
+                        # but it stays page-level and is never upgraded to media-level.
+                        primary = candidate_page_signals[0]
+                        entry.update(licensing.entry_fields(primary, candidate_page_signals))
+                        if not entry.get("license_url"):
+                            entry["license_url"] = primary.get("url") or license_url
+                        entry["license"] = _legacy_signal_text(primary)
+                    elif not has_primary:
+                        # External player (e.g. YouTube iframe): the page's licence signal is
+                        # recorded separately and never replaces the player's own metadata.
+                        primary = licensing.no_license_signal(
+                            source="none",
+                            scope="unknown",
+                            confidence="low",
+                            reason=(
+                                "No licence metadata for the embedded player video itself; page-level "
+                                "licence signal(s) were found on the page but are recorded separately "
+                                "and not treated as a licence for the embedded video. Verify at source."
+                            ),
+                        )
+                        merged = licensing.merge_signals(
+                            entry.get("license_signals"), candidate_page_signals
+                        )
+                        entry.update(licensing.entry_fields(primary, merged))
+                    else:
+                        # Keep the platform/yt-dlp primary signal; never overwrite it with a
+                        # page-level link. Secondary page signals stay in license_signals.
+                        merged = licensing.merge_signals(
+                            entry.get("license_signals"), candidate_page_signals
+                        )
+                        entry["license_signals"] = merged
             records.append(record)
         except Exception as exc:  # noqa: BLE001
             failures.append(f"{source_label} ({kind}) {str(candidate_url)[:100]}: {str(exc)[:160]}")
@@ -1849,11 +1996,20 @@ def _is_probable_media_type(content_type: str) -> bool:
 
 def _is_no_license(value: Any) -> bool:
     text = str(value or "")
-    return not text.strip() or text == NO_LICENSE or "Not detected" in text
+    return not text.strip() or text == NO_LICENSE or "not detected" in text.lower()
+
+
+def _entry_has_primary_signal(entry: dict) -> bool:
+    source = entry.get("license_source")
+    if source and source != "none":
+        return True
+    if entry.get("license_spdx") or entry.get("license_label"):
+        return True
+    return not _is_no_license(entry.get("license"))
 
 
 def _enrich_page_license(entry: dict, page_url: str) -> None:
-    """Recover page-level licence links when yt-dlp handled an HTML page directly."""
+    """Recover page-level licence signals when yt-dlp handled an HTML page directly."""
     if entry.get("license_url"):
         return
     extractor = str(entry.get("extractor") or "")
@@ -1865,12 +2021,47 @@ def _enrich_page_license(entry: dict, page_url: str) -> None:
     except Exception:  # noqa: BLE001 - enrichment is best-effort
         return
     license_url = extracted.get("license_url")
-    if license_url:
+    page_signal = extracted.get("license") if isinstance(extracted.get("license"), dict) else None
+    page_signals = licensing.merge_signals(extracted.get("license_signals"), page_signal)
+    if page_signal is None:
+        # Backward-compatible path for extractors that only return license_url.
+        if not license_url:
+            return
         entry["license_url"] = license_url
         if _is_no_license(entry.get("license")):
             entry["license"] = DETECTED_LICENSE
+        if "license_scope" not in entry:
+            derived = licensing.signal_from_evidence(
+                url=license_url,
+                scope="page-level",
+                confidence="medium",
+                source="page-link",
+                reason=(
+                    "Licence URL detected on the page by a legacy extractor; page-level signal only."
+                ),
+            )
+            entry.update(licensing.entry_fields(derived))
         entry["license_checked_on"] = final_page
         entry.setdefault("embedded_on", final_page)
+        return
+    if not license_url and not page_signals:
+        return
+    entry["license_checked_on"] = final_page
+    entry.setdefault("embedded_on", final_page)
+    if not _entry_has_primary_signal(entry):
+        entry.update(licensing.entry_fields(page_signal, page_signals))
+        entry["license_url"] = license_url or page_signal.get("url")
+        entry["license"] = _legacy_signal_text(page_signal)
+        return
+    if "license_scope" not in entry:
+        # Legacy yt-dlp entry without structured fields: normalize its own text first so the
+        # page signal can only ever be recorded as a secondary signal.
+        legacy_signal = licensing.from_ytdlp({"license": entry.get("license")})
+        if legacy_signal.get("source") == "none":
+            legacy_signal = licensing.from_loose(entry.get("license"), entry.get("license_url")) or legacy_signal
+        entry.update(licensing.entry_fields(legacy_signal, page_signals))
+        return
+    entry["license_signals"] = licensing.merge_signals(entry.get("license_signals"), page_signals)
 
 
 def download_any(
@@ -2145,6 +2336,7 @@ def download_open_result(
     """Download one scout result (Wikimedia, Openverse, NASA, Internet Archive)."""
     direct = resolve_open_media_url(result)
     source = str(result.get("source") or "open")
+    signal = licensing.from_open_source(source, result.get("license"), result.get("license_url"))
     record = download_direct(
         direct,
         out_dir,
@@ -2155,6 +2347,7 @@ def download_open_result(
         creator=result.get("author"),
         license_str=result.get("license"),
         license_url=result.get("license_url"),
+        license_signal=signal,
         max_mb=max_mb,
         max_duration=max_duration,
         method="open-direct",
@@ -2466,6 +2659,7 @@ def ytdlp_probe(ytdlp: str, url: str, timeout: int = 45) -> dict:
         "duration": info.get("duration"),
         "extractor": info.get("extractor_key") or info.get("extractor"),
         "license": info.get("license"),
+        "license_signal": licensing.from_ytdlp(info),
         "webpage_url": info.get("webpage_url") or url,
         "formats": len(info.get("formats") or []),
     }
@@ -2480,6 +2674,8 @@ def inspect_urls(urls: list[str], probe_ytdlp: bool = True) -> list[dict]:
             "final_url": None,
             "title": None,
             "license_url": None,
+            "license": None,
+            "license_signals": [],
             "candidates": [],
             "yt_dlp": None,
             "error": None,
@@ -2508,6 +2704,8 @@ def inspect_urls(urls: list[str], probe_ytdlp: bool = True) -> list[dict]:
                 extracted = embed.extract_embedded(html_text, final_url)
                 report["title"] = extracted.get("title")
                 report["license_url"] = extracted.get("license_url")
+                report["license"] = extracted.get("license")
+                report["license_signals"] = extracted.get("license_signals") or []
                 report["candidates"] = extracted.get("candidates") or []
                 if not report["candidates"]:
                     report["note"] = (
@@ -2573,6 +2771,20 @@ def render_inspect_markdown(reports: list[dict]) -> str:
             lines.append(f"- Final URL: {report['final_url']}")
         if report.get("license_url"):
             lines.append(f"- Licence link detected: {report['license_url']}")
+        primary = report.get("license")
+        if isinstance(primary, dict):
+            lines.append(
+                f"- Licence signal: {licensing.describe_signal(primary)} "
+                f"(source: {primary.get('source') or 'unknown'})"
+            )
+            if primary.get("reason"):
+                lines.append(f"  Evidence: {primary['reason']}")
+            extras = licensing.merge_signals(report.get("license_signals"), primary)[1:]
+            for extra in extras:
+                lines.append(
+                    f"  Also recorded: {licensing.describe_signal(extra)} "
+                    f"(source: {extra.get('source') or 'unknown'})"
+                )
         if report.get("note"):
             lines.append(f"- Note: {report['note']}")
         if report.get("error"):
@@ -2591,6 +2803,11 @@ def render_inspect_markdown(reports: list[dict]) -> str:
                 lines.append(f"- yt-dlp: {probe['error']}")
             else:
                 bits = [str(probe.get(key)) for key in ("title", "uploader", "duration", "extractor", "license") if probe.get(key)]
+                yt_signal = probe.get("license_signal")
+                if isinstance(yt_signal, dict) and (
+                    yt_signal.get("spdx") or yt_signal.get("label") or yt_signal.get("source") not in (None, "none")
+                ):
+                    bits.append(f"signal: {licensing.describe_signal(yt_signal)}")
                 lines.append(f"- yt-dlp metadata: {' · '.join(bits)}")
         lines.append("")
     lines.append("Source Anything records licence signals only; the user is responsible for verifying rights and complying with applicable terms and law.")
