@@ -1,10 +1,88 @@
-# Showcase: three worked examples
+# Showcase: worked examples
 
-These are real runs of Source Anything **v0.2.1** (commit `5d20f93`), captured on **2026-12-21 between 18:27 and 18:29 UTC** and written up on 2026-12-22. Environment: Linux, Python 3.14.10, `yt-dlp` 2026.12.12 at `/tmp/yt-dlp` (`YT_DLP=/tmp/yt-dlp`), `ffmpeg`/`ffprobe` 9.1. All commands were run from the repo root and wrote only under `/tmp/sa-showcase/`.
+> **Snapshot note.** Section 0 shows trimmed outputs from the merged **v0.3.0** build (2026-12-22, research + verification + hardened downloads/licence signals). Sections 1–3 are deeper transcripts captured on the v0.2.1 build (`5d20f93`, 2026-12-21); they remain accurate as historical examples of media acquisition and failure modes, but candidate ordering and fields have since improved (confidence/signals, structured licence fields, codec fields, research section).
 
 Read these as representative transcripts, not a fixed dataset. Search results, candidate order, available formats, file sizes and upstream errors (403s, 429s, timeouts) vary by day, region and load; an earlier run the same evening produced different winners and errors, noted where relevant. Lines marked `...` are trimmed; everything else is copied from the terminal.
 
 > **Licence signals are recorded, not clearance.** Every file below was fetched by the tool at the operator's request, and the tool grants no licence to any of it. See [DISCLAIMER.md](../DISCLAIMER.md) and [limitations.md](limitations.md).
+
+## 0. Merged v0.3.0 build — current behavior (2026-12-22)
+
+Captured on Linux/Python 3.14.10 with `/tmp/yt-dlp` 2026.12.12 and ffmpeg/ffprobe 9.1. These are trimmed real outputs from the merged flaw-fix build.
+
+**Research-first discovery (keyless).**
+
+```bash
+python3 skills/source-anything/scripts/sa.py research "Lewis Hamilton" --limit 6
+```
+
+```text
+## Research — Lewis Hamilton
+**Entity:** Lewis Hamilton — British racing driver (born 1985)
+- Official website: https://www.lewishamilton.com/
+- YouTube: https://www.youtube.com/channel/UCHl4MB8UalGLUydbWdBzG1Q
+### Official sources (11)
+- **official_website** · confidence 0.97 — Wikidata P856 (official website)
+  https://www.lewishamilton.com/
+...
+### Page & media candidates (1)
+1. **YouTube channel (lewishamilton)** — embed · video · confidence 0.78 · official site
+   https://www.youtube.com/user/lewishamilton
+```
+
+Live note: `lewishamilton.com` is a sparse Squarespace landing page with no press/media page, so research returns 11 official/reference sources and one video-platform candidate. That is the honest result, not a promise of press assets on every official site.
+
+**Verification + optional deep evidence.**
+
+```bash
+YT_DLP=/tmp/yt-dlp python3 skills/source-anything/scripts/sa.py find "Lewis Hamilton" \
+  --angles "onboard,helmet" --per-angle 1 --sources youtube --deep --json
+```
+
+```text
+verification: engine=verify, deep=True, deep_checked=2
+onboard | confidence 0.912 | TLonboard | "Lewis Hamilton onboard race start | 2025 Austrian GP"
+  signals: subject_exact, angle_match, duration_fit, sport_match | deep status: no_data
+helmet  | confidence 0.956 | Mercedes-AMG PETRONAS F1 Team | "Unboxing F1: Lewis Hamilton's new 2016 helmet"
+  signals: subject_exact, angle_match, verified_channel, duration_fit | deep status: ok, 2 matched moments
+```
+
+Deep status `no_data` simply means no chapters/English captions were found; confidence is unchanged rather than penalized.
+
+**Editor-ready download + structured licence signal.**
+
+```bash
+YT_DLP=/tmp/yt-dlp python3 skills/source-anything/scripts/sa.py download \
+  "https://www.youtube.com/watch?v=YulAIPiwaVA" --max-height 360 --max-duration 60 --out /tmp/sa-merged-smoke
+```
+
+Manifest excerpt from the real `sources.json`:
+
+```text
+file=…[YulAIPiwaVA].mp4  method=yt-dlp  duration=17.694  bytes=500865
+video_codec=h264  audio_codec=aac  container=mp4  editor_ready=true
+license_spdx=CC-BY  license_display="CC-BY (version unspecified)"
+license_scope=platform-metadata  license_confidence=medium  license_source=yt-dlp
+license="Creative Commons Attribution license (reuse allowed) → CC-BY (version unspecified) (yt-dlp metadata; verify on source page)"
+```
+
+**Open-source search after hardening.**
+
+```bash
+python3 skills/source-anything/scripts/sa.py find "India vs Australia 2023 World Cup final" \
+  --sources wikimedia,openverse,archive,nasa --kind all --open-limit 3 --no-install --json
+```
+
+Returned the exact Archive highlight (`Cricket World Cup 2023 Final Australia V India Match Highlights (720p)`) and surfaced the Openverse limit as a top-level error:
+
+```text
+errors: [('open:openverse/image', 'HTTP 429 from api.openverse.org: Request was throttled…')]
+archive | video | Cricket World Cup 2023 Final Australia V India Match Highlights ( 720p) | unknown — check the item page
+```
+
+**Optional render without a backend.** `sa.py inspect "https://example.com/page" --render --json` exits 1 with a clear message naming the Playwright install command and the non-stealth Obscura download; nothing is auto-installed. See [optional-browser.md](../skills/source-anything/references/optional-browser.md).
+
+The three sections below are the earlier v0.2.1 transcripts (deep dives, including failures and cap/403 behavior).
 
 ## 1. "Lewis Hamilton's best shots" — motorsport pack
 

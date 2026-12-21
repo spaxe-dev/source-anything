@@ -32,7 +32,6 @@ import concurrent.futures
 import hashlib
 import http.client
 import json
-import math
 import os
 import re
 import shutil
@@ -59,7 +58,7 @@ import research  # noqa: E402
 import scout  # noqa: E402
 import verify  # noqa: E402
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 OPEN_SOURCES = ("wikimedia", "openverse", "archive", "nasa")
 ALL_FIND_SOURCES = ("youtube",) + OPEN_SOURCES
 SOURCE_ALIASES = {

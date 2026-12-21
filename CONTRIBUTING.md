@@ -7,8 +7,8 @@ Thanks for helping make Source Anything better. The goal is a small, trustworthy
 - **Missing sources.** A league, club, federation, archive, press room, museum, launch event or niche library that belongs in the directory. Especially under-covered regions, women's competitions and non-English-language sport.
 - **Tested recipes.** A query pattern, API call, `sa.py` or `yt-dlp` command that reliably finds or fetches something hard, with one line on what it returns.
 - **Corrections.** Dead links, changed domains, changed licences, changed platform filters, or a claim that was too generous.
-- **Tool improvements.** Better search, embedded extraction, downloads or provenance in `skills/source-anything/scripts/sa.py`, `embed.py` and `scout.py`, with no new runtime dependencies (stdlib only; `yt-dlp` optional and auto-provisioned, `ffmpeg` optional and never auto-installed).
-- **Tests and evals.** Coverage for `sa.py`, `embed.py` and `scout.py` under `tests/`, or realistic cases and fixtures under `evals/` (no copyrighted media or real downloads in the repo).
+- **Tool improvements.** Better research, verification, open search, embedded extraction, downloads, licence signals or provenance in `skills/source-anything/scripts/` (`sa.py`, `research.py`, `verify.py`, `embed.py`, `browser_fetch.py`, `licensing.py`, `scout.py`), with no new runtime dependencies (stdlib only; `yt-dlp` optional and SHA-256-verified auto-provisioned, `ffmpeg` optional and never auto-installed, browser render backends strictly user-installed and opt-in).
+- **Tests and evals.** Coverage for the bundled scripts under `tests/`, or realistic cases and fixtures under `evals/` (no copyrighted media or real downloads in the repo).
 
 ## What does not fit
 
@@ -16,7 +16,7 @@ Thanks for helping make Source Anything better. The goal is a small, trustworthy
 - Licence gatekeeping in docs or code. Source Anything records licence signals and ownership facts; the user decides and is responsible for clearance. Do not add rules that refuse to search, inspect or download because a licence signal is unclear, and do not reintroduce "tier C = do not use" as a blocking policy.
 - Bulk "thousands of links" dumps without notes on access and licensing.
 - Claims that an official upload, press kit or "no copyright" pack is free to reuse when its terms do not say so.
-- A second MCP server, Playwright/browser automation, hosted API or heavy CLI framework. `sa.py` and `scout.py` stay stdlib-only. Open an issue first if you think something larger is needed.
+- A second MCP server, a mandatory browser/Playwright dependency, hosted API or heavy CLI framework. The bundled scripts stay stdlib-only; optional render backends live behind `--render` in `browser_fetch.py` and must never be required for the default path, bundled binaries, or used in stealth/anti-detection mode to bypass access controls. Open an issue first if you think something larger is needed.
 
 ## Adding a source
 
@@ -31,7 +31,7 @@ Before opening a PR, check:
 - [ ] The URL loads (or returns a normal bot challenge in a browser — say so in the PR).
 - [ ] You opened one real item and checked its licence/terms line.
 - [ ] You did not describe a "free key" as "no key", or "official" as "free to reuse".
-- [ ] The entry is in the right file: `sources.md` for general sources, `sports.md` for sport, `search-playbooks.md` for methods, `rights.md` for licence signals and provenance.
+- [ ] The entry is in the right file: `sources.md` for general sources, `sports.md` for sport, `search-playbooks.md` for hand-run methods, `research-playbook.md` for research/entity discovery, `open-search.md` for scout/Archive/Openverse/NASA, `verification.md` for scoring, `download-reliability.md` for download behavior, `optional-browser.md` for --render, `rights.md` for licence signals and provenance.
 - [ ] Any doc change keeps the user-responsibility framing and links [DISCLAIMER.md](DISCLAIMER.md) where relevant.
 - [ ] `DISCLAIMER.md` exists twice — at the repo root and inside `skills/source-anything/` so installed skills carry it — and the two copies are identical.
 - [ ] `SKILL.md` stays lean; details go in a reference.
@@ -48,7 +48,7 @@ The scripts use only the Python standard library (Python 3.9+). Run the unit tes
 python3 -m unittest discover -s tests -v
 
 # Syntax check: bundled scripts plus repo tooling
-python3 -m py_compile skills/source-anything/scripts/sa.py skills/source-anything/scripts/embed.py skills/source-anything/scripts/scout.py scripts/run_evals.py scripts/check_docs.py
+python3 -m py_compile skills/source-anything/scripts/sa.py skills/source-anything/scripts/research.py skills/source-anything/scripts/verify.py skills/source-anything/scripts/embed.py skills/source-anything/scripts/browser_fetch.py skills/source-anything/scripts/licensing.py skills/source-anything/scripts/scout.py scripts/run_evals.py scripts/check_docs.py
 
 # Docs consistency: relative links, identical DISCLAIMER copies, versions,
 # SKILL frontmatter, CLI --help flag coverage, no gatekeeping policy phrases
@@ -69,15 +69,22 @@ python3 skills/source-anything/scripts/sa.py find "cricket" --angles "batting,bo
 python3 -m json.tool /tmp/sa-find.json > /dev/null
 ```
 
-`scout.py` smoke checks:
+Targeted smoke checks (after the offline suite):
 
 ```bash
-python3 skills/source-anything/scripts/scout.py "cricket" --kind image --limit 2 --source wikimedia,openverse
-python3 skills/source-anything/scripts/scout.py "apollo 11" --kind video --limit 2 --json > /tmp/scout.json
-python3 -m json.tool /tmp/scout.json > /dev/null
+# Research-first discovery and merged find path (metadata only)
+python3 skills/source-anything/scripts/sa.py research "Lewis Hamilton" --limit 8 --json > /tmp/research.json
+python3 skills/source-anything/scripts/sa.py find "Apollo 11" --sources nasa,archive --kind video --research --no-install --json > /tmp/find.json
+
+# Open-source multi-query/ranked search
+python3 skills/source-anything/scripts/scout.py --queries "India vs Australia 2023 World Cup final|2023 Cricket World Cup final" --kind video --limit 2 --json > /tmp/scout.json
+
+# Optional deep verification and optional render backend error path
+YT_DLP=/tmp/yt-dlp python3 skills/source-anything/scripts/sa.py find "Lewis Hamilton" --angles onboard --sources youtube --deep --json > /tmp/deep.json
+python3 skills/source-anything/scripts/sa.py inspect "https://example.com" --render --json   # clean error when no backend is installed
 ```
 
-`scout.py` accepts `--kind` (`video`, `image` or `all`), `--source`/`--sources` (comma list or `all`), `--limit` (1–25, default 6), `--timeout` (per-request seconds, default 20) and `--json`.
+`scout.py` accepts `--query`, `--queries`, `--lang`/`--expand-langs`, `--license-type`, `--kind` (`video`, `image` or `all`), `--source`/`--sources` (comma list or `all`), `--limit` (1–25, default 6), `--timeout` (per-request seconds, default 20) and `--json`.
 
 Offline evals and local fixture checks never touch the internet (only `sa.py inspect`/`download` against a loopback `127.0.0.1` test server). A bounded live eval is opt-in and metadata-only — it runs `sa.py find` with `--no-install`, never downloads media, and needs `yt-dlp` on `PATH`, via `YT_DLP`, or via `--yt-dlp`:
 

@@ -137,7 +137,7 @@ class DisclaimerTests(unittest.TestCase):
 
 
 class VersionTests(unittest.TestCase):
-    def _mini_repo(self, root: Path, readme_v: str, skill_v: str, sa_v: str, scout_v: str, ua_v: str) -> None:
+    def _mini_repo(self, root: Path, readme_v: str, skill_v: str, sa_v: str, scout_v: str, ua_v: str, research_v: str = "") -> None:
         _write(root / "README.md", f"**License:** Apache 2.0 · **Skill:** `source-anything` v{readme_v} · **Sources checked:** 2026-12-21\n")
         _write(
             root / "skills" / "source-anything" / "SKILL.md",
@@ -147,6 +147,10 @@ class VersionTests(unittest.TestCase):
         _write(
             root / "skills" / "source-anything" / "scripts" / "scout.py",
             f'__version__ = "{scout_v}"\nDEFAULT_UA = "source-anything/{ua_v} (open-source agent skill; keyless media scout)"\n',
+        )
+        _write(
+            root / "skills" / "source-anything" / "scripts" / "research.py",
+            f'__version__ = "{research_v or scout_v}"\n',
         )
 
     def test_matching_versions_pass(self) -> None:
@@ -172,6 +176,12 @@ class VersionTests(unittest.TestCase):
                 result = check_docs.check_versions(root)
                 self.assertFalse(result["ok"])
                 self.assertTrue(any("mismatch" in detail for detail in result["details"]), result["details"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._mini_repo(root, "1.2.3", "1.2.3", "1.2.3", "1.2.3", "1.2.3", research_v="9.9.9")
+            result = check_docs.check_versions(root)
+            self.assertFalse(result["ok"])
+            self.assertTrue(any("mismatch" in detail for detail in result["details"]), result["details"])
 
 
 class FrontmatterTests(unittest.TestCase):
@@ -183,7 +193,7 @@ class FrontmatterTests(unittest.TestCase):
         data = check_docs.parse_frontmatter(SKILL.read_text(encoding="utf-8"))
         self.assertEqual(data["name"], "source-anything")
         self.assertEqual(data["license"], "Apache-2.0")
-        self.assertEqual(data["metadata"]["version"], "0.2.1")
+        self.assertEqual(data["metadata"]["version"], "0.3.0")
         self.assertLessEqual(len(data["description"]), 1024)
         self.assertIn("Use when", data["description"])
 
@@ -263,7 +273,7 @@ class CliHelpFlagTests(unittest.TestCase):
     def test_undocumented_flag_is_reported(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self._stub_repo(root, "Commands: find download inspect doctor. Flags: --json --pack --kind --timeout\n")
+            self._stub_repo(root, "Commands: find download inspect doctor research. Flags: --json --pack --kind --timeout\n")
             result = check_docs.check_cli_help_flags(root)
             self.assertFalse(result["ok"])
             joined = " ".join(result["details"])
@@ -274,14 +284,14 @@ class CliHelpFlagTests(unittest.TestCase):
     def test_all_flags_and_commands_documented_pass(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self._stub_repo(root, "find download inspect doctor --json --pack --new-flag --kind --timeout\n")
+            self._stub_repo(root, "find download inspect doctor research --json --pack --new-flag --kind --timeout\n")
             result = check_docs.check_cli_help_flags(root)
             self.assertTrue(result["ok"], result["details"])
 
     def test_crashing_help_script_fails_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self._stub_repo(root, "find download inspect doctor --json\n", sa_help="import sys; sys.exit(3)")
+            self._stub_repo(root, "find download inspect doctor research --json\n", sa_help="import sys; sys.exit(3)")
             result = check_docs.check_cli_help_flags(root)
             self.assertFalse(result["ok"])
             self.assertTrue(any("could not read --help" in detail for detail in result["details"]))

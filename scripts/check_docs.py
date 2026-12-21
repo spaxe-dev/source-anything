@@ -47,11 +47,12 @@ COMMON_DOCS = (
 SKIP_DIRS = {".git", ".agents", ".claude", "node_modules", "__pycache__", "footage", "downloads", ".venv", "venv"}
 SA_REL = "skills/source-anything/scripts/sa.py"
 SCOUT_REL = "skills/source-anything/scripts/scout.py"
+RESEARCH_REL = "skills/source-anything/scripts/research.py"
 SKILL_REL = "skills/source-anything/SKILL.md"
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 META_FLAGS = {"--help", "--version"}
-SA_SUBCOMMANDS = ("find", "download", "inspect", "doctor")
+SA_SUBCOMMANDS = ("find", "download", "inspect", "doctor", "research")
 
 # Lines containing these patterns are reported unless a clear negation precedes them.
 GATEKEEPING_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
@@ -324,6 +325,7 @@ def check_versions(root: Path) -> Dict[str, Any]:
         (SA_REL, r'^VERSION\s*=\s*["\'](\d+\.\d+\.\d+)["\']'),
         (SCOUT_REL, r'^__version__\s*=\s*["\'](\d+\.\d+\.\d+)["\']'),
         (SCOUT_REL + " DEFAULT_UA", r'source-anything/(\d+\.\d+\.\d+)\s+\(open-source'),
+        (RESEARCH_REL, r'^__version__\s*=\s*["\'](\d+\.\d+\.\d+)["\']'),
     ]
     for rel, pattern in specs:
         path = root / rel.split(" ")[0]
@@ -355,7 +357,7 @@ def check_versions(root: Path) -> Dict[str, Any]:
         details.append("version mismatch: " + ", ".join(f"{key}={value}" for key, value in sorted(versions.items())))
     if details:
         return _issue_list(False, "version strings missing or inconsistent", details, versions=versions)
-    return _issue_list(True, f"README/SKILL/sa.py/scout.py versions agree: {unique[0]}", [], versions=versions)
+    return _issue_list(True, f"README/SKILL/sa.py/scout.py/research.py versions agree: {unique[0]}", [], versions=versions)
 
 
 def check_skill_frontmatter(root: Path) -> Dict[str, Any]:

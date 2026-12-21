@@ -38,11 +38,11 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Optional
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 SOURCES = ("wikimedia", "openverse", "archive", "nasa")
 ALIASES = {"commons": "wikimedia", "ia": "archive", "internetarchive": "archive"}
-DEFAULT_UA = "source-anything/0.2.1 (open-source agent skill; keyless media scout)"
+DEFAULT_UA = "source-anything/0.3.0 (open-source agent skill; keyless media scout)"
 NASA_GUIDELINES = "https://www.nasa.gov/nasa-brand-center/images-and-media/"
 USER_AGENT = os.environ.get("SOURCE_ANYTHING_UA", DEFAULT_UA)
 MAX_RETRY_WAIT = 10.0

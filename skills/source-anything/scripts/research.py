@@ -64,7 +64,7 @@ if SCRIPT_DIR not in sys.path:
 
 import embed  # noqa: E402  (local module next to this script)
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 WIKIPEDIA_API = "https://en.wikipedia.org/w/api.php"
 WIKIDATA_API = "https://www.wikidata.org/w/api.php"
