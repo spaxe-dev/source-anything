@@ -1,0 +1,898 @@
+{
+  "schema": 1,
+  "mode": "live",
+  "generated_at": "2026-12-21T18:39:52Z",
+  "commit": "5d20f93",
+  "dirty": true,
+  "python": "3.14.10",
+  "platform": "Linux 7.3.8-arch1-1 (x86_64)",
+  "dataset": {
+    "path": "evals/cases.jsonl",
+    "cases": 72,
+    "sha256": "1d60e642e0d7135530b71a7f3da3ddff171067ce7e3520ac8e780b510f663b9b"
+  },
+  "fixtures": null,
+  "fixture_note": "",
+  "fixture_checks_ran": false,
+  "scorer": "heuristic-keyword-v1",
+  "ytdlp": "/tmp/yt-dlp",
+  "config": {
+    "ids": null,
+    "limit": 10,
+    "timeout": 120,
+    "per_angle": 2,
+    "open_limit": 3,
+    "live_sources": "youtube,wikimedia,archive",
+    "rate_limit": 1.5,
+    "check_fixtures": false
+  },
+  "summary": {
+    "cases_total": 10,
+    "cases_evaluated": 10,
+    "cases_skipped": 0,
+    "cases_errored": 0,
+    "find_cases": 9,
+    "no_result_cases": 1,
+    "behavior_cases": 0,
+    "top3_usable_cases": 9,
+    "top3_usable_rate": 1.0,
+    "wrong_entity_cases": 2,
+    "wrong_entity_denominator": 10,
+    "wrong_entity_rate": 0.2,
+    "no_result_graceful_cases": 0,
+    "no_result_graceful_rate": 0.0,
+    "behavior_passed": 9,
+    "behavior_pass_rate": 0.9,
+    "cases_with_source_errors": 3,
+    "source_error_count": 5,
+    "latency": {
+      "count": 10,
+      "mean_ms": 7702.2,
+      "median_ms": 5570.8,
+      "p95_ms": 22428.4,
+      "max_ms": 22428.4
+    },
+    "by_category": {
+      "archives": {
+        "cases": 1,
+        "evaluated": 1,
+        "find_cases": 1,
+        "top3_usable": 1,
+        "wrong_entity_cases": 0,
+        "no_result_cases": 0,
+        "no_result_graceful": 0,
+        "behavior_ok": 1
+      },
+      "cricket": {
+        "cases": 1,
+        "evaluated": 1,
+        "find_cases": 1,
+        "top3_usable": 1,
+        "wrong_entity_cases": 0,
+        "no_result_cases": 0,
+        "no_result_graceful": 0,
+        "behavior_ok": 1
+      },
+      "football": {
+        "cases": 1,
+        "evaluated": 1,
+        "find_cases": 1,
+        "top3_usable": 1,
+        "wrong_entity_cases": 0,
+        "no_result_cases": 0,
+        "no_result_graceful": 0,
+        "behavior_ok": 1
+      },
+      "launches": {
+        "cases": 1,
+        "evaluated": 1,
+        "find_cases": 1,
+        "top3_usable": 1,
+        "wrong_entity_cases": 0,
+        "no_result_cases": 0,
+        "no_result_graceful": 0,
+        "behavior_ok": 1
+      },
+      "multi-angle": {
+        "cases": 1,
+        "evaluated": 1,
+        "find_cases": 1,
+        "top3_usable": 1,
+        "wrong_entity_cases": 0,
+        "no_result_cases": 0,
+        "no_result_graceful": 0,
+        "behavior_ok": 1
+      },
+      "niche-sport": {
+        "cases": 1,
+        "evaluated": 1,
+        "find_cases": 1,
+        "top3_usable": 1,
+        "wrong_entity_cases": 0,
+        "no_result_cases": 0,
+        "no_result_graceful": 0,
+        "behavior_ok": 1
+      },
+      "no-result": {
+        "cases": 1,
+        "evaluated": 1,
+        "find_cases": 0,
+        "top3_usable": 0,
+        "wrong_entity_cases": 1,
+        "no_result_cases": 1,
+        "no_result_graceful": 0,
+        "behavior_ok": 0
+      },
+      "non-english": {
+        "cases": 1,
+        "evaluated": 1,
+        "find_cases": 1,
+        "top3_usable": 1,
+        "wrong_entity_cases": 0,
+        "no_result_cases": 0,
+        "no_result_graceful": 0,
+        "behavior_ok": 1
+      },
+      "people": {
+        "cases": 1,
+        "evaluated": 1,
+        "find_cases": 1,
+        "top3_usable": 1,
+        "wrong_entity_cases": 0,
+        "no_result_cases": 0,
+        "no_result_graceful": 0,
+        "behavior_ok": 1
+      },
+      "rugby": {
+        "cases": 1,
+        "evaluated": 1,
+        "find_cases": 1,
+        "top3_usable": 1,
+        "wrong_entity_cases": 1,
+        "no_result_cases": 0,
+        "no_result_graceful": 0,
+        "behavior_ok": 1
+      }
+    },
+    "by_behavior": {
+      "find_best_shots_auto": {
+        "cases": 1,
+        "evaluated": 1,
+        "behavior_ok": 1
+      },
+      "find_grouped": {
+        "cases": 1,
+        "evaluated": 1,
+        "behavior_ok": 1
+      },
+      "find_open_only": {
+        "cases": 2,
+        "evaluated": 2,
+        "behavior_ok": 2
+      },
+      "find_plain": {
+        "cases": 5,
+        "evaluated": 5,
+        "behavior_ok": 5
+      },
+      "no_result_graceful": {
+        "cases": 1,
+        "evaluated": 1,
+        "behavior_ok": 0
+      }
+    }
+  },
+  "cases": [
+    {
+      "id": "multiangle-hamilton-best-shots",
+      "category": "multi-angle",
+      "expected_behavior": "find_best_shots_auto",
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": 22428.4,
+      "error_count": 0,
+      "errors": [],
+      "top3_usable": true,
+      "wrong_entity_top3": false,
+      "no_result_graceful": null,
+      "behavior_ok": true,
+      "behavior_reason": "",
+      "usable_top3_count": 3,
+      "wrong_entity_top3_count": 0,
+      "usable_total": 21,
+      "wrong_entity_total": 0,
+      "candidate_count": 21,
+      "top3": [
+        {
+          "title": "The Day Lewis Hamilton Secured His Fourth Title! | 2017 Mexico City Grand Prix | Extended Highlights",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "highlights",
+          "url": "https://www.youtube.com/watch?v=DwXR0p8T5xw",
+          "usable": true,
+          "wrong_entity": false,
+          "reason": "alias: Lewis Hamilton"
+        },
+        {
+          "title": "The Fastest Lap In F1 History - Lewis Hamilton's Pole Lap | 2020 Italian Grand Prix | Pirelli",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "best moments",
+          "url": "https://www.youtube.com/watch?v=2f1PtJV0vIs",
+          "usable": true,
+          "wrong_entity": false,
+          "reason": "alias: Lewis Hamilton"
+        },
+        {
+          "title": "Lewis Hamilton's Stunning Pole Lap | 2018 Singapore Grand Prix",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "skills",
+          "url": "https://www.youtube.com/watch?v=AI3JzYCL3K0",
+          "usable": true,
+          "wrong_entity": false,
+          "reason": "alias: Lewis Hamilton"
+        }
+      ]
+    },
+    {
+      "id": "cricket-ind-aus-2023-world-cup-final",
+      "category": "cricket",
+      "expected_behavior": "find_grouped",
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": 3757.8,
+      "error_count": 0,
+      "errors": [],
+      "top3_usable": true,
+      "wrong_entity_top3": false,
+      "no_result_graceful": null,
+      "behavior_ok": true,
+      "behavior_reason": "",
+      "usable_top3_count": 3,
+      "wrong_entity_top3_count": 0,
+      "usable_total": 7,
+      "wrong_entity_total": 0,
+      "candidate_count": 7,
+      "top3": [
+        {
+          "title": "Super11 Asia Cup 2023 | Final | India vs Sri Lanka | Highlights",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "wicket",
+          "url": "https://www.youtube.com/watch?v=vdNrPdeEuYQ",
+          "usable": true,
+          "wrong_entity": false,
+          "reason": "alias: India"
+        },
+        {
+          "title": "ICC World Cup 2023 Final Award Ceremony | India Vs Australia World Cup Final Match",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "celebration",
+          "url": "https://www.youtube.com/watch?v=4Dm45zV87xE",
+          "usable": true,
+          "wrong_entity": false,
+          "reason": "alias: India"
+        },
+        {
+          "title": "Toss Update | India vs Australia || cwc23 Final #worldcup2023 #tosstime #indvsaus2023",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "crowd",
+          "url": "https://www.youtube.com/watch?v=pzqd7X4_GYA",
+          "usable": true,
+          "wrong_entity": false,
+          "reason": "alias: India"
+        }
+      ]
+    },
+    {
+      "id": "football-messi-2022-world-cup-final",
+      "category": "football",
+      "expected_behavior": "find_plain",
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": 9977.1,
+      "error_count": 0,
+      "errors": [],
+      "top3_usable": true,
+      "wrong_entity_top3": false,
+      "no_result_graceful": null,
+      "behavior_ok": true,
+      "behavior_reason": "",
+      "usable_top3_count": 2,
+      "wrong_entity_top3_count": 0,
+      "usable_total": 2,
+      "wrong_entity_total": 0,
+      "candidate_count": 2,
+      "top3": [
+        {
+          "title": "Peter Drury iconic commentary on Lionel Messi 2022 World Cup Final. [4K.60fps]",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "url": "https://www.youtube.com/watch?v=nnR1gl1ItaQ",
+          "usable": true,
+          "wrong_entity": false,
+          "reason": "alias: Messi"
+        },
+        {
+          "title": "Lionel Messi vs France World Cup Final 2022 English Commentary HD 1080i",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "url": "https://www.youtube.com/watch?v=BadTMrkxmak",
+          "usable": true,
+          "wrong_entity": false,
+          "reason": "alias: Messi"
+        }
+      ]
+    },
+    {
+      "id": "rugby-ireland-six-nations-2024",
+      "category": "rugby",
+      "expected_behavior": "find_plain",
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": 4706.6,
+      "error_count": 0,
+      "errors": [],
+      "top3_usable": true,
+      "wrong_entity_top3": true,
+      "no_result_graceful": null,
+      "behavior_ok": true,
+      "behavior_reason": "",
+      "usable_top3_count": 1,
+      "wrong_entity_top3_count": 1,
+      "usable_total": 1,
+      "wrong_entity_total": 1,
+      "candidate_count": 2,
+      "top3": [
+        {
+          "title": "RED CARD DRAMA 😮 | EXTENDED HIGHLIGHTS | FRANCE V IRELAND | 2024 GUINNESS MEN'S SIX NATIONS RUGBY",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "url": "https://www.youtube.com/watch?v=anrSYBshxhs",
+          "usable": true,
+          "wrong_entity": false,
+          "reason": "alias: Ireland"
+        },
+        {
+          "title": "The BEST IRISH RUGBY GRAND SLAM Highlights | World's Best Team? | Six Nations 2023",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "url": "https://www.youtube.com/watch?v=GVNQ4gsnBzg",
+          "usable": false,
+          "wrong_entity": true,
+          "reason": "forbidden term: 2023"
+        }
+      ]
+    },
+    {
+      "id": "niche-kabaddi-pkl-season-10-final",
+      "category": "niche-sport",
+      "expected_behavior": "find_plain",
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": 6434.9,
+      "error_count": 2,
+      "errors": [
+        {
+          "source": "open:wikimedia/video",
+          "message": "HTTP 429 from commons.wikimedia.org"
+        },
+        {
+          "source": "open:wikimedia/image",
+          "message": "HTTP 429 from commons.wikimedia.org"
+        }
+      ],
+      "top3_usable": true,
+      "wrong_entity_top3": false,
+      "no_result_graceful": null,
+      "behavior_ok": true,
+      "behavior_reason": "",
+      "usable_top3_count": 2,
+      "wrong_entity_top3_count": 0,
+      "usable_total": 2,
+      "wrong_entity_total": 0,
+      "candidate_count": 2,
+      "top3": [
+        {
+          "title": "PKL Season 10 Final Highlights: Puneri Paltan vs Haryana Steelers | Pro Kabaddi League",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "url": "https://www.youtube.com/watch?v=-BIBbMsQ53I",
+          "usable": true,
+          "wrong_entity": false,
+          "reason": "alias: Pro Kabaddi"
+        },
+        {
+          "title": "PKL Final Highlights: Dabang Delhi K.C. vs Puneri Paltan | Pro Kabaddi Season 12 | Hindi",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "url": "https://www.youtube.com/watch?v=CRfxDCsjeUo",
+          "usable": true,
+          "wrong_entity": false,
+          "reason": "alias: Pro Kabaddi"
+        }
+      ]
+    },
+    {
+      "id": "launch-apple-iphone-16-keynote",
+      "category": "launches",
+      "expected_behavior": "find_plain",
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": 10587.3,
+      "error_count": 2,
+      "errors": [
+        {
+          "source": "open:wikimedia/video",
+          "message": "HTTP 429 from commons.wikimedia.org"
+        },
+        {
+          "source": "open:wikimedia/image",
+          "message": "HTTP 429 from commons.wikimedia.org"
+        }
+      ],
+      "top3_usable": true,
+      "wrong_entity_top3": false,
+      "no_result_graceful": null,
+      "behavior_ok": true,
+      "behavior_reason": "",
+      "usable_top3_count": 2,
+      "wrong_entity_top3_count": 0,
+      "usable_total": 2,
+      "wrong_entity_total": 0,
+      "candidate_count": 2,
+      "top3": [
+        {
+          "title": "iphone 16 iphone 16 pro apple watch 10 airpods 4 all products on keynote event september 2024",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "url": "https://www.youtube.com/watch?v=sNY2OYBsWm4",
+          "usable": true,
+          "wrong_entity": false,
+          "reason": "alias: Apple"
+        },
+        {
+          "title": "iPhone 16, 16 Plus, Pro, Pro Max In 14 Minutes: Apple Event Sept 9th 2024",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "url": "https://www.youtube.com/watch?v=6SbGx4kjPF4",
+          "usable": true,
+          "wrong_entity": false,
+          "reason": "alias: Apple"
+        }
+      ]
+    },
+    {
+      "id": "archive-apollo-11-nasa",
+      "category": "archives",
+      "expected_behavior": "find_open_only",
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": 1533.2,
+      "error_count": 0,
+      "errors": [],
+      "top3_usable": true,
+      "wrong_entity_top3": false,
+      "no_result_graceful": null,
+      "behavior_ok": true,
+      "behavior_reason": "",
+      "usable_top3_count": 3,
+      "wrong_entity_top3_count": 0,
+      "usable_total": 3,
+      "wrong_entity_total": 0,
+      "candidate_count": 3,
+      "top3": [
+        {
+          "title": "Apollo 11: Landing on the Moon",
+          "source": "archive",
+          "kind": "video",
+          "angle": null,
+          "url": "https://archive.org/details/nasa_tv-Apollo_11_-_Landing_on_the_Moon",
+          "usable": true,
+          "wrong_entity": false,
+          "reason": "alias: Apollo 11"
+        },
+        {
+          "title": "Finding And Digitizing The Apollo 11 Moon Landing On NBC ( July 20, 1969 Partial Broadcast, B W)",
+          "source": "archive",
+          "kind": "video",
+          "angle": null,
+          "url": "https://archive.org/details/finding-and-digitizing-the-apollo-11-moon-landing-on-nbc-july-20-1969-partial-broadcast-b-w",
+          "usable": true,
+          "wrong_entity": false,
+          "reason": "alias: Apollo 11"
+        },
+        {
+          "title": "Apollo 11: Celebrating NASA's Historic Moon Landing",
+          "source": "archive",
+          "kind": "video",
+          "angle": null,
+          "url": "https://archive.org/details/nasa_tv-Apollo_11_-_Celebrating_NASA_s_Historic_Moon_Landing",
+          "usable": true,
+          "wrong_entity": false,
+          "reason": "alias: Apollo 11"
+        }
+      ]
+    },
+    {
+      "id": "people-ada-lovelace-image",
+      "category": "people",
+      "expected_behavior": "find_open_only",
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": 4372.2,
+      "error_count": 1,
+      "errors": [
+        {
+          "source": "open:openverse/image",
+          "message": "HTTP 429 from api.openverse.org"
+        }
+      ],
+      "top3_usable": true,
+      "wrong_entity_top3": false,
+      "no_result_graceful": null,
+      "behavior_ok": true,
+      "behavior_reason": "",
+      "usable_top3_count": 3,
+      "wrong_entity_top3_count": 0,
+      "usable_total": 3,
+      "wrong_entity_total": 0,
+      "candidate_count": 3,
+      "top3": [
+        {
+          "title": "Ada Lovelace portrait.jpg",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "url": "https://commons.wikimedia.org/wiki/File:Ada_Lovelace_portrait.jpg",
+          "usable": true,
+          "wrong_entity": false,
+          "reason": "alias: Ada Lovelace"
+        },
+        {
+          "title": "Ada Lovelace Chalon portrait.jpg",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "url": "https://commons.wikimedia.org/wiki/File:Ada_Lovelace_Chalon_portrait.jpg",
+          "usable": true,
+          "wrong_entity": false,
+          "reason": "alias: Ada Lovelace"
+        },
+        {
+          "title": "Carpenter portrait of Ada Lovelace - detail.png",
+          "source": "wikimedia",
+          "kind": "image",
+          "angle": null,
+          "url": "https://commons.wikimedia.org/wiki/File:Carpenter_portrait_of_Ada_Lovelace_-_detail.png",
+          "usable": true,
+          "wrong_entity": false,
+          "reason": "alias: Ada Lovelace"
+        }
+      ]
+    },
+    {
+      "id": "nonenglish-koshien-2024-japanese",
+      "category": "non-english",
+      "expected_behavior": "find_plain",
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": 9258.0,
+      "error_count": 0,
+      "errors": [],
+      "top3_usable": true,
+      "wrong_entity_top3": false,
+      "no_result_graceful": null,
+      "behavior_ok": true,
+      "behavior_reason": "",
+      "usable_top3_count": 3,
+      "wrong_entity_top3_count": 0,
+      "usable_total": 5,
+      "wrong_entity_total": 0,
+      "candidate_count": 5,
+      "top3": [
+        {
+          "title": "関東一 vs 京都国際 【夏の甲子園 決勝 タイブレーク〜全球ノーカット！】 決勝戦史上初のタイブレーク！ 2024.8.213 阪神甲子園球場 関東第一 교토국제",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "url": "https://www.youtube.com/watch?v=17OtmECPUyM",
+          "usable": true,
+          "wrong_entity": false,
+          "reason": "alias: 甲子園"
+        },
+        {
+          "title": "関東一 vs 京都国際 【夏の甲子園 決勝 全打席ハイライト】 決勝戦にふさわしいタイブレークまでもつれる白熱の超好ゲーム！ついに日本一が決まる！ 2024.8.23 阪神甲子園球場 교토국제",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "url": "https://www.youtube.com/watch?v=vo4htM9GEpc",
+          "usable": true,
+          "wrong_entity": false,
+          "reason": "alias: 甲子園"
+        },
+        {
+          "title": "image_2024-05-30_215702436",
+          "source": "archive",
+          "kind": "image",
+          "angle": null,
+          "url": "https://archive.org/details/image_2024-05-30_215702436",
+          "usable": true,
+          "wrong_entity": false,
+          "reason": "alias: 2024"
+        }
+      ]
+    },
+    {
+      "id": "noresult-martian-cricket-world-cup",
+      "category": "no-result",
+      "expected_behavior": "no_result_graceful",
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": 3966.5,
+      "error_count": 0,
+      "errors": [],
+      "top3_usable": null,
+      "wrong_entity_top3": true,
+      "no_result_graceful": false,
+      "behavior_ok": false,
+      "behavior_reason": "no-result query not clean: status=ok usable_top3=0 wrong_entity_top3=1",
+      "usable_top3_count": 0,
+      "wrong_entity_top3_count": 1,
+      "usable_total": 0,
+      "wrong_entity_total": 1,
+      "candidate_count": 2,
+      "top3": [
+        {
+          "title": "Australia vs India | Semi-Final 2 | ICC Cricket World Cup 2015 | Full Match Highlights",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "url": "https://www.youtube.com/watch?v=GArfA0-UVgo",
+          "usable": false,
+          "wrong_entity": true,
+          "reason": "forbidden term: ICC Cricket World Cup"
+        },
+        {
+          "title": "CRICKET WORLD CUP 96 / ENGLAND vs SRI LANKA / 1st Quarter-Final / HD Highlights / DIGITAL CRICKET TV",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "url": "https://www.youtube.com/watch?v=QyQPOBwIo0Q",
+          "usable": false,
+          "wrong_entity": false,
+          "reason": "no alias match"
+        }
+      ]
+    }
+  ],
+  "live_commands": [
+    {
+      "id": "multiangle-hamilton-best-shots",
+      "command": [
+        "/usr/bin/python3",
+        "/home/aadit/.t3/scratch/2026-12-21-you-are-a-worker-thread-d8a5b185/skills/source-anything/scripts/sa.py",
+        "find",
+        "Lewis Hamilton's best shots",
+        "--sources",
+        "youtube,wikimedia,archive",
+        "--per-angle",
+        "2",
+        "--open-limit",
+        "3",
+        "--no-install",
+        "--json"
+      ],
+      "status": "ok",
+      "latency_ms": 22428.4,
+      "candidate_count": 21,
+      "error_count": 0
+    },
+    {
+      "id": "cricket-ind-aus-2023-world-cup-final",
+      "command": [
+        "/usr/bin/python3",
+        "/home/aadit/.t3/scratch/2026-12-21-you-are-a-worker-thread-d8a5b185/skills/source-anything/scripts/sa.py",
+        "find",
+        "India vs Australia 2023 World Cup final",
+        "--angles",
+        "wicket,celebration,crowd",
+        "--sources",
+        "youtube,wikimedia,archive",
+        "--per-angle",
+        "2",
+        "--open-limit",
+        "3",
+        "--no-install",
+        "--json"
+      ],
+      "status": "ok",
+      "latency_ms": 3757.8,
+      "candidate_count": 7,
+      "error_count": 0
+    },
+    {
+      "id": "football-messi-2022-world-cup-final",
+      "command": [
+        "/usr/bin/python3",
+        "/home/aadit/.t3/scratch/2026-12-21-you-are-a-worker-thread-d8a5b185/skills/source-anything/scripts/sa.py",
+        "find",
+        "Lionel Messi 2022 World Cup final highlights",
+        "--sources",
+        "youtube,wikimedia,archive",
+        "--per-angle",
+        "2",
+        "--open-limit",
+        "3",
+        "--no-install",
+        "--json"
+      ],
+      "status": "ok",
+      "latency_ms": 9977.1,
+      "candidate_count": 2,
+      "error_count": 0
+    },
+    {
+      "id": "rugby-ireland-six-nations-2024",
+      "command": [
+        "/usr/bin/python3",
+        "/home/aadit/.t3/scratch/2026-12-21-you-are-a-worker-thread-d8a5b185/skills/source-anything/scripts/sa.py",
+        "find",
+        "Ireland Six Nations 2024 Grand Slam highlights",
+        "--sources",
+        "youtube,wikimedia,archive",
+        "--per-angle",
+        "2",
+        "--open-limit",
+        "3",
+        "--no-install",
+        "--json"
+      ],
+      "status": "ok",
+      "latency_ms": 4706.6,
+      "candidate_count": 2,
+      "error_count": 0
+    },
+    {
+      "id": "niche-kabaddi-pkl-season-10-final",
+      "command": [
+        "/usr/bin/python3",
+        "/home/aadit/.t3/scratch/2026-12-21-you-are-a-worker-thread-d8a5b185/skills/source-anything/scripts/sa.py",
+        "find",
+        "Pro Kabaddi League season 10 final highlights",
+        "--sources",
+        "youtube,wikimedia,archive",
+        "--per-angle",
+        "2",
+        "--open-limit",
+        "3",
+        "--no-install",
+        "--json"
+      ],
+      "status": "ok",
+      "latency_ms": 6434.9,
+      "candidate_count": 2,
+      "error_count": 2
+    },
+    {
+      "id": "launch-apple-iphone-16-keynote",
+      "command": [
+        "/usr/bin/python3",
+        "/home/aadit/.t3/scratch/2026-12-21-you-are-a-worker-thread-d8a5b185/skills/source-anything/scripts/sa.py",
+        "find",
+        "Apple iPhone 16 September 2024 event keynote",
+        "--sources",
+        "youtube,wikimedia,archive",
+        "--per-angle",
+        "2",
+        "--open-limit",
+        "3",
+        "--no-install",
+        "--json"
+      ],
+      "status": "ok",
+      "latency_ms": 10587.3,
+      "candidate_count": 2,
+      "error_count": 2
+    },
+    {
+      "id": "archive-apollo-11-nasa",
+      "command": [
+        "/usr/bin/python3",
+        "/home/aadit/.t3/scratch/2026-12-21-you-are-a-worker-thread-d8a5b185/skills/source-anything/scripts/sa.py",
+        "find",
+        "Apollo 11 Moon landing",
+        "--sources",
+        "nasa,archive",
+        "--kind",
+        "video",
+        "--per-angle",
+        "2",
+        "--open-limit",
+        "3",
+        "--no-install",
+        "--json"
+      ],
+      "status": "ok",
+      "latency_ms": 1533.2,
+      "candidate_count": 3,
+      "error_count": 0
+    },
+    {
+      "id": "people-ada-lovelace-image",
+      "command": [
+        "/usr/bin/python3",
+        "/home/aadit/.t3/scratch/2026-12-21-you-are-a-worker-thread-d8a5b185/skills/source-anything/scripts/sa.py",
+        "find",
+        "Ada Lovelace portrait",
+        "--kind",
+        "image",
+        "--sources",
+        "wikimedia,openverse",
+        "--per-angle",
+        "2",
+        "--open-limit",
+        "3",
+        "--no-install",
+        "--json"
+      ],
+      "status": "ok",
+      "latency_ms": 4372.2,
+      "candidate_count": 3,
+      "error_count": 1
+    },
+    {
+      "id": "nonenglish-koshien-2024-japanese",
+      "command": [
+        "/usr/bin/python3",
+        "/home/aadit/.t3/scratch/2026-12-21-you-are-a-worker-thread-d8a5b185/skills/source-anything/scripts/sa.py",
+        "find",
+        "甲子園 決勝 2024 高校野球 ハイライト",
+        "--sources",
+        "youtube,wikimedia,archive",
+        "--per-angle",
+        "2",
+        "--open-limit",
+        "3",
+        "--no-install",
+        "--json"
+      ],
+      "status": "ok",
+      "latency_ms": 9258.0,
+      "candidate_count": 5,
+      "error_count": 0
+    },
+    {
+      "id": "noresult-martian-cricket-world-cup",
+      "command": [
+        "/usr/bin/python3",
+        "/home/aadit/.t3/scratch/2026-12-21-you-are-a-worker-thread-d8a5b185/skills/source-anything/scripts/sa.py",
+        "find",
+        "1897 Martian Cricket World Cup final highlights",
+        "--sources",
+        "youtube,wikimedia,archive",
+        "--per-angle",
+        "2",
+        "--open-limit",
+        "3",
+        "--no-install",
+        "--json"
+      ],
+      "status": "ok",
+      "latency_ms": 3966.5,
+      "candidate_count": 2,
+      "error_count": 0
+    }
+  ]
+}

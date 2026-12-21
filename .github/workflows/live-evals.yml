@@ -1,0 +1,51 @@
+name: Live evals (bounded, manual or weekly)
+
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Number of live_default cases to run (bounded, metadata only)"
+        required: false
+        default: "8"
+      timeout:
+        description: "Per-case timeout in seconds"
+        required: false
+        default: "120"
+  schedule:
+    # Weekly weather report; results vary with upstream search/API availability.
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  live-eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install yt-dlp (metadata search only; no downloads are performed)
+        run: python -m pip install --upgrade yt-dlp
+
+      - name: Run bounded live eval
+        env:
+          LIVE_LIMIT: ${{ github.event.inputs.limit || '8' }}
+          LIVE_TIMEOUT: ${{ github.event.inputs.timeout || '120' }}
+        run: python scripts/run_evals.py --mode live --limit "$LIVE_LIMIT" --timeout "$LIVE_TIMEOUT" --per-angle 2 --open-limit 3 --rate-limit 3 --check-fixtures --out evals/live-report.md --json-out evals/live-report.json
+
+      - name: Upload live eval report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-eval-report
+          path: |
+            evals/live-report.md
+            evals/live-report.json
+          if-no-files-found: warn
