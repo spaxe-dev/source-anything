@@ -1,0 +1,176 @@
+# Download reliability and editor-ready output
+
+How `sa.py download` and `sa.py find --download` fetch files without leaving broken `.part` files, surprise oversized downloads or codecs an editor cannot use. Examples run from the repository root.
+
+**Responsibility:** This page describes download mechanics only. Source Anything records licence signals and grants no licence; the user is responsible for rights, permissions, platform terms and compliance (see [DISCLAIMER.md](../DISCLAIMER.md)). Reliability features are not access controls and do not bypass DRM, paywalls, logins, rate limits or bot challenges — stop at those and use another source.
+
+## 1. Flags
+
+| Flag | `download` default | `find` default | What it does |
+|---|---|---|---|
+| `--max-height N` | `1080` | `1080` | Cap for yt-dlp video selection (clamped to 144–4320). |
+| `--max-mb N` | `0` (off) | `0` (off) | Reject files larger than N MB on every path (direct and yt-dlp); remove output and partials. |
+| `--max-duration SECONDS` | `0` (off) | `1800` | Reject videos longer than this; remove output and partials. `0` disables the limit. |
+| `--section START-END` | off | off | Clip a range with yt-dlp + ffmpeg; needs ffmpeg. `--max-duration` then checks the clip length. |
+| `--transcode h264` | off | off | Re-encode a downloaded video to H.264/AAC MP4 when it is not already editor-ready; needs ffmpeg and ffprobe. |
+| `--embedded` | off | — | Parse page HTML for embedded/direct media instead of letting yt-dlp handle the page first. |
+| `--limit N` | `1` | — | With `--embedded`, download up to N candidates. |
+| `--no-install` | off | off | Never auto-install yt-dlp. |
+
+`find` skips YouTube candidates whose listed duration is already over `--max-duration` and falls through to the next candidate. `download` takes an explicit URL, so its duration limit is off unless you set it.
+
+```bash
+# Editor-ready 1080p YouTube download with a 10 minute guardrail
+python3 skills/source-anything/scripts/sa.py download "URL" --out footage/clip --max-height 1080 --max-duration 600 --max-mb 250
+
+# Convert a WebM/VP9 source to H.264/AAC MP4 during download
+python3 skills/source-anything/scripts/sa.py download "https://example.org/b-roll.webm" --out footage/b-roll --transcode h264
+```
+
+## 2. Editor-ready format selection (yt-dlp)
+
+When `ffmpeg` is on `PATH`, `sa.py` merges adaptive streams with `--merge-output-format mp4` and tries these format selectors in order (with `H` = `--max-height`):
+
+1. `bv*[height<=H][vcodec^=avc1][ext=mp4]+ba[acodec^=mp4a][ext=m4a]` — H.264 video + AAC audio, both in MP4/M4A.
+2. `bv*[height<=H][vcodec^=avc1]+ba[acodec^=mp4a]` — H.264 + AAC in whatever containers the site offers (merged into MP4).
+3. `bv*[height<=H][vcodec^=avc1]+ba` — H.264 video + best available audio.
+4. `bv*[height<=H][ext=mp4]+ba[ext=m4a]` — the previous v0.2.1 MP4/M4A selector (may be VP9/AV1 in MP4).
+5. `bv*[height<=H]+ba` — best video + best audio.
+6. `b[height<=H]` — best single file under the height cap.
+7. `b` — best single file, ignoring the height cap as a last resort.
+
+The chain is a safe fallback: if a site has no H.264/AAC formats, yt-dlp moves to the next selector after `/` and downloads what exists. The file is never silently mislabelled — see section 3.
+
+**Trade-off:** H.264 is preferred over resolution. A site that only offers H.264 at 360p while VP9/AV1 goes to 2160p will yield the H.264 format up to `--max-height`, because that is what most editors can cut without a proxy. If you need the higher-resolution source instead, convert it afterwards with `--transcode h264` or re-encode it in your editor.
+
+**Without `ffmpeg`:** the selector is unchanged from v0.2.1: `b[height<=H][ext=mp4]/b[height<=H]/b`. yt-dlp picks one progressive file up to the height cap; it cannot merge separate video and audio, cannot prefer H.264, cannot use `--section` and cannot transcode. Many sites only offer 720p as a single MP4; higher resolutions are often adaptive-only.
+
+## 3. Codec reporting and the manifest
+
+When `ffprobe` is available, every downloaded audio/video file is probed after it lands (and again after `--transcode`). Manifest entries gain these fields when available:
+
+| Field | Meaning |
+|---|---|
+| `video_codec` | First video stream `codec_name`, e.g. `h264`, `vp9`, `av1`, `hevc`. |
+| `audio_codec` | First audio stream `codec_name`, e.g. `aac`, `opus`, `mp3`. |
+| `container` | Normalised format: `mp4`, `mov`, `webm`, `matroska`, `ogg`, `mpegts`, etc. |
+| `editor_ready` | `true` when the file is an MP4 with H.264 video and AAC audio (or MP4/AAC for audio-only files). |
+| `codec_note` | Present only when `editor_ready` is `false`; e.g. `not editor-ready H.264/AAC MP4 (video=vp9, audio=opus, container=webm)`. |
+| `resumed_from_bytes` | Direct downloads only: byte offset resumed from an existing `.part`. |
+| `transcode` / `transcode_source` / `transcode_failed` | Set when `--transcode h264` was requested; see section 4. |
+
+`duration` is also read from `ffprobe` (falling back to yt-dlp metadata for yt-dlp downloads). Images (`.jpg`, `.png`, `.webp`, `.gif`, `.tif`, `.svg`, etc.) are not treated as video and get no codec fields.
+
+When `editor_ready` is `false`, `sa.py` prints a warning to stderr, the markdown report shows `codecs: … — warning: …`, and the manifest keeps the actual values so the edit can decide whether to transcode, proxy or re-source. `CREDITS.md` stays licence-focused. The fields are recorded even if the file came from a direct URL or an open archive, so a VP9 WebM from Wikimedia or an AV1 MP4 from YouTube is visible before import.
+
+Example manifest entry (YouTube, merged H.264/AAC MP4):
+
+```json
+{
+  "file": "Clip title [ID].mp4",
+  "method": "yt-dlp",
+  "bytes": 500865,
+  "duration": 17.694,
+  "video_codec": "h264",
+  "audio_codec": "aac",
+  "container": "mp4",
+  "editor_ready": true
+}
+```
+
+## 4. `--transcode h264` (optional, off by default)
+
+`--transcode h264` runs after a successful download (yt-dlp, embedded, open-source or direct) when `ffprobe` says the file has a video stream and is not editor-ready:
+
+- Requires **both** `ffmpeg` and `ffprobe`; otherwise the command fails before downloading.
+- ffmpeg maps the first video stream and optional first audio stream and encodes `libx264` (`-preset fast -crf 18 -pix_fmt yuv420p`) plus `aac` at 192 kbit/s, with `-movflags +faststart`.
+- Output is written to a temporary `.h264.tmp.mp4` next to the original, probed with `ffprobe`, and only then replaces the original (`clip.webm` becomes `clip.mp4`; an `.mp4` source is replaced in place). The original is deleted only after verification.
+- The manifest records the new codecs, `"transcode": "h264"`, and `"transcode_source"` with the original `video_codec` / `audio_codec` / `container`.
+- If ffmpeg is missing an encoder, times out or the output fails verification, the download is kept as-is, the warning is still printed, and the manifest records `"transcode_failed"`. The command does not treat the file as H.264.
+- A silent video still has no audio stream after transcoding; it is reported with `audio=none` rather than hidden.
+- Images and audio-only files are not transcoded (audio-only MP4/AAC is already flagged `editor_ready`).
+
+Transcoding is a lossy re-encode and can take minutes on long footage. It changes the container/codecs, not ownership: licence signals and the user's responsibility are unchanged.
+
+## 5. Direct downloads: resume, retries, caps and cleanup
+
+### Deterministic filenames and `.part` files
+
+Direct media is saved as `<slug>-<sha1(requested_url)[:10]><extension>` where the slug comes from `title` (embedded/open results) or the requested URL's path stem, and the extension comes from the response `Content-Type` (falling back to the URL suffix, then `.mp4`). The digest uses the URL you passed, not the redirect target, so rotating/signed CDN redirects still map to the same `.part` file. Active downloads live in `<final-name>.part`.
+
+### Range resume
+
+Before each request, `sa.py` looks for a non-empty `.part` matching that deterministic name:
+
+- **Existing partial + server supports ranges → HTTP 206:** the request sends `Range: bytes=<part-size>-`. The 206 response is accepted only if `Content-Range` starts at the same offset; `sa.py` also checks the existing `.part` starts with valid media (not an HTML error page), checks `Content-Range` total and `Content-Length` against `--max-mb`, then appends.
+- **Server ignores Range → HTTP 200:** the response is treated as a full file from byte 0. The `.part` is overwritten, never appended, so the result is not doubled or corrupted.
+- **HTTP 416 Range Not Satisfiable:** if `Content-Range: bytes */TOTAL` matches the `.part` size exactly, the partial is already complete: its first bytes are validated, the size cap is checked, and it is moved into place without refetching the body. Any other 416 (stale, larger, smaller or unknown total) discards the partial and restarts once without a Range header.
+- A corrupt or zero-byte `.part` is discarded and the download restarts fresh. A `.part` left by a killed process or earlier interrupted run is picked up the same way.
+
+### Bounded retries with backoff
+
+Transient failures are retried up to **3 times** (4 attempts total) with exponential backoff `0.5s, 1s, 2s`, capped at 8s between waits (`DIRECT_RETRIES`, `DIRECT_BACKOFF`, `DIRECT_MAX_BACKOFF`; library callers can pass `retries=` / `backoff=` to `download_direct`, and `backoff=0` disables sleeping in tests). Transient means:
+
+- connection, DNS, timeout or socket errors before or during the body;
+- a response body that ends before its declared `Content-Length` or `Content-Range` total (the partial bytes written so far are kept for the retry, which resumes with Range if the server allows it);
+- HTTP `408`, `425`, `429` and `5xx` statuses.
+
+Non-retryable client errors (`404`, `410`, `400`, `401`, `403`, `406`, `451`, other `4xx`) fail immediately. When a direct URL is handled in auto mode, only `400`, `401`, `403`, `406` and `451` may fall back to yt-dlp (for hotlink-protected media); size and duration limit errors never fall back.
+
+### Cleanup on every failure
+
+A failed direct download removes its `.part` file for non-retryable HTTP errors, HTML/text error bodies, empty files, `--max-mb` violations, `--max-duration` violations, finalize errors and exhausted retries. Partials are kept only *between* retries of the same call so resume can work; if the call ultimately fails, nothing half-written is left in the output folder. A `--max-duration` rejection on a finalized direct file removes that file as well.
+
+### Size and duration caps on direct paths
+
+- `--max-mb` is checked against `Content-Length` before writing, against `Content-Range` total and `existing-part-size + Content-Length` when resuming, and against bytes actually written for chunked responses with no length. The cap always counts the whole file, including already-resumed bytes. Any violation raises `DirectDownloadError` and cleans partials.
+- `--max-duration` on a direct URL is enforced with `ffprobe` after the file is assembled: if the media duration exceeds the limit, the file is removed and `DurationLimitError` is raised. Without `ffprobe`, direct duration cannot be measured before or after download, so the direct limit is not enforced (the download still succeeds and the manifest has no codec/duration fields).
+
+## 6. yt-dlp guardrails: `--max-duration` and `--max-mb`
+
+**`--max-duration`**:
+
+- Without `--section`, `sa.py` passes `--match-filter "duration <=? N"` so yt-dlp rejects over-long videos from metadata before downloading (the `?` also lets videos with unknown duration through to the post-check). `--no-quiet` is passed so the skip notice is visible even though `--print` normally implies quiet mode.
+- If yt-dlp skips the video or metadata reports a duration over the limit, no output is kept and `DurationLimitError` is raised with a clear message (`… longer than --max-duration Ns …`). `find` records the rejection in `download_errors` and moves to the next candidate; `download` reports the error for that URL and exits non-zero when nothing was saved.
+- If duration metadata was missing, `ffprobe` on the downloaded file (or the `info.json` duration when `ffprobe` is unavailable) is checked afterwards. Over-limit output, partial fragments and `.info.json` files are removed.
+- With `--section START-END`, the source video may be hours long while the clip is short, so the source-duration filter is **not** applied to the source. The resulting clip's duration is checked with `ffprobe` instead; if it exceeds the limit, the clip is removed and the error raised. Without `ffprobe`, `--max-duration` cannot be verified on a section clip (use a section no longer than the limit or install `ffprobe`).
+
+**`--max-mb`**:
+
+- Passed to yt-dlp as `--max-filesize` (for example `250M`) for an early rejection, and always re-checked on the final output. This catches merges whose combined video+audio size is over the cap, formats with unknown size metadata, and fake/custom downloaders.
+- On violation the final file and any newly created fragments are removed and `DownloadLimitError` is raised. If the output name already existed before the call and yt-dlp overwrote it, the oversized output is still removed rather than left in place.
+
+**Codecs:** yt-dlp downloads are probed with `ffprobe` after completion; see section 3. If the chosen fallback file is not H.264/AAC MP4, it is kept (the user asked for the download) with a warning and accurate manifest fields.
+
+## 7. What still works without ffmpeg or ffprobe
+
+| Tool state | Behaviour |
+|---|---|
+| `ffmpeg` absent, `ffprobe` present | Single-file yt-dlp selector only (no merge, no H.264 preference, no `--section`, no `--transcode`). Direct resume/retries/caps work. Codec fields and the not-H.264/AAC warning still work; direct `--max-duration` and yt-dlp post-check still work. |
+| `ffprobe` absent, `ffmpeg` present | Merged H.264/AAC preference still runs; no codec fields or codec warnings; direct `--max-duration` and `--transcode h264` unavailable; yt-dlp `--max-duration` still works from metadata/filter (not for `--section` clips). |
+| Both absent | Direct downloads, resume, retries, `--max-mb` and yt-dlp single-file downloads work. No `--section`, no H.264 preference, no codec manifest fields, no direct duration check; yt-dlp `--max-duration` uses metadata/filter only. |
+
+`ffmpeg` and `ffprobe` are never auto-installed. Check what is available with `sa.py doctor --json`.
+
+## 8. Safety caps and limits
+
+- `--max-mb` and `--max-duration` are guardrails against huge or runaway downloads, not a substitute for judgement; they apply to direct, embedded, open-source and yt-dlp paths, including limits checked after download and on the final merged file.
+- Limit errors are hard stops: partial files and oversized outputs are cleaned up, and auto mode does not fall through to yt-dlp or embedded extraction to fetch the same oversized media by another route.
+- If a download fails on a DRM-protected, login-gated or challenged item, stop there and use another source. `sa.py` has no cookie extraction, client spoofing or challenge solving.
+- None of these mechanics grant reuse rights. Record licence signals in `sources.json`, verify them at the source, and let the user decide on clearance and intended use.
+
+## 9. Quick verification
+
+```bash
+# Codec and container check after a download
+ffprobe -v error -show_entries stream=codec_type,codec_name,width,height:format=format_name,duration -of default=nw=1 footage/clip/*.mp4
+
+# Decode check (silence means the file decodes)
+ffmpeg -v error -i footage/clip/*.mp4 -f null -
+
+# Manifest codec fields
+python3 -c 'import json; print({k: v for k, v in json.load(open("footage/clip/sources.json"))["assets"][0].items() if "codec" in k or k in ("container", "editor_ready", "resumed_from_bytes", "transcode")})'
+
+# Offline test suite (local HTTP servers and fake yt-dlp/ffmpeg scripts)
+python3 -m unittest discover -s tests -v
+```
