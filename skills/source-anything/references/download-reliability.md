@@ -8,16 +8,20 @@ How `sa.py download` and `sa.py find --download` fetch files without leaving bro
 
 | Flag | `download` default | `find` default | What it does |
 |---|---|---|---|
-| `--max-height N` | `1080` | `1080` | Cap for yt-dlp video selection (clamped to 144–4320). |
-| `--max-mb N` | `0` (off) | `0` (off) | Reject files larger than N MB on every path (direct and yt-dlp); remove output and partials. |
-| `--max-duration SECONDS` | `0` (off) | `1800` | Reject videos longer than this; remove output and partials. `0` disables the limit. |
+| `--max-height N` | `1080` | `1080` | Cap for yt-dlp video selection (clamped to 144–4320). Same default on both commands. |
+| `--max-mb N` | `0` (off) | `0` (off) | Reject files larger than N MB on every path (direct and yt-dlp); remove output and partials. Same default on both commands; `0` = unlimited. |
+| `--max-duration SECONDS` | `0` (off) | `1800` | Reject videos longer than this; remove output and partials. `0` disables the limit. The defaults differ on purpose (see below). |
 | `--section START-END` | off | off | Clip a range with yt-dlp + ffmpeg; needs ffmpeg. `--max-duration` then checks the clip length. |
 | `--transcode h264` | off | off | Re-encode a downloaded video to H.264/AAC MP4 when it is not already editor-ready; needs ffmpeg and ffprobe. |
 | `--embedded` | off | — | Parse page HTML for embedded/direct media instead of letting yt-dlp handle the page first. |
 | `--limit N` | `1` | — | With `--embedded`, download up to N candidates. |
+| `--angle TEXT` / `--shot TEXT` | — | — | Optional labels stored as `angle` / `shot` on each downloaded entry (manual/research downloads); shown in `CREDITS.md`. |
+| `--project-name TEXT` | — / first item's title | subject | Top-level `project` in `sources.json`. An existing manifest `project` is kept unless this flag is passed. |
 | `--no-install` | off | off | Never auto-install yt-dlp. |
 
-`find` skips YouTube candidates whose listed duration is already over `--max-duration` and falls through to the next candidate. `download` takes an explicit URL, so its duration limit is off unless you set it.
+**Why the duration defaults differ.** `find` downloads a batch automatically, so it defaults to an 1800 s guardrail to avoid pulling multi-hour streams unattended. `download` takes an explicit URL, so its duration limit is off (`0`) by default: changing that default would download-then-delete, or reject before download, normal full-length files that a user explicitly asked for. Both commands accept `--max-duration 0` (unlimited) or any explicit value, so you can align them per run: `find ... --max-duration 0` or `download ... --max-duration 1800`. `--max-height` (1080) and `--max-mb` (0 = unlimited) are identical on both commands.
+
+`find` skips YouTube/open/research candidates whose listed duration is already over `--max-duration` and falls through to the next candidate; skipped candidates are reported (see section 10), never silently dropped. `download` takes an explicit URL, so its duration limit is off unless you set it.
 
 ```bash
 # Editor-ready 1080p YouTube download with a 10 minute guardrail
@@ -58,10 +62,24 @@ When `ffprobe` is available, every downloaded audio/video file is probed after i
 | `codec_note` | Present only when `editor_ready` is `false`; e.g. `not editor-ready H.264/AAC MP4 (video=vp9, audio=opus, container=webm)`. |
 | `resumed_from_bytes` | Direct downloads only: byte offset resumed from an existing `.part`. |
 | `transcode` / `transcode_source` / `transcode_failed` | Set when `--transcode h264` was requested; see section 4. |
+| `angle` / `shot` | Optional labels (`find` sets `angle`; `download --angle/--shot` sets both) kept on every entry shape (null when unset). |
+| `origin_page` / `page_title` | Origin page context for direct/CDN/research media; human-readable title and origin host are used for `title`/`publisher` when the media URL itself only has a filename or CDN host. |
 
 `duration` is also read from `ffprobe` (falling back to yt-dlp metadata for yt-dlp downloads). Images (`.jpg`, `.png`, `.webp`, `.gif`, `.tif`, `.svg`, etc.) are not treated as video and get no codec fields.
 
 When `editor_ready` is `false`, `sa.py` prints a warning to stderr, the markdown report shows `codecs: … — warning: …`, and the manifest keeps the actual values so the edit can decide whether to transcode, proxy or re-source. `CREDITS.md` stays licence-focused. The fields are recorded even if the file came from a direct URL or an open archive, so a VP9 WebM from Wikimedia or an AV1 MP4 from YouTube is visible before import.
+
+### Incremental, atomic provenance
+
+`find` and `download` write provenance after **each successful download**, not once at the end:
+
+- `write_manifest` reads the existing `<out>/sources.json`, appends the new entry or updates the existing entry for the same `file` (so retries, re-writes and re-downloads never duplicate a file entry, and hand-added fields such as `shot`/`beat`/`attribution` survive), then writes `sources.json` and regenerates `CREDITS.md` atomically (temp file + `os.replace`).
+- A killed, timed-out or failed later URL therefore leaves valid `sources.json`/`CREDITS.md` covering every file that already completed; no 0-byte/partial manifest is left and `CREDITS.md` is regenerated each time.
+- Existing top-level fields are preserved. `project` defaults to the subject for `find` (or `--project-name`) and to the first downloaded item's readable title for `download`; the output folder basename is only a last-resort fallback. Explicit `--project-name` overrides; otherwise an existing manifest `project` is kept.
+
+### Filenames
+
+Generated yt-dlp filenames are normalized after download: fullwidth lookalike punctuation (`：`, `｜`, `？`, `＊`, `＂`, etc.) and awkward Unicode punctuation fold to readable ASCII (`Dune： Part Three ｜ Official Trailer [id].mp4` → `Dune - Part Three - Official Trailer [id].mp4`), while non-Latin letters stay intact. Extensions are preserved. If the normalized name already exists, ` (2)`, ` (3)`, … is added instead of overwriting. Direct-download names remain the deterministic `<slug>-<sha1(url)[:10]><ext>` form (section 5).
 
 Example manifest entry (YouTube, merged H.264/AAC MP4):
 
@@ -142,14 +160,14 @@ A failed direct download removes its `.part` file for non-retryable HTTP errors,
 **`--max-duration`**:
 
 - Without `--section`, `sa.py` passes `--match-filter "duration <=? N"` so yt-dlp rejects over-long videos from metadata before downloading (the `?` also lets videos with unknown duration through to the post-check). `--no-quiet` is passed so the skip notice is visible even though `--print` normally implies quiet mode.
-- If yt-dlp skips the video or metadata reports a duration over the limit, no output is kept and `DurationLimitError` is raised with a clear message (`… longer than --max-duration Ns …`). `find` records the rejection in `download_errors` and moves to the next candidate; `download` reports the error for that URL and exits non-zero when nothing was saved.
+- If yt-dlp skips the video or metadata reports a duration over the limit, no output is kept and `DurationLimitError` is raised with a clear message (`… longer than --max-duration Ns …`) that also says to raise `--max-duration` (with an example value based on the actual duration) or download a clip with `--section START-END` on the chosen URL. `find` records the rejection in `download_errors` and moves to the next candidate; `download` reports the error for that URL and exits non-zero when nothing was saved.
 - If duration metadata was missing, `ffprobe` on the downloaded file (or the `info.json` duration when `ffprobe` is unavailable) is checked afterwards. Over-limit output, partial fragments and `.info.json` files are removed.
 - With `--section START-END`, the source video may be hours long while the clip is short, so the source-duration filter is **not** applied to the source. The resulting clip's duration is checked with `ffprobe` instead; if it exceeds the limit, the clip is removed and the error raised. Without `ffprobe`, `--max-duration` cannot be verified on a section clip (use a section no longer than the limit or install `ffprobe`).
 
 **`--max-mb`**:
 
 - Passed to yt-dlp as `--max-filesize` (for example `250M`) for an early rejection, and always re-checked on the final output. This catches merges whose combined video+audio size is over the cap, formats with unknown size metadata, and fake/custom downloaders.
-- On violation the final file and any newly created fragments are removed and `DownloadLimitError` is raised. If the output name already existed before the call and yt-dlp overwrote it, the oversized output is still removed rather than left in place.
+- On violation the final file and any newly created fragments are removed and `DownloadLimitError` is raised with guidance to raise `--max-mb` (or use `0` for unlimited) or download a shorter clip with `--section START-END` on the chosen URL. If the output name already existed before the call and yt-dlp overwrote it, the oversized output is still removed rather than left in place.
 
 **Codecs:** yt-dlp downloads are probed with `ffprobe` after completion; see section 3. If the chosen fallback file is not H.264/AAC MP4, it is kept (the user asked for the download) with a warning and accurate manifest fields.
 
@@ -185,3 +203,36 @@ python3 -c 'import json; print({k: v for k, v in json.load(open("footage/clip/so
 # Offline test suite (local HTTP servers and fake yt-dlp/ffmpeg scripts)
 python3 -m unittest discover -s tests -v
 ```
+
+## 10. Retries, error summaries, limit reporting and login URLs
+
+### yt-dlp transient retry
+
+`download_via_ytdlp` (used by `find`, `download` and embedded/iframe candidates) gives a failing yt-dlp run **one bounded automatic retry** (`YTDLP_TRANSIENT_RETRIES = 1`) after a short backoff (`YTDLP_RETRY_BACKOFF = 1.0` s) when the failure looks transient:
+
+- HTTP `403`, `408`, `425`, `429` or `5xx` errors (for example `unable to download video data: HTTP Error 403: Forbidden`);
+- connection/timeout/reset/DNS/incomplete-read network errors.
+
+The retry is logged (`[sa] yt-dlp transient failure (...); retry 1 in ...s ...`), partial files from the failed attempt are cleaned before retrying, and `find` then falls through to the next candidate if it still fails. Login/bot-challenge ("Sign in to confirm…"), unsupported-URL, unavailable/private/DRM, format-unavailable and similar permanent errors are not retried. The final exception keeps the concise last yt-dlp error.
+
+### Concise errors and verbose diagnostics
+
+- Errors reported by `find`/`download`/`inspect` (including `download_errors` and markdown "Notes and errors") are single-line summaries by default; yt-dlp tracebacks, `File "…"` frames and multi-line chains are stripped and the final `ERROR:` line is kept.
+- Set `SOURCE_ANYTHING_VERBOSE=1` (or `true`/`yes`/`on`) to print the raw yt-dlp stderr, underlying error detail and tracebacks to stderr for debugging. Default output stays concise; CLI JSON error messages stay one line either way.
+- Repeated research-page errors (for example `no direct media … --render (… pip install playwright …)` on nine inspected pages) are grouped in `find` output/JSON into one entry with the full install guidance once, a `count`, and the affected `urls`; the `research.errors` list keeps the individual per-page entries.
+
+### Limit reporting in `find`
+
+When a candidate is skipped or rejected by a cap, `find` reports it clearly instead of dropping it silently:
+
+- `payload["limit_skips"]` lists every skipped/rejected candidate with `source`, `angle`, `url`, `title`, `duration`, `limit`, `limit_type` (`max_duration` / `max_mb`), `reason` (`duration_limit` / `size_limit`), `message` and (for pre-download duration skips) `suggested_max_duration`.
+- The same entries appear in `payload["download_errors"]` and in the "Notes and errors" section, and the candidate object in `angles` carries `download_skipped` with the reason so markdown candidate listings show `download skipped: …`.
+- Every skip/limit error suggests raising the relevant cap (`--max-duration`, with an example value above the actual duration, or `0` for no limit; `--max-mb` or `0` for unlimited) or downloading a clip with `--section START-END` on the chosen URL.
+
+### Login, sign-in, account and challenge URLs
+
+Candidate URLs that look like login/sign-in/account/challenge pages (for example `accounts.google.com/ServiceLogin`, `/v3/signin`, `/login`, `/oauth2/authorize`, `challenges.cloudflare.com`) are **skipped and reported**, never followed:
+
+- `inspect` filters them out of `candidates`, lists them in `skipped_candidates`, and notes when only login URLs were found; markdown reports `Skipped login/challenge candidate(s)`.
+- `download_embedded_page` skips them in embedded/iframe candidates (logging which URLs were skipped), raises with a clear login/challenge message when nothing else is left, and `download_any` rejects a login/challenge URL directly before trying yt-dlp or fallbacks.
+- This is a skip, not a bypass: Source Anything has no cookies, client spoofing, stealth, challenge solving or login automation.

@@ -162,7 +162,7 @@ Recording a low-confidence, page-level, unknown or "not detected" signal never b
 
 ## 4. Provenance record
 
-`sa.py` writes provenance automatically. Every successful `sa.py find ... --download` or `sa.py download` appends an asset entry to `<out>/sources.json` and regenerates `<out>/CREDITS.md`. Never reconstruct sources from memory at the end; keep the generated files with the footage and add the project fields the tool cannot know.
+`sa.py` writes provenance automatically. Every successful `sa.py find ... --download` or `sa.py download` writes an asset entry to `<out>/sources.json` and regenerates `<out>/CREDITS.md` immediately after that download completes (atomic temp-file replace), updating the existing entry for the same `file` rather than duplicating it. An interrupted run therefore keeps provenance for completed files. The top-level `project` is set from `--project-name`, the `find` subject or the first downloaded item's readable title (existing projects are preserved unless `--project-name` overrides them; the output folder basename is only a last-resort fallback). Never reconstruct sources from memory at the end; keep the generated files with the footage and add the project fields the tool cannot know.
 
 ### Automatic `sources.json` schema
 
@@ -188,13 +188,17 @@ Recording a low-confidence, page-level, unknown or "not detected" signal never b
 | `license_signals` | All recorded signals for the asset, primary first, then secondary ones such as a page-level link beside an embedded player's own metadata. Each signal has `spdx`, `label`, `version`, `display`, `scope`, `confidence`, `source`, `reason`, `url` and `raw`. Empty list when nothing was detected. |
 | `rights_note` | Records the signal, not clearance; states that the user is responsible. |
 | `section` | Clipped range when `--section` was used. |
+| `angle` | Shot type or source lane (`find` angle, `open:<source>`, `research`) or the value passed to `download --angle`; present as `null` on plain downloads. |
+| `shot` | Optional free-form shot label passed to `download --shot`, or added by hand; present as `null` when unset. |
+| `origin_page` | Page where a direct/CDN/research asset was discovered when it differs from the asset URL; `research.found_on` is also recorded. |
+| `page_title` | Readable HTML page title captured for embedded/research media (used as a fallback for `title`). |
 | `method` | How it was fetched: `yt-dlp`, `embedded-direct`, `embedded-ytdlp`, `open-direct`, or `direct` for a plain direct-URL download. |
 | `downloaded_at` | Download timestamp. |
 | `bytes` | File size. |
 | `duration` | Real duration of the downloaded file when `ffprobe` is available, else the extractor's value. |
 | `id` | Extractor or source identifier when available. |
 
-`sa.py` may also add context fields: `angle` for `find` downloads; `extractor`, `webpage_url` and `source_duration` for yt-dlp downloads; `embedded_source`, `embedded_on`, `embedded_url` (the iframe/stream player URL), and `page_title` for embedded pages; `license_checked_on` when the source page was scanned for licence evidence after yt-dlp handled a page directly; and `open_source` and `open_kind` for open-source results. Download, transcoding and rendering fields (`video_codec`, `audio_codec`, `container`, `editor_ready`, `codec_note`, `resumed_from_bytes`, `transcode*`, `rendered`, nested `research`) are documented in [download-reliability.md](download-reliability.md) and [research-playbook.md](research-playbook.md).
+`sa.py` may also add context fields: `angle` / `shot` labels; `origin_page` / `page_title` for research and direct/CDN media (with a human-readable page/asset title and origin-site `publisher` instead of a CDN host or filename where possible); `extractor`, `webpage_url` and `source_duration` for yt-dlp downloads; `embedded_source`, `embedded_on`, `embedded_url` (the iframe/stream player URL), and `page_title` for embedded pages; `license_checked_on` when the source page was scanned for licence evidence after yt-dlp handled a page directly; `research` (including `found_on`, `origin_page`, `subject`/`entity`, `kind`, `reason`, `confidence`, `official`) for research downloads; and `open_source` and `open_kind` for open-source results. Download, transcoding and rendering fields (`video_codec`, `audio_codec`, `container`, `editor_ready`, `codec_note`, `resumed_from_bytes`, `transcode*`, `rendered`, nested `research`) are documented in [download-reliability.md](download-reliability.md) and [research-playbook.md](research-playbook.md).
 
 Every entry produced by `sa.py` carries the structured licence fields (`license_spdx`, `license_scope`, `license_confidence`, `license_source`, `license_reason`, `license_signals`), including entries with no detected licence (`license_spdx: null`, `license_scope: "unknown"`, `license_confidence: "low"`, `license_source: "none"`). Older entries that only have `license` and `license_url` still load and render; `write_manifest` does not rewrite them.
 
@@ -268,7 +272,7 @@ Suggested fields to add by hand before delivery: `shot`, `beat`, intended use if
 
 ### Automatic `CREDITS.md`
 
-`CREDITS.md` is regenerated from `sources.json` after each download. Its header states that it records licence signals, not legal clearance or permission, and that the user is responsible for verification. For entries with structured fields it shows the normalized signal, scope, confidence, evidence and source, URL, raw recorded text where it adds detail, and any secondary signals:
+`CREDITS.md` is regenerated from `sources.json` after each download. Its header states that it records licence signals, not legal clearance or permission, and that the user is responsible for verification. For entries with structured fields it shows the normalized signal, scope, confidence, evidence and source, URL, raw recorded text where it adds detail, and any secondary signals. It also surfaces provenance context: **Found on page** (`origin_page` or `research.found_on`), **Research provenance** (subject/entity, kind, official-site flag, confidence, discovery reason), **Page title**, **Shot type** (`angle`) and **Shot label** (`shot`). Title and publisher render humanized fallbacks for older entries that stored a raw filename or CDN host:
 
 ```markdown
 ## 1. `launch-clip.mp4`
