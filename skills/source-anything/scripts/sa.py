@@ -7,6 +7,8 @@ Self-contained (Python 3.9+ standard library; no browser automation by default):
 
   find      Search YouTube + keyless open archives, grouped by shot angles.
             Optionally download the best candidates and write provenance.
+  research  Resolve a subject via Wikipedia/Wikidata and probe official sites
+            for press/media pages, sitemaps, feeds and embedded media.
   download  Download direct media, yt-dlp-supported sites, or media embedded
             in a web page (Open Graph, JSON-LD, <video>, player configs, iframes).
             --render opts into the optional Playwright/Obscura browser fallback.
@@ -53,6 +55,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import browser_fetch  # noqa: E402  (optional render backend; imports no third-party packages at module load)
 import embed  # noqa: E402  (local module next to this script)
 import licensing  # noqa: E402
+import research  # noqa: E402
 import scout  # noqa: E402
 import verify  # noqa: E402
 
@@ -2617,6 +2620,8 @@ def run_find(
     deep: bool = False,
     deep_timeout: int = 45,
     user_words: Optional[str] = None,
+    research_enabled: bool = False,
+    research_limit: int = 12,
 ) -> dict:
     subject, auto_shots = split_best_shots_subject(subject_arg)
     if auto_shots and not pack and not angles_arg and not shots:
@@ -2631,6 +2636,7 @@ def run_find(
     download_n = max(0, min(20, int(download_n)))
     download_open_n = max(0, min(20, int(download_open_n)))
     max_duration = max(0, int(max_duration or 0))
+    research_limit = max(1, min(50, int(research_limit)))
 
     errors: list[dict] = []
     ytdlp: Optional[str] = None
@@ -2648,11 +2654,15 @@ def run_find(
     raw_by_angle: dict[Optional[str], list[dict]] = {}
     open_payload: Optional[dict] = None
     open_error: Optional[str] = None
+    research_payload: Optional[dict] = None
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         open_future = None
         if open_sources:
             open_future = pool.submit(scout.scout, subject, kind, open_sources, open_limit, 10, 1)
+        research_future = None
+        if research_enabled:
+            research_future = pool.submit(research.research, subject, limit=research_limit)
         youtube_futures = {}
         if do_youtube and ytdlp:
             for angle in angles_effective:
@@ -2682,6 +2692,20 @@ def run_find(
             except Exception as exc:  # noqa: BLE001
                 open_error = str(exc)[:300]
                 errors.append({"source": "open", "message": open_error})
+        if research_future is not None:
+            try:
+                research_payload = research_future.result()
+            except Exception as exc:  # noqa: BLE001
+                message = str(exc)[:300]
+                research_payload = {
+                    "subject": subject,
+                    "entity": {"subject": subject, "name": subject, "resolved": False},
+                    "sources": [],
+                    "sites": [],
+                    "candidates": [],
+                    "errors": [{"source": "research", "message": message}],
+                    "provider": None,
+                }
 
     shots_intent = bool(auto_shots or pack_name == "generic")
     angle_payloads, intents = _rank_by_angles(
@@ -2727,6 +2751,15 @@ def run_find(
     }
     if open_error:
         payload["open_error"] = open_error
+    if research_payload is not None:
+        payload["research"] = research_payload
+        for item in research_payload.get("errors") or []:
+            errors.append(
+                {
+                    "source": "research:" + str(item.get("source") or "error"),
+                    "message": str(item.get("message") or "")[:300],
+                }
+            )
 
     if download_n <= 0 and download_open_n <= 0:
         return payload
@@ -2829,6 +2862,68 @@ def run_find(
                         "message": str(exc)[:300],
                     }
                 )
+
+    if research_enabled and download_n > 0:
+        research_section = payload.get("research") or {}
+        research_candidates = [
+            cand
+            for cand in (research_section.get("candidates") or [])
+            if cand.get("downloadable") and cand.get("kind") in ("page", "media", "embed", "stream")
+        ]
+        if not research_candidates:
+            download_errors.append({"source": "research", "message": "no research candidates to download"})
+        obtained = 0
+        for candidate in research_candidates:
+            if obtained >= download_n:
+                break
+            mode = candidate.get("download_mode") or "auto"
+            try:
+                records = download_any(
+                    candidate["url"],
+                    target_dir,
+                    embedded=(mode == "embedded"),
+                    max_height=max_height,
+                    max_mb=max_mb,
+                    limit=1,
+                    allow_install=allow_install,
+                    timeout=timeout,
+                )
+            except Exception as exc:  # noqa: BLE001
+                download_errors.append(
+                    {
+                        "source": "research",
+                        "kind": candidate.get("kind"),
+                        "url": candidate.get("url"),
+                        "message": str(exc)[:300],
+                    }
+                )
+                continue
+            for record in records:
+                entry = record["entry"]
+                entry["angle"] = "research"
+                entry["research"] = {
+                    "subject": subject,
+                    "entity": (research_section.get("entity") or {}).get("name") or subject,
+                    "kind": candidate.get("kind"),
+                    "category": candidate.get("category"),
+                    "confidence": candidate.get("confidence"),
+                    "reason": candidate.get("reason"),
+                    "found_on": candidate.get("found_on"),
+                    "official": candidate.get("official"),
+                }
+                manifest_entries.append(entry)
+                download_log.append(
+                    {
+                        "angle": "research",
+                        "kind": candidate.get("kind"),
+                        "confidence": candidate.get("confidence"),
+                        "reason": candidate.get("reason"),
+                        **record,
+                    }
+                )
+                obtained += 1
+                if obtained >= download_n:
+                    break
 
     payload["downloads"] = download_log
     payload["download_errors"] = download_errors
@@ -3164,6 +3259,9 @@ def render_find_markdown(payload: dict) -> str:
         summary_parts.append(f"**{total_youtube}** YouTube candidates")
     if open_payload:
         summary_parts.append(f"**{len(open_results)}** open-source candidates")
+    research_payload = payload.get("research")
+    if research_payload:
+        summary_parts.append(f"**{len(research_payload.get('candidates') or [])}** research candidates")
     if summary_parts:
         lines.append("Found " + " and ".join(summary_parts) + ".")
     else:
@@ -3205,6 +3303,9 @@ def render_find_markdown(payload: dict) -> str:
             if not candidates:
                 lines.append("_No candidates._")
             lines.append("")
+    if research_payload:
+        lines.append(research.render_markdown(research_payload, heading_level=3, include_errors=False, compact=True))
+        lines.append("")
     if open_results:
         lines.append("### Open sources")
         lines.append("")
@@ -3278,6 +3379,8 @@ def cmd_find(args: argparse.Namespace) -> int:
             transcode=getattr(args, "transcode", None),
             deep=bool(getattr(args, "deep", False)),
             user_words=getattr(args, "words", None),
+            research_enabled=bool(getattr(args, "research", False)),
+            research_limit=getattr(args, "research_limit", 12),
         )
     except ValueError as exc:
         eprint(f"[sa] {exc}")
@@ -3289,6 +3392,28 @@ def cmd_find(args: argparse.Namespace) -> int:
         print_json(payload)
     else:
         print(render_find_markdown(payload))
+    return 0
+
+
+def cmd_research(args: argparse.Namespace) -> int:
+    subject = " ".join(args.subject).strip()
+    if not subject:
+        eprint("[sa] research subject must not be empty")
+        return 2
+    try:
+        payload = research.research(subject, limit=args.limit)
+    except ValueError as exc:
+        eprint(f"[sa] {exc}")
+        return 2
+    except Exception as exc:  # noqa: BLE001
+        eprint(f"[sa] research failed: {exc}")
+        return 1
+    if args.json:
+        print_json(payload)
+    else:
+        print(research.render_markdown(payload))
+    if payload.get("errors") and not payload.get("candidates") and not payload.get("sources"):
+        return 1
     return 0
 
 
@@ -3401,6 +3526,9 @@ def build_parser() -> argparse.ArgumentParser:
         "  sa.py find \"Lewis Hamilton\" --pack motorsport --deep --per-angle 2\n"
         "  sa.py find \"Lewis Hamilton's best shots\" --pack motorsport --per-angle 3\n"
         "  sa.py find \"cricket world cup final\" --pack cricket --download 1 --download-open 2\n"
+        "  sa.py research \"Lewis Hamilton\" --limit 12\n"
+        "  sa.py find \"Apollo 11\" --research\n"
+        "  sa.py find \"Apollo 11\" --research --download 2 --out footage/apollo11\n"
         "  sa.py inspect https://example.com/article\n"
         "  sa.py inspect https://example.com/js-player --render\n"
         "  sa.py download https://www.youtube.com/watch?v=ID --section 00:04:25-00:04:43\n"
@@ -3445,6 +3573,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_find.add_argument("--no-install", action="store_true", help="do not auto-install yt-dlp if missing")
     p_find.add_argument("--deep", action="store_true", help="deep-verify finalists: inspect chapters and captions with yt-dlp (metadata only) for matching moments; slower")
     p_find.add_argument("--words", metavar="TEXT", help="extra intent words for verification, e.g. \"not soccer, women, 2024\"; used for scoring, not for the search query")
+    p_find.add_argument("--research", action="store_true", help="also resolve the entity and probe official sites (newsroom, press kit, media, feeds, embedded media) in parallel")
+    p_find.add_argument("--research-limit", type=int, default=12, metavar="N", help="max research candidates returned with --research, 1-50 (default: 12)")
     p_find.add_argument("--json", action="store_true", help="emit machine-readable JSON (downloads go to stderr)")
     p_find.set_defaults(func=cmd_find)
 
@@ -3452,6 +3582,17 @@ def build_parser() -> argparse.ArgumentParser:
         "optional backend for --render: auto (default/env), playwright or obscura "
         f"(default: {browser_fetch.RENDER_BACKEND_ENV} or auto)"
     )
+
+    p_research = sub.add_parser(
+        "research",
+        help="resolve a subject and discover official sites, press/media pages and media candidates",
+        description="Resolve a subject via Wikipedia/Wikidata, probe its official site(s) for press/media pages, sitemaps, feeds and embedded media, and report candidates with confidence and discovery reasons (no API keys needed).",
+    )
+    p_research.add_argument("subject", nargs="+", help='subject, e.g. "Lewis Hamilton"')
+    p_research.add_argument("--limit", type=int, default=research.DEFAULT_LIMIT, metavar="N", help="max candidates returned, 1-50 (default: 12)")
+    p_research.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    p_research.set_defaults(func=cmd_research)
+
     p_download = sub.add_parser(
         "download",
         help="download direct media, yt-dlp-supported URLs, or media embedded in a page",
