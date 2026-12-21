@@ -27,7 +27,7 @@ python3 skills/source-anything/scripts/sa.py research "Lewis Hamilton" --limit 8
 python3 skills/source-anything/scripts/sa.py find "Lewis Hamilton's best shots" --pack motorsport --per-angle 1
 ```
 
-`research` resolves the entity via Wikipedia/Wikidata (aliases, official website, YouTube channel, social handles) and probes official sites for press/media pages, sitemaps, feeds and embedded media:
+`research` resolves named entities via Wikipedia/Wikidata (aliases, official website, YouTube channel, social handles) and probes official sites for press/media pages, sitemaps, feeds and embedded media. Event/news and generic/b-roll requests are classified separately: they are not resolved to a bare Wikipedia entity and do not trigger official-site probing; search-provider results are returned as honest leads. Search matches need title-token, type/context corroboration and are flagged or rejected when weak or ambiguous. Every candidate carries `auto_download`, `role` (`download_candidate` or `lead`), `relevance`, and preserved `page_title` / `page_origin` evidence:
 
 ```text
 ## Research — Lewis Hamilton
@@ -64,9 +64,10 @@ Now research, verify deeply, download and get receipts in one pass:
 ```bash
 python3 skills/source-anything/scripts/sa.py find "Lewis Hamilton" --pack motorsport \
   --research --deep --download 2 --max-height 1080 --max-duration 1200 --out footage/hamilton
+# Add --download-research 2 only when you explicitly want relevant, confirmed-official research candidates too.
 ```
 
-`--deep` checks chapters and public captions for finalists and reports matching moments. Every download appends to `footage/hamilton/sources.json` and regenerates `CREDITS.md`. If `yt-dlp` is not on `PATH`, `sa.py` fetches the official release binary into `~/.cache/source-anything/bin/` and verifies its SHA-256 against `SHA2-256SUMS`; `ffmpeg` is optional, never auto-installed. Installed with `npx`? The scripts are inside the installed skill folder (often `.agents/skills/source-anything/scripts/`) — same commands, different prefix.
+`--download N` downloads up to N YouTube candidates per angle; it never triggers research downloads. Research downloads are opt-in with `--download-research N` (default 0) and only consider candidates marked `auto_download: true` (confirmed official-site evidence plus a subject/relevance match). Both Markdown and JSON report the download split (`youtube`, `open`, `research`). `--deep` checks chapters and public captions for finalists and reports matching moments. Every download appends to `footage/hamilton/sources.json` and regenerates `CREDITS.md`. If `yt-dlp` is not on `PATH`, `sa.py` fetches the official release binary into `~/.cache/source-anything/bin/` and verifies its SHA-256 against `SHA2-256SUMS`; `ffmpeg` is optional, never auto-installed. Installed with `npx`? The scripts are inside the installed skill folder (often `.agents/skills/source-anything/scripts/`) — same commands, different prefix.
 
 ## What's inside
 
@@ -103,6 +104,7 @@ source-anything/
    ```bash
    python3 skills/source-anything/scripts/sa.py research "Apollo 11" --json
    python3 skills/source-anything/scripts/sa.py find "Apollo 11" --research --sources nasa,archive --kind video --download-open 1
+   python3 skills/source-anything/scripts/sa.py find "Apollo 11" --research --download-research 1
    ```
 2. **Lewis Hamilton's best shots, verified and downloaded**
    ```bash
@@ -169,7 +171,7 @@ Run from the repo root as `python3 skills/source-anything/scripts/sa.py COMMAND`
 
 ### `research SUBJECT` — when the directory has no answer
 
-Resolves the entity via Wikipedia/Wikidata (no keys), then probes official sites within strict bounds (robots.txt, home/newsroom/press links, sitemaps, RSS/Atom feeds, up to 3 inspected pages, embedded media, licence links). Optional search providers (SearXNG/Brave/Tavily env) add leads; keyless mode works without them. Flags: `--limit N` (1–50, default 12), `--json`. Details: [research-playbook.md](skills/source-anything/references/research-playbook.md).
+Resolves named entities via Wikipedia/Wikidata (no keys), then probes official sites within strict bounds (robots.txt, home/newsroom/press links, sitemaps, RSS/Atom feeds, up to 3 inspected pages, embedded media, licence links). Event/news and generic/b-roll queries skip entity resolution and official-site probing and return provider leads only; weak or ambiguous Wikipedia matches are rejected rather than forced. Official-domain probing requires Wikidata P856 or a clear entity-name link, blocks archives/news aggregators/labs/unrelated institutions, short-circuits failed/blocked sites and caps sitemaps at 1 MB. Optional search providers (SearXNG/Brave/Tavily env) add leads; keyless mode works without them. Flags: `--limit N` (1–50, default 12), `--json`. Details: [research-playbook.md](skills/source-anything/references/research-playbook.md).
 
 ### `find SUBJECT` — search, verify, optionally research and download
 
@@ -182,11 +184,12 @@ Searches YouTube (yt-dlp flat search) and the keyless open sources (Wikimedia Co
 | `--shots` | off | Use the `generic` pack; a subject ending in *best/top + shots/moments/clips/highlights* is trimmed and treated as a shot search automatically. |
 | `--words TEXT` | — | Extra verification constraints, e.g. `"not soccer, women, 2024"`; not added to the search query. |
 | `--deep` | off | Check chapters and public captions for finalists (metadata/subtitles only) and report matched moments; slower. |
-| `--research` / `--research-limit N` | off / `12` | Add entity resolution + official-site candidates; downloads with `--download N` fall through to research candidates after YouTube/open results. |
+| `--research` / `--research-limit N` | off / `12` | Add entity resolution + official-site candidates. `--download N` still affects only YouTube per-angle downloads; research candidates are leads unless explicitly downloaded. |
+| `--download-research N` | `0` | Download up to N `auto_download` research candidates (confirmed official-site evidence + subject/relevance match); requires `--research`. Default 0 keeps research downloads opt-in. |
 | `--kind` | `all` | Open-source media kind: `video`, `image` or `all`. |
 | `--sources LIST` | `all` | Comma list from `youtube,wikimedia,openverse,archive,nasa`, or `all`. Aliases: `yt`, `commons`, `ia`, `internetarchive`. |
 | `--per-angle N` / `--open-limit N` | `3` / `5` | YouTube candidates per angle / candidates per open source. |
-| `--download N` / `--download-open N` | off | Download up to N top candidates per angle / up to N open-source results. |
+| `--download N` / `--download-open N` | off | Download up to N YouTube candidates per angle / up to N open-source results. Downloads never trigger research media; the split is reported in Markdown and JSON (`download_summary`). |
 | `--max-duration SECONDS` | `1800` | Skip YouTube candidates longer than this when downloading; `0` = no limit. |
 | `--max-height N` / `--max-mb N` | `1080` / `0` | Height cap for yt-dlp / file-size cap in MB across download paths (`0` = unlimited). |
 | `--transcode h264` | off | Re-encode non-H.264/AAC downloads with ffmpeg + ffprobe. |
@@ -218,7 +221,7 @@ Searches YouTube (yt-dlp flat search) and the keyless open sources (Wikimedia Co
 
 ## How it works
 
-- **Research first.** `research.py` resolves the entity via Wikipedia/Wikidata (aliases, official website P856, YouTube channel, social handles), then probes official sites for press/media pages, sitemaps and feeds. It respects robots.txt, caps requests/pages/bytes, reports every failure, and never bypasses blocks. The directory in `sources.md` remains a seed list for sources that are hard to discover automatically.
+- **Research first.** `research.py` resolves named entities via Wikipedia/Wikidata (aliases, official website P856, YouTube channel, social handles), skips entity resolution/site probing for event/news and generic/b-roll requests, requires corroborated matches, then probes official sites for press/media pages, sitemaps and feeds. Fallback domains need an entity-name link in the domain or URL and are blocklisted for archives, news aggregators, government labs and unrelated institutions. It respects robots.txt, caps requests/pages/bytes, short-circuits blocked/TLS-broken/oversized probes, groups repeated probe errors, and never bypasses blocks. Research media is harvested only from subject-relevant pages, keeps page-title/origin evidence, and auto-downloads only with confirmed official evidence plus a relevance match. The directory in `sources.md` remains a seed list for sources that are hard to discover automatically.
 - **Search wide.** `find` queries YouTube, Wikimedia Commons, Openverse, Internet Archive, NASA and (with `--research`) discovered official pages. Open queries support variants, multilingual stopwords, langlink expansion and title-first Archive search; failures are reported, not hidden.
 - **Verify evidence.** `verify.py` parses intent (subject aliases, years/seasons, model numbers, matchups, exclusions, sport code, angle, duration expectations) and scores each candidate with confidence + human-readable signals. Wrong-entity/season/sport/gender mismatches cap confidence at 0.60; candidates are never hidden. `--deep` reads chapters/public captions (metadata/subtitles only) for finalists. No vision model — check frames.
 - **Download reliably.** Static HTML extraction handles Open Graph/Twitter, JSON-LD, `<video>/<source>`, JWPlayer, video.js, Brightcove, lazy attributes and inline configs. `--render` is optional. Direct downloads use pure Python with Range resume/retries; yt-dlp prefers H.264/AAC with ffmpeg and records actual codecs; all paths enforce size caps and clean partials.

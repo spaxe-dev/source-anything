@@ -2621,6 +2621,7 @@ def run_find(
     user_words: Optional[str] = None,
     research_enabled: bool = False,
     research_limit: int = 12,
+    download_research_n: int = 0,
 ) -> dict:
     subject, auto_shots = split_best_shots_subject(subject_arg)
     if auto_shots and not pack and not angles_arg and not shots:
@@ -2634,6 +2635,7 @@ def run_find(
     open_limit = max(1, min(25, int(open_limit)))
     download_n = max(0, min(20, int(download_n)))
     download_open_n = max(0, min(20, int(download_open_n)))
+    download_research_n = max(0, min(20, int(download_research_n or 0)))
     max_duration = max(0, int(max_duration or 0))
     research_limit = max(1, min(50, int(research_limit)))
 
@@ -2760,7 +2762,7 @@ def run_find(
                 }
             )
 
-    if download_n <= 0 and download_open_n <= 0:
+    if download_n <= 0 and download_open_n <= 0 and download_research_n <= 0:
         return payload
 
     if out_dir:
@@ -2862,18 +2864,38 @@ def run_find(
                     }
                 )
 
-    if research_enabled and download_n > 0:
+    def _research_auto_download_candidate(candidate: dict) -> bool:
+        if not isinstance(candidate, dict):
+            return False
+        if not candidate.get("downloadable") or candidate.get("kind") not in ("page", "media", "embed", "stream"):
+            return False
+        if "auto_download" in candidate:
+            return bool(candidate.get("auto_download"))
+        entity = (payload.get("research") or {}).get("entity") or {}
+        allowed, _ = research.assess_auto_download(candidate, entity, subject)
+        return bool(allowed)
+
+    if download_research_n > 0 and not research_enabled:
+        download_errors.append(
+            {"source": "research", "message": "download skipped: --download-research requires --research"}
+        )
+    if research_enabled and download_research_n > 0:
         research_section = payload.get("research") or {}
         research_candidates = [
             cand
             for cand in (research_section.get("candidates") or [])
-            if cand.get("downloadable") and cand.get("kind") in ("page", "media", "embed", "stream")
+            if _research_auto_download_candidate(cand)
         ]
         if not research_candidates:
-            download_errors.append({"source": "research", "message": "no research candidates to download"})
+            download_errors.append(
+                {
+                    "source": "research",
+                    "message": "no auto-download research candidates (leads are listed only; use sa.py download URL for a specific lead)",
+                }
+            )
         obtained = 0
         for candidate in research_candidates:
-            if obtained >= download_n:
+            if obtained >= download_research_n:
                 break
             mode = candidate.get("download_mode") or "auto"
             try:
@@ -2908,6 +2930,7 @@ def run_find(
                     "confidence": candidate.get("confidence"),
                     "reason": candidate.get("reason"),
                     "found_on": candidate.get("found_on"),
+                    "page_title": candidate.get("page_title"),
                     "official": candidate.get("official"),
                 }
                 manifest_entries.append(entry)
@@ -2921,11 +2944,28 @@ def run_find(
                     }
                 )
                 obtained += 1
-                if obtained >= download_n:
+                if obtained >= download_research_n:
                     break
 
+    youtube_files = sum(
+        1 for item in download_log
+        if item.get("angle") != "research" and not str(item.get("angle") or "").startswith("open:")
+    )
+    open_files = sum(1 for item in download_log if str(item.get("angle") or "").startswith("open:"))
+    research_files = sum(1 for item in download_log if item.get("angle") == "research")
     payload["downloads"] = download_log
     payload["download_errors"] = download_errors
+    payload["download_summary"] = {
+        "youtube": youtube_files,
+        "open": open_files,
+        "research": research_files,
+        "total": len(download_log),
+        "requested": {
+            "youtube_per_angle": download_n,
+            "open": download_open_n,
+            "research": download_research_n,
+        },
+    }
     if manifest_entries:
         try:
             manifest_path, credits_path = write_manifest(target_dir, manifest_entries)
@@ -3327,6 +3367,21 @@ def render_find_markdown(payload: dict) -> str:
                 lines.append(f"   {item.get('page_url')}")
             lines.append("")
     downloads = payload.get("downloads") or []
+    download_summary = payload.get("download_summary") or {}
+    if download_summary:
+        requested = download_summary.get("requested") or {}
+        split_bits = [
+            f"YouTube {int(download_summary.get('youtube') or 0)}",
+            f"open {int(download_summary.get('open') or 0)}",
+            f"research {int(download_summary.get('research') or 0)}",
+        ]
+        lines.append(
+            f"Download split: {' · '.join(split_bits)} (total {int(download_summary.get('total') or 0)}; "
+            f"requested: --download {int(requested.get('youtube_per_angle') or 0)} per angle, "
+            f"--download-open {int(requested.get('open') or 0)}, "
+            f"--download-research {int(requested.get('research') or 0)})"
+        )
+        lines.append("")
     if downloads:
         lines.append(f"### Downloaded ({len(downloads)}) → {payload.get('out_dir')}")
         lines.append("")
@@ -3380,6 +3435,7 @@ def cmd_find(args: argparse.Namespace) -> int:
             user_words=getattr(args, "words", None),
             research_enabled=bool(getattr(args, "research", False)),
             research_limit=getattr(args, "research_limit", 12),
+            download_research_n=getattr(args, "download_research", 0),
         )
     except ValueError as exc:
         eprint(f"[sa] {exc}")
@@ -3527,7 +3583,8 @@ def build_parser() -> argparse.ArgumentParser:
         "  sa.py find \"cricket world cup final\" --pack cricket --download 1 --download-open 2\n"
         "  sa.py research \"Lewis Hamilton\" --limit 12\n"
         "  sa.py find \"Apollo 11\" --research\n"
-        "  sa.py find \"Apollo 11\" --research --download 2 --out footage/apollo11\n"
+        "  sa.py find \"Apollo 11\" --research --download 2\n"
+        "  sa.py find \"Apollo 11\" --research --download-research 1 --out footage/apollo11\n"
         "  sa.py inspect https://example.com/article\n"
         "  sa.py inspect https://example.com/js-player --render\n"
         "  sa.py download https://www.youtube.com/watch?v=ID --section 00:04:25-00:04:43\n"
@@ -3564,6 +3621,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_find.add_argument("--open-limit", type=int, default=5, metavar="N", help="candidates returned per open source (default: 5)")
     p_find.add_argument("--download", type=int, default=0, metavar="N", help="download up to N YouTube candidates per shot angle")
     p_find.add_argument("--download-open", type=int, default=0, metavar="N", help="download up to N open-source results")
+    p_find.add_argument("--download-research", type=int, default=0, metavar="N", help="download up to N automatic research candidates (requires --research; default 0: leads are never auto-downloaded)")
     p_find.add_argument("--max-duration", type=int, default=1800, metavar="SECONDS", help="skip YouTube candidates longer than this when downloading; 0 = no limit (default: 1800)")
     p_find.add_argument("--out", help="output directory (default for downloads: footage/<subject>)")
     p_find.add_argument("--max-height", type=int, default=1080, metavar="P", help="max video height for yt-dlp downloads (default: 1080)")

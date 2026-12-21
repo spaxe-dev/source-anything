@@ -349,7 +349,8 @@ def fake_research_payload(subject="Apollo 11", with_errors=False):
         "entity": {
             "subject": subject, "name": subject, "description": "First crewed Moon landing",
             "resolved": True, "official_website": "https://official.demo.example/",
-            "official_domains": ["demo.example"],
+            "official_domains": ["demo.example"], "query_type": "entity",
+            "resolution": {"status": "resolved", "method": "exact_title", "confidence": 0.95, "reason": "test fixture", "checks": {}},
         },
         "sources": [
             {"type": "official_website", "url": "https://official.demo.example/", "title": subject,
@@ -364,25 +365,45 @@ def fake_research_payload(subject="Apollo 11", with_errors=False):
         }],
         "candidates": [
             {
-                "kind": "page", "category": "press_kit", "title": "Press Kit",
+                "kind": "page", "category": "press_kit", "title": "Apollo 11 Press Kit",
                 "url": "https://official.demo.example/press-kit", "confidence": 0.90, "score": 5.3,
                 "reason": "homepage link: matched press kit", "found_on": "https://official.demo.example/",
                 "source_type": "official_site", "official": True, "downloadable": True,
                 "download_mode": "embedded", "media_kind": None, "license_url": None, "note": None,
+                "site_source": "wikidata_p856", "page_title": "Apollo 11 Official Site",
+                "auto_download": True, "role": "download_candidate", "auto_download_reason": None,
+                "relevance": {"relevant": True, "matched_tokens": ["apollo"], "basis": "fixture"},
             },
             {
-                "kind": "page", "category": "media", "title": "Broken page",
+                "kind": "page", "category": "media", "title": "Apollo 11 Broken page",
                 "url": "https://official.demo.example/broken", "confidence": 0.88, "score": 4.0,
                 "reason": "homepage link: matched media", "found_on": "https://official.demo.example/",
                 "source_type": "official_site", "official": True, "downloadable": True,
                 "download_mode": "embedded", "media_kind": None, "license_url": None, "note": None,
+                "site_source": "wikidata_p856", "page_title": "Apollo 11 Official Site",
+                "auto_download": True, "role": "download_candidate", "auto_download_reason": None,
+                "relevance": {"relevant": True, "matched_tokens": ["apollo"], "basis": "fixture"},
             },
             {
-                "kind": "media", "category": "video", "title": "B-roll",
+                "kind": "media", "category": "video", "title": "Apollo 11 B-roll",
                 "url": "https://official.demo.example/media/b-roll.mp4", "confidence": 0.86, "score": 4.9,
                 "reason": "homepage link: matched b roll", "found_on": "https://official.demo.example/",
                 "source_type": "official_site", "official": True, "downloadable": True,
                 "download_mode": "auto", "media_kind": "video", "license_url": None, "note": None,
+                "site_source": "wikidata_p856", "page_title": "Apollo 11 Official Site",
+                "auto_download": True, "role": "download_candidate", "auto_download_reason": None,
+                "relevance": {"relevant": True, "matched_tokens": ["apollo"], "basis": "fixture"},
+            },
+            {
+                "kind": "media", "category": "video", "title": "Unrelated Dragonfly rotorcraft",
+                "url": "https://official.demo.example/media/dragonfly.mp4", "confidence": 0.85, "score": 4.5,
+                "reason": "homepage embed", "found_on": "https://official.demo.example/",
+                "source_type": "homepage_embed", "official": True, "downloadable": True,
+                "download_mode": "auto", "media_kind": "video", "license_url": None, "note": None,
+                "site_source": "wikidata_p856", "page_title": "Apollo 11 Official Site",
+                "auto_download": False, "role": "lead",
+                "auto_download_reason": "subject/relevance match failed",
+                "relevance": {"relevant": False, "matched_tokens": [], "basis": "fixture"},
             },
             {
                 "kind": "document", "category": "document", "title": "Press kit PDF",
@@ -390,6 +411,10 @@ def fake_research_payload(subject="Apollo 11", with_errors=False):
                 "reason": "homepage link: matched press kit", "found_on": "https://official.demo.example/",
                 "source_type": "official_site", "official": True, "downloadable": False,
                 "download_mode": None, "media_kind": "document", "license_url": None, "note": "document",
+                "site_source": "wikidata_p856", "page_title": "Apollo 11 Official Site",
+                "auto_download": False, "role": "lead",
+                "auto_download_reason": "candidate is not downloadable",
+                "relevance": {"relevant": True, "matched_tokens": ["apollo"], "basis": "fixture"},
             },
             {
                 "kind": "embed", "category": "video", "title": "YouTube channel (demoofficial)",
@@ -398,7 +423,21 @@ def fake_research_payload(subject="Apollo 11", with_errors=False):
                 "found_on": "https://official.demo.example/", "source_type": "official_site",
                 "official": True, "downloadable": False, "download_mode": None, "media_kind": "video",
                 "license_url": None, "note": "YouTube channel/profile link",
+                "site_source": "wikidata_p856", "page_title": "Apollo 11 Official Site",
+                "auto_download": False, "role": "lead",
+                "auto_download_reason": "candidate is not downloadable",
+                "relevance": {"relevant": True, "matched_tokens": ["apollo"], "basis": "fixture"},
             },
+        ],
+        "download_candidates": [
+            "https://official.demo.example/press-kit",
+            "https://official.demo.example/broken",
+            "https://official.demo.example/media/b-roll.mp4",
+        ],
+        "leads": [
+            "https://official.demo.example/media/dragonfly.mp4",
+            "https://official.demo.example/press-kit.pdf",
+            "https://www.youtube.com/@demoofficial",
         ],
         "provider": {"name": None, "enabled": False, "query": subject, "results_count": 0, "error": None, "note": "none"},
         "errors": [],
@@ -1388,6 +1427,451 @@ class ResearchEndToEndTests(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------
+# Regression tests: query intent, relevance gating, official-domain trust,
+# probe short-circuiting and entity profile normalization
+# --------------------------------------------------------------------------
+
+class ResearchCorrectnessRegressionTests(unittest.TestCase):
+    def _run(self, subject, web, **kwargs):
+        kwargs.setdefault("env", {"SOURCE_ANYTHING_SEARCH_PROVIDER": "none"})
+        with mock.patch.object(research, "_http_request", web):
+            return research.research(subject, **kwargs)
+
+    def test_event_news_and_generic_queries_skip_wikipedia_and_probing(self):
+        wiki_search = wiki_search_payload([{"title": "Hapoel Tel Aviv F.C."}])
+        wiki_page = wiki_page_payload(
+            "Hapoel Tel Aviv F.C.", "Q206585", "Association football club in Israel",
+            "Hapoel Tel Aviv F.C. is an Israeli football club.",
+        )
+        wd = wikidata_payload("Q206585", "Hapoel Tel Aviv F.C.", websites=["https://www.htafc.co.il/"])
+        for subject, expected_type in (
+            ("Tel Aviv protests December 2026", "event"),
+            ("France cost-of-living protests December 2026", "event"),
+            ("rainy city street at night b-roll", "generic"),
+        ):
+            with self.subTest(subject=subject):
+                web = FakeWeb([
+                    (is_wiki_page, make_response("", wiki_page)),
+                    (is_wiki_search, make_response("", wiki_search)),
+                    (is_wikidata, make_response("", wd)),
+                ])
+                payload = self._run(subject, web)
+                self.assertEqual(payload["entity"]["query_type"], expected_type)
+                self.assertFalse(payload["entity"]["resolved"])
+                self.assertIsNone(payload["entity"]["wikipedia"])
+                self.assertEqual(payload["entity"]["alternatives"], [])
+                self.assertEqual(payload["entity"]["resolution"]["status"], "skipped")
+                self.assertEqual(payload["sites"], [])
+                self.assertEqual(payload["candidates"], [])
+                self.assertEqual(payload["download_candidates"], [])
+                self.assertEqual(web.calls, [])  # no Wikipedia/Wikidata request at all
+                self.assertTrue(any(err["source"] == "entity" for err in payload["errors"]))
+
+    def test_event_query_provider_leads_are_not_auto_download_candidates(self):
+        searx = {"results": [
+            {"title": "Tel Aviv protests coverage", "url": "https://news.example.org/tel-aviv-protests", "content": "Report"},
+        ]}
+        web = FakeWeb([
+            ("https://searx.example.org/search*", make_response("https://searx.example.org/search", searx, "application/json")),
+        ])
+        with mock.patch.object(research, "_http_request", web):
+            payload = research.research(
+                "Tel Aviv protests December 2026", env={"SOURCE_ANYTHING_SEARXNG_URL": "https://searx.example.org"}
+            )
+        self.assertEqual(payload["sites"], [])
+        self.assertEqual(len(payload["candidates"]), 1)
+        cand = payload["candidates"][0]
+        self.assertFalse(cand["official"])
+        self.assertFalse(cand["auto_download"])
+        self.assertEqual(cand["role"], "lead")
+        self.assertIn("leads only", cand["auto_download_reason"] or "")
+        self.assertEqual(payload["download_candidates"], [])
+        self.assertEqual(payload["leads"], ["https://news.example.org/tel-aviv-protests"])
+        self.assertFalse(any("wikipedia.org" in url or "wikidata.org" in url for url in web.urls()))
+
+    def test_weak_wikipedia_search_match_is_rejected_not_forced(self):
+        subject = "Springfield Armory historic site"
+        search = wiki_search_payload([
+            {"title": "Springfield, Illinois"},
+            {"title": "List of songs about Springfield"},
+        ])
+        springfield = wiki_page_payload(
+            "Springfield, Illinois", "Q1", "Capital city of Illinois",
+            "Springfield is the capital city of Illinois.",
+        )
+        list_page = wiki_page_payload(
+            "List of songs about Springfield", "Q2", "Song list", "A list of songs.",
+        )
+
+        def page_handler(url, method="GET", data=None, headers=None):
+            title = research.urllib.parse.parse_qs(research.urllib.parse.urlsplit(url).query).get("titles", [""])[0]
+            if title == subject:
+                return make_response(url, wiki_page_payload(subject, missing=True))
+            if title == "List of songs about Springfield":
+                return make_response(url, list_page)
+            if title == "Springfield, Illinois":
+                return make_response(url, springfield)
+            return make_response(url, wiki_page_payload(title or subject, missing=True))
+
+        web = FakeWeb([
+            (is_wiki_page, page_handler),
+            (is_wiki_search, make_response("", search)),
+            (is_wikidata, make_response("", wikidata_payload("Q1", "Springfield, Illinois"))),
+        ])
+        errors = []
+        entity, sources, sites = research.resolve_entity(subject, research.Fetcher(transport=web), errors=errors)
+        self.assertFalse(entity["resolved"])
+        self.assertIsNone(entity["wikipedia"])
+        self.assertEqual(sources, [])
+        self.assertEqual(sites, [])
+        self.assertEqual(entity["resolution"]["status"], "unresolved")
+        self.assertIn("weak", entity["resolution"]["reason"])
+        titles = [item["title"] for item in entity["alternatives"]]
+        self.assertIn("Springfield, Illinois", titles)
+        self.assertFalse(any(is_wikidata(call["url"]) for call in web.calls))
+        self.assertTrue(any(err["source"] == "entity" for err in errors))
+
+    def test_ambiguous_wikipedia_search_match_is_flagged_not_resolved(self):
+        disambig = wiki_page_payload("Mercury", "Q308", disambiguation=True)
+        planet = wiki_page_payload("Mercury (planet)", "Q308", "Planet", "Mercury is the smallest planet.")
+        element = wiki_page_payload("Mercury (element)", "Q925", "Chemical element", "Mercury is a chemical element.")
+        search = wiki_search_payload([{"title": "Mercury (planet)"}, {"title": "Mercury (element)"}])
+
+        def page_handler(url, method="GET", data=None, headers=None):
+            title = research.urllib.parse.parse_qs(research.urllib.parse.urlsplit(url).query).get("titles", [""])[0]
+            if title == "Mercury":
+                return make_response(url, disambig)
+            if title == "Mercury (element)":
+                return make_response(url, element)
+            return make_response(url, planet)
+
+        web = FakeWeb([
+            (is_wiki_page, page_handler),
+            (is_wiki_search, make_response("", search)),
+            (is_wikidata, make_response("", wikidata_payload("Q308", "Mercury"))),
+        ])
+        errors = []
+        entity, _, sites = research.resolve_entity("Mercury", research.Fetcher(transport=web), errors=errors)
+        self.assertFalse(entity["resolved"])
+        self.assertEqual(entity["resolution"]["status"], "ambiguous")
+        self.assertIn("ambiguous", entity["resolution"]["reason"])
+        self.assertEqual(sites, [])
+        self.assertFalse(any(is_wikidata(call["url"]) for call in web.calls))
+        self.assertTrue(any("ambiguous" in err["message"] for err in errors))
+
+    def test_disambiguation_only_search_returns_leads_not_entity(self):
+        disambig = wiki_page_payload("Mercury", "Q308", disambiguation=True)
+        search = wiki_search_payload([{"title": "Mercury (disambiguation)"}])
+
+        def page_handler(url, method="GET", data=None, headers=None):
+            title = research.urllib.parse.parse_qs(research.urllib.parse.urlsplit(url).query).get("titles", [""])[0]
+            if title == "Mercury":
+                return make_response(url, disambig)
+            return make_response(url, wiki_page_payload(title, disambiguation=True))
+
+        web = FakeWeb([(is_wiki_page, page_handler), (is_wiki_search, make_response("", search))])
+        errors = []
+        entity, sources, sites = research.resolve_entity("Mercury", research.Fetcher(transport=web), errors=errors)
+        self.assertFalse(entity["resolved"])
+        self.assertEqual(entity["resolution"]["status"], "unresolved")
+        self.assertIn("disambiguation", entity["resolution"]["reason"])
+        self.assertEqual(entity["alternatives"][0]["title"], "Mercury (disambiguation)")
+        self.assertEqual(sources, [])
+        self.assertEqual(sites, [])
+
+    def test_type_qualifier_mismatch_is_rejected(self):
+        subject = "Dune film"
+        search = wiki_search_payload([{"title": "Dune Film"}])
+        novel = wiki_page_payload(
+            "Dune Film", "Q1939", "1965 science fiction novel",
+            "Dune is a 1965 novel by Frank Herbert.",
+        )
+
+        def page_handler(url, method="GET", data=None, headers=None):
+            title = research.urllib.parse.parse_qs(research.urllib.parse.urlsplit(url).query).get("titles", [""])[0]
+            if title == subject:
+                return make_response(url, wiki_page_payload(subject, missing=True))
+            return make_response(url, novel)
+
+        web = FakeWeb([
+            (is_wiki_page, page_handler),
+            (is_wiki_search, make_response("", search)),
+            (is_wikidata, make_response("", wikidata_payload("Q1939", "Dune film"))),
+        ])
+        entity, _, sites = research.resolve_entity(subject, research.Fetcher(transport=web))
+        self.assertFalse(entity["resolved"])
+        self.assertIn("type", entity["resolution"]["reason"])
+        self.assertEqual(sites, [])
+        self.assertFalse(any(is_wikidata(call["url"]) for call in web.calls))
+
+    def test_fallback_homepage_og_video_without_subject_match_is_not_harvested(self):
+        site = "https://www.nasa.gov"
+        wiki = wiki_page_payload(
+            "Apollo 11", "Q43653", "First crewed Moon landing", "Apollo 11 was a spaceflight.",
+            extlinks=[site + "/mission_pages/apollo/1", site + "/mission_pages/apollo/2"],
+        )
+        wd = wikidata_payload("Q43653", "Apollo 11", "first Moon landing", websites=[])
+        home = (
+            "<html><head><title>NASA</title>"
+            "<meta property=\"og:video\" content=\"https://cdn.nasa.gov/dragonfly-landscape.mp4\">"
+            "</head><body><a href=\"/news/\">News</a><a href=\"/media/\">Media</a></body></html>"
+        )
+        web = FakeWeb([
+            (is_wiki_page, make_response("", wiki)),
+            (is_wikidata, make_response("", wd)),
+            (site + "/robots.txt", make_response(site + "/robots.txt", "User-agent: *\nAllow: /\n", "text/plain")),
+            (site + "/", make_response(site + "/", home, "text/html")),
+        ])
+        payload = self._run("Apollo 11", web)
+        self.assertEqual(len(payload["sites"]), 1)
+        self.assertIn("not subject-relevant", payload["sites"][0]["short_circuit"])
+        self.assertEqual(payload["candidates"], [])
+        self.assertEqual(payload["download_candidates"], [])
+        self.assertFalse(any("dragonfly" in call["url"] for call in web.calls))
+        self.assertNotIn("dragonfly", json.dumps(payload))
+        self.assertFalse(any("/news/" in call["url"] for call in web.calls))
+
+    def test_official_homepage_video_requires_relevance_and_only_relevant_pages_are_inspected(self):
+        site = "https://www.nasa.gov"
+        wiki = wiki_page_payload("Apollo 11", "Q43653", "First crewed Moon landing", "Apollo 11 was a spaceflight.")
+        wd = wikidata_payload("Q43653", "Apollo 11", "first Moon landing", websites=[site + "/"])
+        home = (
+            "<html><head><title>NASA</title>"
+            "<meta property=\"og:video\" content=\"https://cdn.nasa.gov/dragonfly.mp4\">"
+            "</head><body><a href=\"/apollo-11/media\">Apollo 11 media</a></body></html>"
+        )
+        media_page = (
+            "<html><head><title>Apollo 11 Media</title></head>"
+            "<body><video controls><source src=\"/apollo-11/clip.mp4\" type=\"video/mp4\"></video></body></html>"
+        )
+        web = FakeWeb([
+            (is_wiki_page, make_response("", wiki)),
+            (is_wikidata, make_response("", wd)),
+            (site + "/robots.txt", make_response(site + "/robots.txt", "User-agent: *\nAllow: /\n", "text/plain")),
+            (site + "/", make_response(site + "/", home, "text/html")),
+            (site + "/apollo-11/media", make_response(site + "/apollo-11/media", media_page, "text/html")),
+        ])
+        payload = self._run("Apollo 11", web, limit=20)
+        urls = {c["url"]: c for c in payload["candidates"]}
+        self.assertNotIn("https://cdn.nasa.gov/dragonfly.mp4", urls)
+        self.assertEqual(payload["sites"][0]["skipped_embedded"], 1)
+        clip = urls[site + "/apollo-11/clip.mp4"]
+        self.assertTrue(clip["auto_download"])
+        self.assertEqual(clip["role"], "download_candidate")
+        self.assertEqual(clip["page_title"], "Apollo 11 Media")
+        self.assertEqual(clip["page_origin"], site)
+        self.assertEqual(clip["found_on"], site + "/apollo-11/media")
+        self.assertIn(clip["url"], payload["download_candidates"])
+        page = urls[site + "/apollo-11/media"]
+        self.assertTrue(page["auto_download"])
+
+    def test_relevant_official_homepage_embed_keeps_origin_evidence_and_auto_downloads(self):
+        site = "https://official.demo.example"
+        wiki = wiki_page_payload("Apollo 11", "Q43653", "First crewed Moon landing", "Apollo 11 was a spaceflight.")
+        wd = wikidata_payload("Q43653", "Apollo 11", "first Moon landing", websites=[site + "/"])
+        home = (
+            "<html><head><title>Apollo 11 Official Site</title>"
+            "<meta property=\"og:video\" content=\"/media/apollo-hero.mp4\">"
+            "</head><body></body></html>"
+        )
+        web = FakeWeb([
+            (is_wiki_page, make_response("", wiki)),
+            (is_wikidata, make_response("", wd)),
+            (site + "/robots.txt", make_response(site + "/robots.txt", "User-agent: *\nAllow: /\n", "text/plain")),
+            (site + "/", make_response(site + "/", home, "text/html")),
+        ])
+        payload = self._run("Apollo 11", web)
+        hero = next(c for c in payload["candidates"] if c["url"] == site + "/media/apollo-hero.mp4")
+        self.assertEqual(hero["source_type"], "homepage_embed")
+        self.assertEqual(hero["page_title"], "Apollo 11 Official Site")
+        self.assertEqual(hero["page_origin"], site)
+        self.assertTrue(hero["auto_download"])
+        self.assertIn(hero["url"], payload["download_candidates"])
+
+    def test_unrelated_media_on_official_site_is_lead_not_auto_download(self):
+        site = "https://studio.example"
+        wiki = wiki_page_payload("Apollo 11", "Q43653", "First crewed Moon landing", "Apollo 11 was a spaceflight.")
+        wd = wikidata_payload("Q43653", "Apollo 11", "first Moon landing", websites=[site + "/"])
+        home = (
+            "<html><head><title>Studio</title></head><body>"
+            "<a href=\"/media/dragonfly.mp4\">Dragonfly rotorcraft</a>"
+            "<a href=\"/media/apollo-11-broll.mp4\">Apollo 11 b-roll</a>"
+            "</body></html>"
+        )
+        web = FakeWeb([
+            (is_wiki_page, make_response("", wiki)),
+            (is_wikidata, make_response("", wd)),
+            (site + "/robots.txt", make_response(site + "/robots.txt", "User-agent: *\nAllow: /\n", "text/plain")),
+            (site + "/", make_response(site + "/", home, "text/html")),
+        ])
+        payload = self._run("Apollo 11", web)
+        by_url = {c["url"]: c for c in payload["candidates"]}
+        dragonfly = by_url[site + "/media/dragonfly.mp4"]
+        self.assertTrue(dragonfly["official"])
+        self.assertFalse(dragonfly["auto_download"])
+        self.assertEqual(dragonfly["role"], "lead")
+        self.assertIn("relevance", dragonfly["auto_download_reason"])
+        self.assertIn(dragonfly["url"], payload["leads"])
+        self.assertNotIn(dragonfly["url"], payload["download_candidates"])
+        broll = by_url[site + "/media/apollo-11-broll.mp4"]
+        self.assertTrue(broll["auto_download"])
+        self.assertEqual(broll["role"], "download_candidate")
+
+    def test_extlinks_fallback_blocks_noise_and_requires_clear_entity_link(self):
+        blocked_cases = [
+            ("Kerch", ["https://megalodon.jp/2022-1217-0000-00/example"] * 12),
+            ("France", ["https://www.nih.gov/", "https://pubmed.ncbi.nlm.nih.gov/", "https://www.nlm.nih.gov/"] * 4),
+            ("generic b-roll", ["https://www.niehs.nih.gov/a", "https://www.niehs.nih.gov/b"] * 4),
+            ("humanoid robots", ["https://www.media.mit.edu/a", "https://www.media.mit.edu/b"] * 4),
+            ("Generic Topic", [f"https://randomblog.example/item-{i}" for i in range(8)]),
+        ]
+        for subject, links in blocked_cases:
+            with self.subTest(subject=subject):
+                self.assertEqual(research._candidate_domains_from_extlinks(links, subject), [])
+        by_domain = research._candidate_domains_from_extlinks(
+            ["https://www.dunemovie.net/about", "https://www.dunemovie.net/press"], "Dune"
+        )
+        self.assertEqual(by_domain[0]["domain"], "dunemovie.net")
+        by_path = research._candidate_domains_from_extlinks(
+            ["https://www.nasa.gov/mission_pages/apollo/a", "https://www.nasa.gov/mission_pages/apollo/b"], "Apollo 11"
+        )
+        self.assertEqual(by_path[0]["domain"], "nasa.gov")
+
+    def test_blocklisted_extlinks_do_not_produce_probable_official_site(self):
+        wiki = wiki_page_payload(
+            "Kerch", "Q159", "City in Crimea", "Kerch is a city.",
+            extlinks=["https://megalodon.jp/2022-1217-0000-00/example"] * 6,
+        )
+        wd = wikidata_payload("Q159", "Kerch", "city in Crimea", websites=[])
+        web = FakeWeb([(is_wiki_page, make_response("", wiki)), (is_wikidata, make_response("", wd))])
+        entity, sources, sites = research.resolve_entity("Kerch", research.Fetcher(transport=web), errors=[])
+        self.assertTrue(entity["resolved"])
+        self.assertEqual(entity["candidate_domains"], [])
+        self.assertEqual(sites, [])
+        self.assertFalse(any(source["type"] == "probable_official_website" for source in sources))
+
+    def test_robots_403_short_circuits_site_with_single_error(self):
+        web = FakeWeb(demo_site_routes(**{SITE + "/robots.txt": http_error(403)}) + demo_api_routes())
+        payload = self._run("Demo Person", web)
+        self.assertEqual(payload["candidates"], [])
+        site = payload["sites"][0]
+        self.assertIn("403", site["error"])
+        self.assertIn("not bypassed", site["error"])
+        self.assertNotIn(SITE + "/", web.urls())
+        self.assertNotIn(SITE, web.urls())
+        robot_errors = [e for e in payload["errors"] if e["source"].startswith("research:robots")]
+        self.assertEqual(len(robot_errors), 1)
+        self.assertEqual([e for e in payload["errors"] if e["source"].startswith("research:site")], [])
+
+    def test_expired_tls_certificate_is_reported_cleanly_without_bypass(self):
+        tls = research.FetchError(
+            "network error (https://official.demo.example/robots.txt): "
+            "[SSL: CERTIFICATE_VERIFY_FAILED] certificate has expired (_ssl.c:1000)"
+        )
+        web = FakeWeb(demo_site_routes(**{SITE + "/robots.txt": tls}) + demo_api_routes())
+        payload = self._run("Demo Person", web)
+        site = payload["sites"][0]
+        self.assertIn("TLS certificate", site["error"])
+        self.assertIn("not bypassed", site["error"])
+        errors = [e for e in payload["errors"] if e["source"].startswith("research:robots")]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("TLS certificate", errors[0]["message"])
+        self.assertNotIn(SITE + "/", web.urls())
+        self.assertEqual(payload["candidates"], [])
+
+    def test_oversized_sitemap_is_capped_and_stops_probe_work(self):
+        home = "<html><head><title>Demo Official Site</title></head><body></body></html>"
+        oversized = research.FetchError(
+            "response is larger than 1000000 bytes (https://official.demo.example/sitemap.xml)"
+        )
+        routes = demo_api_routes() + [
+            (SITE + "/robots.txt", make_response(SITE + "/robots.txt", "User-agent: *\nAllow: /\n", "text/plain")),
+            (SITE + "/", make_response(SITE + "/", home, "text/html")),
+            (SITE + "/sitemap.xml", oversized),
+        ]
+        web = FakeWeb(routes)
+        payload = self._run("Demo Person", web, inspect_pages=0)
+        sitemap_errors = [e for e in payload["errors"] if e["source"].startswith("research:sitemap")]
+        self.assertEqual(len(sitemap_errors), 1)
+        self.assertIn("larger than", sitemap_errors[0]["message"])
+        self.assertIn("error", payload["sites"][0]["sitemaps"][0])
+        self.assertIn(SITE + "/sitemap.xml", web.urls())
+        self.assertNotIn(SITE + "/sitemap_index.xml", web.urls())
+        self.assertNotIn(SITE + "/wp-sitemap.xml", web.urls())
+
+    def test_oversized_sitemap_body_is_capped_even_if_transport_does_not_raise(self):
+        home = "<html><head><title>Demo Official Site</title></head><body></body></html>"
+        robots = "User-agent: *\nAllow: /\nSitemap: https://official.demo.example/sitemap.xml\n"
+        huge = "<urlset>" + ("<url><loc>https://official.demo.example/news/x</loc></url>" * 20) + "</urlset>"
+        routes = demo_api_routes() + [
+            (SITE + "/robots.txt", make_response(SITE + "/robots.txt", robots, "text/plain")),
+            (SITE + "/", make_response(SITE + "/", home, "text/html")),
+            (SITE + "/sitemap.xml", make_response(SITE + "/sitemap.xml", huge, "application/xml")),
+        ]
+        web = FakeWeb(routes)
+        with mock.patch.object(research, "SITEMAP_MAX_BYTES", 100):
+            payload = self._run("Demo Person", web, inspect_pages=0)
+        sitemap_errors = [e for e in payload["errors"] if e["source"].startswith("research:sitemap")]
+        self.assertEqual(len(sitemap_errors), 1)
+        self.assertIn("larger than 100 bytes", sitemap_errors[0]["message"])
+        self.assertNotIn(SITE + "/sitemap_index.xml", web.urls())
+
+    def test_empty_sitemap_document_is_not_noise(self):
+        home = "<html><head><title>Demo Official Site</title></head><body></body></html>"
+        robots = "User-agent: *\nAllow: /\nSitemap: https://official.demo.example/sitemap.xml\n"
+        routes = demo_api_routes() + [
+            (SITE + "/robots.txt", make_response(SITE + "/robots.txt", robots, "text/plain")),
+            (SITE + "/", make_response(SITE + "/", home, "text/html")),
+            (SITE + "/sitemap.xml", make_response(SITE + "/sitemap.xml", "", "application/xml")),
+            (SITE + "/feed", make_response(SITE + "/feed", "", "application/rss+xml")),
+        ]
+        web = FakeWeb(routes)
+        payload = self._run("Demo Person", web, inspect_pages=0)
+        self.assertEqual([e for e in payload["errors"] if e["source"].startswith("research:sitemap")], [])
+        sm = payload["sites"][0]["sitemaps"][0]
+        self.assertEqual(sm["type"], "urlset")
+        self.assertEqual(sm["urls"], 0)
+        self.assertIsNone(sm["error"])
+
+    def test_repeated_probe_errors_are_grouped(self):
+        web = FakeWeb(
+            demo_site_routes(**{
+                SITE + "/press-kit": http_error(403),
+                SITE + "/media/photos": http_error(403),
+            }) + demo_api_routes()
+        )
+        payload = self._run("Demo Person", web, inspect_pages=3)
+        inspect_errors = [e for e in payload["errors"] if e["source"] == "research:inspect:demo.example"]
+        self.assertEqual(len(inspect_errors), 1)
+        self.assertIn("403", inspect_errors[0]["message"])
+        self.assertIn("+1 more similar probe error", inspect_errors[0]["message"])
+        self.assertEqual(inspect_errors[0]["count"], 2)
+        self.assertIn(SITE + "/news/", [page["url"] for page in payload["sites"][0]["pages_inspected"]])
+
+    def test_youtube_profile_from_site_populates_entity_youtube(self):
+        wd = wikidata_payload(
+            "Q1", "Demo Person", "Fictional demo entity", websites=[SITE + "/"],
+            youtube=[], x=None, instagram=None, facebook=None, tiktok=None,
+        )
+        home = DEMO_HOME_HTML.replace(
+            "</main>",
+            '<a href="https://www.linkedin.com/company/democo">LinkedIn</a></main>',
+        )
+        web = FakeWeb(demo_site_routes(**{SITE + "/": make_response(SITE + "/", home, "text/html")}) + demo_api_routes(wikidata=wd))
+        payload = self._run("Demo Person", web)
+        youtube = payload["entity"]["youtube"]
+        self.assertEqual(youtube["url"], "https://www.youtube.com/@demoofficial")
+        self.assertEqual(youtube["handle"], "@demoofficial")
+        self.assertIn("youtube", [source["type"] for source in payload["sources"]])
+        self.assertTrue(any(
+            source["type"] == "youtube" and source["url"] == "https://www.youtube.com/@demoofficial"
+            for source in payload["sources"]
+        ))
+        social = {(item["platform"], item["handle"]) for item in payload["entity"]["social"]}
+        self.assertIn(("linkedin", "company/democo"), social)
+
+
+# --------------------------------------------------------------------------
 # Optional search provider
 # --------------------------------------------------------------------------
 
@@ -1632,7 +2116,7 @@ class FindResearchTests(unittest.TestCase):
         mocked.assert_called_once_with("Apollo 11", limit=7)
         downloader.assert_not_called()
         self.assertEqual(payload["research"]["entity"]["name"], "Apollo 11")
-        self.assertEqual(len(payload["research"]["candidates"]), 5)
+        self.assertEqual(len(payload["research"]["candidates"]), 6)
         self.assertIn({"source": "research:wikidata", "message": "lookup timed out"}, payload["errors"])
         # Existing search results are still present and unchanged.
         self.assertEqual(payload["open"]["results"][0]["title"], "Apollo 11 launch.jpg")
@@ -1640,10 +2124,10 @@ class FindResearchTests(unittest.TestCase):
         self.assertNotIn("out_dir", payload)
 
         markdown = sa.render_find_markdown(payload)
-        self.assertIn("**5** research candidates", markdown)
+        self.assertIn("**6** research candidates", markdown)
         self.assertIn("### Research — Apollo 11", markdown)
         self.assertIn("#### Official sources (2)", markdown)
-        self.assertIn("#### Page & media candidates (5)", markdown)
+        self.assertIn("#### Page & media candidates (6)", markdown)
         self.assertIn("Apollo 11 launch.jpg", markdown)
         self.assertIn("research:wikidata: lookup timed out", markdown)
         # The research error appears once (Notes and errors), not duplicated inside the research section.
@@ -1700,7 +2184,7 @@ class FindResearchTests(unittest.TestCase):
             ), mock.patch.object(sa, "download_any", side_effect=fake_download_any):
                 payload = sa.run_find(
                     "Apollo 11", sources=["wikimedia"], allow_install=False,
-                    research_enabled=True, download_n=2, out_dir=str(out_dir),
+                    research_enabled=True, download_research_n=2, out_dir=str(out_dir),
                 )
             # press-kit (embedded, ok), broken (embedded, fails), b-roll (auto, ok) -> stops at 2.
             self.assertEqual([call["url"] for call in calls], [
@@ -1715,10 +2199,12 @@ class FindResearchTests(unittest.TestCase):
             self.assertEqual(calls[0]["kwargs"]["allow_install"], False)
             self.assertEqual(len(payload["downloads"]), 2)
             self.assertEqual([d["angle"] for d in payload["downloads"]], ["research", "research"])
-            # Existing find behaviour still reports that YouTube was excluded from --sources.
             self.assertEqual(
-                [item for item in payload["download_errors"] if item["source"] == "youtube"],
-                [{"source": "youtube", "message": "download skipped: YouTube is not in --sources"}],
+                payload["download_summary"],
+                {
+                    "youtube": 0, "open": 0, "research": 2, "total": 2,
+                    "requested": {"youtube_per_angle": 0, "open": 0, "research": 2},
+                },
             )
             research_errors = [item for item in payload["download_errors"] if item["source"] == "research"]
             self.assertEqual(len(research_errors), 1)
@@ -1751,17 +2237,22 @@ class FindResearchTests(unittest.TestCase):
 
     def test_find_research_download_with_no_downloadable_candidates(self):
         fake = fake_research_payload()
-        fake["candidates"] = [c for c in fake["candidates"] if not c["downloadable"]]
+        fake["candidates"] = [c for c in fake["candidates"] if not c.get("auto_download")]
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
             sa.scout, "scout", return_value=dict(OPEN_RESULT)
         ), mock.patch.object(sa.research, "research", return_value=fake), mock.patch.object(sa, "download_any") as downloader:
             payload = sa.run_find(
                 "Apollo 11", sources=["wikimedia"], allow_install=False,
-                research_enabled=True, download_n=2, out_dir=str(Path(tmp) / "out"),
+                research_enabled=True, download_research_n=2, out_dir=str(Path(tmp) / "out"),
             )
         downloader.assert_not_called()
         self.assertEqual(payload["downloads"], [])
-        self.assertIn({"source": "research", "message": "no research candidates to download"}, payload["download_errors"])
+        self.assertEqual(payload["download_summary"]["research"], 0)
+        self.assertEqual(payload["download_summary"]["requested"]["research"], 2)
+        self.assertTrue(any(
+            item["source"] == "research" and "no auto-download research candidates" in item["message"]
+            for item in payload["download_errors"]
+        ))
 
     def test_find_research_download_skips_when_download_flag_is_absent(self):
         fake = fake_research_payload()
@@ -1774,12 +2265,86 @@ class FindResearchTests(unittest.TestCase):
         self.assertEqual(payload["download_errors"], [])
         self.assertNotIn("out_dir", payload)
 
+    def test_download_n_does_not_trigger_research_downloads(self):
+        fake = fake_research_payload()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            sa.scout, "scout", return_value=dict(OPEN_RESULT)
+        ), mock.patch.object(sa.research, "research", return_value=fake), mock.patch.object(
+            sa, "download_any"
+        ) as downloader:
+            payload = sa.run_find(
+                "Apollo 11", sources=["wikimedia"], allow_install=False,
+                research_enabled=True, download_n=1, out_dir=str(Path(tmp) / "out"),
+            )
+        downloader.assert_not_called()
+        self.assertEqual(payload["downloads"], [])
+        self.assertEqual(payload["download_summary"]["research"], 0)
+        self.assertEqual(payload["download_summary"]["youtube"], 0)
+        self.assertEqual(
+            [item for item in payload["download_errors"] if item["source"] == "youtube"],
+            [{"source": "youtube", "message": "download skipped: YouTube is not in --sources"}],
+        )
+        self.assertFalse(any(item["source"] == "research" for item in payload["download_errors"]))
+        self.assertIn("Download split:", sa.render_find_markdown(payload))
+
+    def test_download_research_requires_research_flag(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            sa.scout, "scout", return_value=dict(OPEN_RESULT)
+        ), mock.patch.object(sa, "download_any") as downloader:
+            payload = sa.run_find(
+                "Apollo 11", sources=["wikimedia"], allow_install=False,
+                download_research_n=1, out_dir=str(Path(tmp) / "out"),
+            )
+        downloader.assert_not_called()
+        self.assertEqual(payload["downloads"], [])
+        self.assertIn(
+            {"source": "research", "message": "download skipped: --download-research requires --research"},
+            payload["download_errors"],
+        )
+        self.assertEqual(payload["download_summary"]["research"], 0)
+        self.assertEqual(payload["download_summary"]["requested"]["research"], 1)
+
+    def test_research_download_selection_ignores_leads_even_in_legacy_payloads(self):
+        fake = fake_research_payload()
+        for cand in fake["candidates"]:
+            cand.pop("auto_download", None)
+        # Even without the explicit field, an unrelated title/URL is not auto-downloaded.
+        legacy_unrelated = {
+            "kind": "media", "category": "video", "title": "Dragonfly rotorcraft",
+            "url": "https://official.demo.example/media/dragonfly.mp4", "confidence": 0.85, "score": 4.5,
+            "reason": "embedded media on homepage (og:video)", "found_on": "https://official.demo.example/",
+            "source_type": "homepage_embed", "official": True, "downloadable": True,
+            "download_mode": "auto", "media_kind": "video", "license_url": None, "note": None,
+            "site_source": "wikidata_p856", "page_title": "NASA",
+        }
+        fake["candidates"] = [legacy_unrelated]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            sa.scout, "scout", return_value=dict(OPEN_RESULT)
+        ), mock.patch.object(sa.research, "research", return_value=fake), mock.patch.object(
+            sa, "download_any"
+        ) as downloader:
+            payload = sa.run_find(
+                "Apollo 11", sources=["wikimedia"], allow_install=False,
+                research_enabled=True, download_research_n=1, out_dir=str(Path(tmp) / "out"),
+            )
+        downloader.assert_not_called()
+        self.assertTrue(any(
+            item["source"] == "research" and "no auto-download research candidates" in item["message"]
+            for item in payload["download_errors"]
+        ))
+
     def test_find_research_with_cli_parser_and_cmd_find(self):
         parser = sa.build_parser()
-        args = parser.parse_args(["find", "Apollo 11", "--research", "--download", "2", "--research-limit", "5", "--json"])
+        args = parser.parse_args([
+            "find", "Apollo 11", "--research", "--download", "2", "--download-research", "1",
+            "--research-limit", "5", "--json",
+        ])
         self.assertTrue(args.research)
         self.assertEqual(args.download, 2)
+        self.assertEqual(args.download_research, 1)
         self.assertEqual(args.research_limit, 5)
+        defaults = parser.parse_args(["find", "Apollo 11", "--research"])
+        self.assertEqual(defaults.download_research, 0)
         args.sources = ["wikimedia"]
         minimal = {
             "subject": "Apollo 11", "pack": None, "sources": ["wikimedia"], "youtube_searched": False,
@@ -1793,6 +2358,7 @@ class FindResearchTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(mocked.call_args.kwargs["research_enabled"], True)
         self.assertEqual(mocked.call_args.kwargs["research_limit"], 5)
+        self.assertEqual(mocked.call_args.kwargs["download_research_n"], 1)
         self.assertEqual(json.loads(stdout.getvalue())["research"]["subject"], "Apollo 11")
 
     def test_render_find_markdown_research_only_payload(self):
@@ -1802,7 +2368,7 @@ class FindResearchTests(unittest.TestCase):
             "research": fake_research_payload(), "errors": [], "downloads": [], "download_errors": [],
         }
         text = sa.render_find_markdown(payload)
-        self.assertIn("Found **5** research candidates.", text)
+        self.assertIn("Found **6** research candidates.", text)
         self.assertIn("### Research — Apollo 11", text)
         self.assertNotIn("Open sources", text)
 
@@ -1858,8 +2424,16 @@ class LocalServerIntegrationTests(unittest.TestCase):
             sa.scout, "scout", return_value={"query": self.base, "kind": "all", "results": [], "errors": []}
         ):
             out_dir = Path(tmp) / "out"
-            payload = sa.run_find(
+            # --download N alone must not trigger research downloads when YouTube is not selected.
+            no_research = sa.run_find(
                 self.base + "/", sources=["wikimedia"], research_enabled=True, download_n=1,
+                out_dir=str(out_dir), allow_install=False, timeout=30,
+            )
+            self.assertEqual(no_research["downloads"], [])
+            self.assertEqual(no_research["download_summary"]["research"], 0)
+            self.assertFalse(out_dir.exists())
+            payload = sa.run_find(
+                self.base + "/", sources=["wikimedia"], research_enabled=True, download_research_n=1,
                 out_dir=str(out_dir), allow_install=False, timeout=30,
             )
             research = payload["research"]
@@ -1880,6 +2454,9 @@ class LocalServerIntegrationTests(unittest.TestCase):
             self.assertEqual(cands[self.base + "/press-kit"]["confidence"], 0.90)
 
             self.assertEqual(len(payload["downloads"]), 1)
+            self.assertEqual(payload["download_summary"]["research"], 1)
+            self.assertEqual(payload["download_summary"]["youtube"], 0)
+            self.assertEqual(payload["download_summary"]["requested"]["research"], 1)
             downloaded = payload["downloads"][0]
             self.assertEqual(downloaded["angle"], "research")
             self.assertEqual(downloaded["entry"]["research"]["kind"], "media")

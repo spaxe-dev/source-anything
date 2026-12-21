@@ -58,12 +58,13 @@ Run lanes 1, 2 and 4 in parallel (`find --research` does this for you). Fall to 
 
 ## 3. Research, search and verify
 
-**Research first when the subject is not in the directory.** `sa.py research` resolves the entity via Wikipedia/Wikidata (aliases, official website, YouTube channel, social handles), then probes official sites: robots.txt, homepage links, sitemaps, RSS/Atom feeds, newsroom/press/media pages and embedded media. Optional search providers (SearXNG, Brave, Tavily via env; see `references/research-playbook.md`) add leads; keyless mode works without them.
+**Research first when the subject is not in the directory.** `sa.py research` resolves named entities via Wikipedia/Wikidata (aliases, official website, YouTube channel, social handles), then probes official sites: robots.txt, homepage links, sitemaps, RSS/Atom feeds, newsroom/press/media pages and embedded media. Event/news and generic/b-roll requests are not resolved to bare Wikipedia entities and skip site probing; weak/ambiguous matches are rejected, and provider results remain leads. Candidates carry `auto_download`, `role` (`download_candidate`/`lead`), `relevance` and preserved page-title/origin evidence. Optional search providers (SearXNG, Brave, Tavily via env; see `references/research-playbook.md`) add leads; keyless mode works without them.
 
 ```bash
 python3 scripts/sa.py research "Lewis Hamilton" --limit 12
 python3 scripts/sa.py research "Apollo 11" --json
 python3 scripts/sa.py find "Apollo 11" --research --research-limit 12 --download 1
+python3 scripts/sa.py find "Apollo 11" --research --download-research 1
 ```
 
 **One-pass finder (`sa.py find`).** Searches YouTube (yt-dlp flat search, no key) and open sources in parallel, optionally adds research candidates, verifies and ranks results, and removes cross-angle duplicates:
@@ -78,8 +79,8 @@ python3 scripts/sa.py doctor
 
 - `--pack NAME`: `generic`, `motorsport`, `cricket`, `football`, `american-football`, `rugby`, `basketball`; `--angles "a,b,c"` overrides; `--shots` uses `generic`. A subject ending in `best`/`top` + `shots`/`moments`/`clips`/`highlights` is trimmed and treated as a shot search automatically.
 - `--deep` inspects chapters and public captions for finalists (metadata/subtitles only) and reports matched moments; `--words TEXT` adds verification constraints without changing the search query. See `references/verification.md`.
-- `--research` adds entity resolution and official-site candidates; `--download N` falls through research candidates after YouTube/open downloads. `--download N` pulls up to N YouTube candidates per angle; `--download-open N` pulls top open-source results.
-- Other flags: `--kind video|image|all` (default `all`), `--sources youtube,wikimedia,openverse,archive,nasa` or `all`, `--per-angle N` (3), `--open-limit N` (5), `--research-limit N` (12), `--max-duration SECONDS` (1800 for `find`; 0 = no limit), `--max-height N` (1080), `--max-mb N` (0 = unlimited), `--transcode h264` (optional, off), `--out DIR`, `--no-install`, `--json`.
+- `--research` adds entity resolution and official-site candidates as leads (`auto_download` must also be true for automatic fetching). `--download N` pulls up to N YouTube candidates per angle only; `--download-open N` pulls top open-source results; `--download-research N` (default 0, requires `--research`) downloads up to N `auto_download` research candidates. The download split is reported in Markdown and JSON (`download_summary`).
+- Other flags: `--kind video|image|all` (default `all`), `--sources youtube,wikimedia,openverse,archive,nasa` or `all`, `--per-angle N` (3), `--open-limit N` (5), `--research-limit N` (12), `--download-research N` (0), `--max-duration SECONDS` (1800 for `find`; 0 = no limit), `--max-height N` (1080), `--max-mb N` (0 = unlimited), `--transcode h264` (optional, off), `--out DIR`, `--no-install`, `--json`.
 
 | Pack | Shot angles |
 |---|---|
@@ -189,6 +190,6 @@ Before hand-off add what the tool cannot know: `shot`, `beat`, `attribution`, `c
      --download 2 --max-height 1080 --max-duration 1200 --out footage/lewis-hamilton
    ```
 
-   This searches YouTube + open sources + research candidates, scores each with confidence/signals, inspects chapters/captions for finalists, groups results by shot angle, downloads up to 2 YouTube candidates per angle (plus research candidates if available), skips over-long ones, and writes `footage/lewis-hamilton/sources.json` + `CREDITS.md`.
+   This searches YouTube + open sources + research candidates, scores each with confidence/signals, inspects chapters/captions for finalists, groups results by shot angle, downloads up to 2 YouTube candidates per angle (research candidates are leads unless you add `--download-research N` for confirmed-official, subject-relevant `auto_download` candidates), skips over-long ones, and writes `footage/lewis-hamilton/sources.json` + `CREDITS.md`.
 5. Inspect a JS-only official page if needed: `python3 scripts/sa.py inspect "PAGE_URL" --render --json`, then `sa.py download "PAGE_URL" --render --out footage/lewis-hamilton`. Without Playwright/Obscura installed, `--render` fails cleanly with install guidance; static extraction still works.
 6. Review candidates: confidence is heuristic (check frames, sponsor/kit/year, watermarks). Fill in `shot`, `beat`, `changes`; confirm `editor_ready` and codecs. Licence entries show formula/team uploads as platform/© signals (flagged C), while CC/public-domain items carry normalized IDs, scope and confidence. The user makes the final licensing call.
