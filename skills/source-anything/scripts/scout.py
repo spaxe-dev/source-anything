@@ -127,7 +127,7 @@ def interleave(groups: list[list[dict]], limit: int) -> list[dict]:
 # Wikimedia Commons
 # --------------------------------------------------------------------------
 
-def _wikimedia(kind: str, query: str, limit: int, timeout: int) -> list[dict]:
+def _wikimedia(kind: str, query: str, limit: int, timeout: int, retries: int = 1) -> list[dict]:
     filetype = "video" if kind == "video" else "bitmap"
     params = {
         "action": "query",
@@ -145,18 +145,19 @@ def _wikimedia(kind: str, query: str, limit: int, timeout: int) -> list[dict]:
     url = "https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(params)
 
     payload: dict = {}
-    for attempt in range(3):
-        payload = get_json(url, timeout=timeout)
+    attempts = 3 if retries > 0 else 1
+    for attempt in range(attempts):
+        payload = get_json(url, timeout=timeout, retries=retries)
         error = payload.get("error") or {}
         if not error:
             break
         code = str(error.get("code", ""))
-        if ("busy" in code or "rate" in code or code == "maxlag") and attempt < 2:
+        if ("busy" in code or "rate" in code or code == "maxlag") and attempt < attempts - 1:
             time.sleep(1.5 * (attempt + 1))
             continue
         raise RuntimeError(f"Wikimedia API error: {code or 'unknown'}")
     else:
-        raise RuntimeError("Wikimedia search stayed busy after 3 attempts")
+        raise RuntimeError("Wikimedia search stayed busy after repeated attempts")
 
     pages = (payload.get("query") or {}).get("pages") or []
     if isinstance(pages, dict):  # formatversion=1 fallback
@@ -199,10 +200,22 @@ def _wikimedia(kind: str, query: str, limit: int, timeout: int) -> list[dict]:
     return items
 
 
-def search_wikimedia(query: str, kind: str, limit: int, timeout: int) -> list[dict]:
+def search_wikimedia(query: str, kind: str, limit: int, timeout: int, retries: int = 1) -> list[dict]:
     kinds = ["video", "image"] if kind == "all" else [kind]
-    groups = [_wikimedia(each, query, limit, timeout) for each in kinds]
-    return groups[0] if len(groups) == 1 else interleave(groups, limit)
+    if len(kinds) == 1:
+        return _wikimedia(kinds[0], query, limit, timeout, retries)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(_wikimedia, each, query, limit, timeout, retries) for each in kinds]
+        groups, errors = [], []
+        for future in futures:
+            try:
+                groups.append(future.result())
+            except Exception as exc:  # noqa: BLE001
+                groups.append([])
+                errors.append(exc)
+    if errors and not any(groups):
+        raise errors[0]
+    return interleave(groups, limit)
 
 
 # --------------------------------------------------------------------------
@@ -221,12 +234,12 @@ def _openverse_licence(item: dict) -> str:
     return (code.upper() or "unknown — check the source page") + (f" {version}" if version else "")
 
 
-def search_openverse(query: str, kind: str, limit: int, timeout: int) -> list[dict]:
+def search_openverse(query: str, kind: str, limit: int, timeout: int, retries: int = 1) -> list[dict]:
     if kind == "video":
         return []  # Openverse has no video endpoint
     params = {"q": query, "page_size": str(limit)}
     url = "https://api.openverse.org/v1/images/?" + urllib.parse.urlencode(params)
-    payload = get_json(url, timeout=timeout)
+    payload = get_json(url, timeout=timeout, retries=retries)
     items: list[dict] = []
     for row in (payload.get("results") or [])[:limit]:
         items.append(
@@ -271,7 +284,7 @@ def _archive_query(query: str, media: str) -> str:
     return f"(title:({plain}) OR subject:({plain})) AND mediatype:({media})"
 
 
-def _archive(media: str, query: str, limit: int, timeout: int) -> list[dict]:
+def _archive(media: str, query: str, limit: int, timeout: int, retries: int = 1) -> list[dict]:
     fields = ["identifier", "title", "creator", "licenseurl", "rights", "downloads", "date"]
     params = [
         ("q", _archive_query(query, media)),
@@ -280,7 +293,7 @@ def _archive(media: str, query: str, limit: int, timeout: int) -> list[dict]:
         ("output", "json"),
     ] + [("fl[]", field) for field in fields]
     url = "https://archive.org/advancedsearch.php?" + urllib.parse.urlencode(params)
-    payload = get_json(url, timeout=timeout)
+    payload = get_json(url, timeout=timeout, retries=retries)
     docs = ((payload.get("response") or {}).get("docs")) or []
 
     items: list[dict] = []
@@ -313,20 +326,39 @@ def _archive(media: str, query: str, limit: int, timeout: int) -> list[dict]:
     return items
 
 
-def search_archive(query: str, kind: str, limit: int, timeout: int) -> list[dict]:
+def search_archive(query: str, kind: str, limit: int, timeout: int, retries: int = 1) -> list[dict]:
     kinds = ["video", "image"] if kind == "all" else [kind]
-    groups = [
-        _archive("movies" if each == "video" else "image", query, limit, timeout)
-        for each in kinds
-    ]
-    return groups[0] if len(groups) == 1 else interleave(groups, limit)
+    if len(kinds) == 1:
+        return _archive("movies" if kinds[0] == "video" else "image", query, limit, timeout, retries)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(
+                _archive,
+                "movies" if each == "video" else "image",
+                query,
+                limit,
+                timeout,
+                retries,
+            )
+            for each in kinds
+        ]
+        groups, errors = [], []
+        for future in futures:
+            try:
+                groups.append(future.result())
+            except Exception as exc:  # noqa: BLE001
+                groups.append([])
+                errors.append(exc)
+    if errors and not any(groups):
+        raise errors[0]
+    return interleave(groups, limit)
 
 
 # --------------------------------------------------------------------------
 # NASA Image and Video Library
 # --------------------------------------------------------------------------
 
-def search_nasa(query: str, kind: str, limit: int, timeout: int) -> list[dict]:
+def search_nasa(query: str, kind: str, limit: int, timeout: int, retries: int = 1) -> list[dict]:
     params = {
         "q": query,
         "page_size": str(min(limit * 2, 100) if kind == "all" else limit),
@@ -334,7 +366,7 @@ def search_nasa(query: str, kind: str, limit: int, timeout: int) -> list[dict]:
     if kind in ("video", "image"):
         params["media_type"] = kind
     url = "https://images-api.nasa.gov/search?" + urllib.parse.urlencode(params)
-    payload = get_json(url, timeout=timeout)
+    payload = get_json(url, timeout=timeout, retries=retries)
     raw_items = ((payload.get("collection") or {}).get("items")) or []
 
     items: list[dict] = []
@@ -387,11 +419,11 @@ RUNNERS = {
 }
 
 
-def scout(query: str, kind: str, sources: list[str], limit: int, timeout: int) -> dict:
+def scout(query: str, kind: str, sources: list[str], limit: int, timeout: int, retries: int = 1) -> dict:
     futures = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(sources)) as pool:
         for source in sources:
-            futures[source] = pool.submit(RUNNERS[source], query, kind, limit, timeout)
+            futures[source] = pool.submit(RUNNERS[source], query, kind, limit, timeout, retries)
 
     results: list[dict] = []
     errors: list[dict] = []

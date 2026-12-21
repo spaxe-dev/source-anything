@@ -1,13 +1,17 @@
 # Sports playbooks
 
-Sports footage is the most tightly owned footage on the internet. Leagues, teams, tournaments and broadcasters claim match action, highlights, onboards, radio, interviews and often press-conference B-roll. **Treat every clip as clearance-required unless a licence says otherwise.** An official upload proves the clip exists and tells you who owns it; it is not a reuse licence.
+Sports footage is the most tightly owned footage on the internet. Leagues, teams, tournaments and broadcasters claim match action, highlights, onboards, radio, interviews and often press-conference B-roll. **Treat every clip as flagged clearance-required (tier C) unless a licence says otherwise.** An official upload proves the clip exists and tells you who owns it; it is not a reuse licence.
+
+Those are licence signals, not a block: `sa.py find` and `sa.py download` fetch candidates and record the signals, and the user makes the final call (see [DISCLAIMER.md](../DISCLAIMER.md)).
 
 Every sport uses the same four layers:
 
-1. **Official / rights-holder** — best quality and the fastest way to find the exact moment. Use for discovery, linking/embedding, and as the starting point for a licence.
+1. **Official / rights-holder** — best quality and the fastest way to find the exact moment. Use for finding and downloading candidates, linking/embedding, and as the starting point for a licence.
 2. **Open / archive** — Wikimedia Commons, Internet Archive, national archives. Good for history, lower-tier and amateur sport, and occasional CC-licensed uploads; thin for recent top-flight action.
 3. **Community / reference** — subreddits, fan channels, stats sites. Fastest for "does this moment exist?" Trace every clip back to the original rights holder.
-4. **Licensed** — league/broadcaster/team media office or a sports wire (see the bottom of this file). The right route for ads, brand films, broadcast and anything needing certainty.
+4. **Licensed** — league/broadcaster/team media office or a sports wire (see the bottom of this file). The route to offer when the user needs a cleared copy for ads, brand films, broadcast or anything needing certainty.
+
+For one-pass searching and downloading, run `python3 skills/source-anything/scripts/sa.py find "<subject>" --pack <sport> --download N` (add `--download-open N` for open archives, `--out DIR` to choose the folder). Available packs: `motorsport`, `cricket`, `football`, `american-football`, `rugby`, `basketball`; see `search-playbooks.md` for the shot angles and flags.
 
 Handles below are official YouTube channels verified on 2026-12-21 unless marked otherwise. Always confirm from the official site, since handles change.
 
@@ -40,6 +44,8 @@ Handles below are official YouTube channels verified on 2026-12-21 unless marked
 - `<driver> onboard pole lap <track> <year>`, `<driver> team radio <race> <year>`
 - `<team> car launch <year>`, `<team> factory tour`, `<race> podium celebration`
 
+`sa.py find` pack: `--pack motorsport` (onboard, overtakes, pole lap, podium celebration, helmet, race start, interview, title win).
+
 **Watch for:** F1.com and YouTube clips are region-blocked in some countries; F1 TV is paid; sponsor boards, broadcast graphics and team radio overlays are part of the frame. Official race highlights are edited packages, not clean isolated action.
 
 ---
@@ -70,6 +76,8 @@ Handles below are official YouTube channels verified on 2026-12-21 unless marked
 - `<team> vs <team> <format> highlights <year>`, `<series> <year> final highlights`
 - `<player> batting highlights`, `<player> bowling spell`, `<player> century <opponent>`
 - `Women's <event> <year> final highlights`, `IPL <year> final highlights`, `<team> press conference`
+
+`sa.py find` pack: `--pack cricket` (batting, bowling, wicket, six, century celebration, crowd, interview, training).
 
 **Watch for:** rights are split by territory, format and broadcaster; the host board's channel, the visiting board's channel and the broadcaster may each post different clips. Highlights are geo-blocked in many markets.
 
@@ -106,6 +114,8 @@ If the user says "football, not soccer", this is the code they mean. Search with
 - `<club> <player> unveiling`, `<player> interview <club>`, `<team> training <date>`
 - `<stadium> atmosphere`, `<player> skills`
 
+`sa.py find` pack: `--pack football` (goals, skills, celebration, crowd, interview, training, press conference).
+
 **Watch for:** goal clips are claimed within minutes; fan uploads disappear fast. League highlights packages are official but broadcaster-licensed. The Premier League archive is represented by IMG Replay; clubs and leagues have their own licensing desks.
 
 ---
@@ -137,6 +147,8 @@ Use this section when "football" means the US game or the context is NFL, colleg
 - `<team> vs <team> highlights <week> <year>`, `Super Bowl <number> highlights`
 - `NFL top 10 <topic>`, `NFL mic'd up <year>`, `<player> highlights`
 - `CFB <team> highlights <year>`, `NFL draft <player> college highlights`
+
+`sa.py find` pack: `--pack american-football` (touchdowns, catches, celebration, interview, draft highlights, mic'd up).
 
 **Watch for:** the NFL and college conferences enforce clip rights tightly; "mic'd up" and top-10 segments are produced features, not clean game B-roll.
 
@@ -175,6 +187,8 @@ Rugby union and rugby league are different sports with different rights holders.
 - `Rugby World Cup <year> final highlights`, `State of Origin <year> highlights`
 - `<player> big hits`, `<player> try`, `Premiership <team> highlights`
 
+`sa.py find` pack: `--pack rugby` (tries, big hits, celebration, interview, scrum, crowd).
+
 **Watch for:** Six Nations, World Cup and State of Origin clips are heavily claimed. Do not label league footage as union or vice versa; competition branding differs by hemisphere.
 
 ---
@@ -206,6 +220,8 @@ Rugby union and rugby league are different sports with different rights holders.
 - `<player> highlights <date>`, `<player> career high`, `<team> vs <team> highlights`
 - `<player> top 10 plays`, `NBA draft <year> highlights`, `<player> college highlights`
 - `EuroLeague <team> highlights`, `FIBA <event> <year> highlights`, `WNBA <player> highlights`, `March Madness <year> highlights`
+
+`sa.py find` pack: `--pack basketball` (dunks, three pointers, celebration, crossover, interview, crowd).
 
 **Watch for:** NBA highlight rights are aggressively enforced; college rights sit with schools, conferences and broadcasters; international rights sit with FIBA and the host broadcaster. WNBA and women's college clips are easier to find on official channels than in open libraries.
 
@@ -245,6 +261,6 @@ Use these when the use is commercial, broadcast, sponsored or otherwise needs ce
 - **IMG Replay** (`imgreplay.com`) — large sports archive; represents the Premier League, ATP Media, World Rugby, The Open, DP World Tour, UFC, Bundesliga and others.
 - **[Stats Perform](https://www.statsperform.com/products/sports-news-video/)** — highlights, press conferences and training footage for media and broadcasters.
 
-Research datasets such as SportsMOT, Sports2 or SVHighlights are built for computer-vision research. Their licences are not editorial or commercial footage licences; do not treat them as stock.
+Research datasets such as SportsMOT, Sports2 or SVHighlights are built for computer-vision research. Their licences are not editorial or commercial footage licences; they are research datasets, not stock.
 
-Back to `sources.md` for general sources, or `rights.md` for how to classify and record what you find.
+Back to `sources.md` for general sources, or `rights.md` for licence signals and provenance records.

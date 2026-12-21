@@ -1,0 +1,1832 @@
+#!/usr/bin/env python3
+# Copyright 2026 Source Anything contributors
+# SPDX-License-Identifier: Apache-2.0
+"""sa.py - proactive find, inspect and download toolkit for Source Anything.
+
+Self-contained (Python 3.9+ standard library, no browser automation):
+
+  find      Search YouTube + keyless open archives, grouped by shot angles.
+            Optionally download the best candidates and write provenance.
+  download  Download direct media, yt-dlp-supported sites, or media embedded
+            in a web page (Open Graph, JSON-LD, <video>, player configs, iframes).
+  inspect   Show embedded/direct media candidates on a page without downloading.
+  doctor    Check Python, yt-dlp and ffmpeg availability.
+
+yt-dlp is the only external program used for sites that need it. If it is not
+installed, sa.py can fetch the official release binary into the user cache.
+ffmpeg is optional; it enables merged 1080p downloads and --section clipping.
+
+Source Anything is a sourcing tool only. It grants no licence to any footage.
+The user is responsible for determining and obtaining any permissions and for
+complying with copyright, platform terms and all applicable law.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import unicodedata
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import embed  # noqa: E402  (local module next to this script)
+import scout  # noqa: E402
+
+VERSION = "0.2.0"
+OPEN_SOURCES = ("wikimedia", "openverse", "archive", "nasa")
+ALL_FIND_SOURCES = ("youtube",) + OPEN_SOURCES
+SOURCE_ALIASES = {
+    "commons": "wikimedia",
+    "ia": "archive",
+    "internetarchive": "archive",
+    "yt": "youtube",
+}
+PACKS: dict[str, list[str]] = {
+    "generic": [
+        "highlights",
+        "best moments",
+        "skills",
+        "celebration",
+        "interview",
+        "behind the scenes",
+        "slow motion",
+        "iconic moments",
+    ],
+    "motorsport": [
+        "onboard",
+        "overtakes",
+        "pole lap",
+        "podium celebration",
+        "helmet",
+        "race start",
+        "interview",
+        "title win",
+    ],
+    "cricket": [
+        "batting",
+        "bowling",
+        "wicket",
+        "six",
+        "century celebration",
+        "crowd",
+        "interview",
+        "training",
+    ],
+    "football": [
+        "goals",
+        "skills",
+        "celebration",
+        "crowd",
+        "interview",
+        "training",
+        "press conference",
+    ],
+    "american-football": [
+        "touchdowns",
+        "catches",
+        "celebration",
+        "interview",
+        "draft highlights",
+        "mic'd up",
+    ],
+    "rugby": ["tries", "big hits", "celebration", "interview", "scrum", "crowd"],
+    "basketball": [
+        "dunks",
+        "three pointers",
+        "celebration",
+        "crossover",
+        "interview",
+        "crowd",
+    ],
+}
+RIGHTS_NOTE = (
+    "Licence signal recorded only; Source Anything grants no licence. The user is "
+    "responsible for verifying rights, obtaining any needed permissions, and "
+    "complying with applicable terms and law."
+)
+NO_LICENSE = "Not detected — verify on source page; user responsible for clearance"
+DETECTED_LICENSE = "Licence link detected on page — verify and follow its terms"
+GENERIC_UA = os.environ.get("SOURCE_ANYTHING_UA", f"source-anything/{VERSION} (open-source sourcing tool)")
+MEDIA_UA = os.environ.get(
+    "SOURCE_ANYTHING_WEB_UA",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+)
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".tif", ".tiff", ".svg")
+DIRECT_DOWNLOAD_EXTS = embed.DIRECT_EXTS + IMAGE_EXTS
+CONTENT_TYPE_EXT = {
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+    "video/quicktime": ".mov",
+    "video/x-m4v": ".m4v",
+    "video/ogg": ".ogv",
+    "application/ogg": ".ogv",
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/svg+xml": ".svg",
+    "image/tiff": ".tif",
+    "application/vnd.apple.mpegurl": ".m3u8",
+    "application/x-mpegurl": ".m3u8",
+    "application/dash+xml": ".mpd",
+}
+PACK_SUFFIX_RE = re.compile(
+    r"^(.*?)(?:'s|’s)?\s+(?:best|top)\s+(?:shots|moments|clips|highlights)$",
+    re.IGNORECASE,
+)
+
+
+# --------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------
+
+def eprint(*args: Any) -> None:
+    print(*args, file=sys.stderr, flush=True)
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def slugify(text: str, max_len: int = 60) -> str:
+    normalized = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode("ascii")
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", normalized.lower()).strip("-")
+    slug = re.sub(r"-{2,}", "-", slug)
+    return slug[:max_len].strip("-") or "media"
+
+
+def human_duration(seconds: Any) -> str:
+    try:
+        total = int(round(float(seconds)))
+    except (TypeError, ValueError):
+        return "?"
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def human_count(value: Any) -> str:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return "?"
+    if number >= 1_000_000_000:
+        return f"{number / 1_000_000_000:.1f}B"
+    if number >= 1_000_000:
+        return f"{number / 1_000_000:.1f}M"
+    if number >= 1_000:
+        return f"{number / 1_000:.1f}K"
+    return str(number)
+
+
+def print_json(payload: Any) -> None:
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def _one_line(text: Any, max_len: int = 0) -> str:
+    value = re.sub(r"\s+", " ", str(text or "")).strip()
+    if max_len and len(value) > max_len:
+        value = value[: max_len - 1].rstrip() + "…"
+    return value
+
+
+# --------------------------------------------------------------------------
+# yt-dlp provisioning and ffmpeg detection
+# --------------------------------------------------------------------------
+
+def cache_root() -> Path:
+    override = os.environ.get("SOURCE_ANYTHING_CACHE")
+    if override:
+        return Path(override).expanduser()
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".cache"
+    return base / "source-anything"
+
+
+def _ytdlp_executable_name() -> str:
+    if os.name == "nt":
+        return "yt-dlp.exe"
+    if sys.platform == "darwin":
+        return "yt-dlp_macos"
+    return "yt-dlp"
+
+
+def _cached_ytdlp_path() -> Path:
+    return cache_root() / "bin" / _ytdlp_executable_name()
+
+
+def _env_disables_install() -> bool:
+    return os.environ.get("SOURCE_ANYTHING_NO_INSTALL", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def install_ytdlp() -> Optional[str]:
+    """Download the official yt-dlp release binary into the user cache."""
+    exe_name = _ytdlp_executable_name()
+    dest = _cached_ytdlp_path()
+    url = f"https://github.com/yt-dlp/yt-dlp/releases/latest/download/{exe_name}"
+    eprint(f"[sa] yt-dlp not found; downloading the official release ({exe_name}) to {dest} ...")
+    tmp = dest.with_name(dest.name + ".part")
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        request = urllib.request.Request(url, headers={"User-Agent": GENERIC_UA})
+        with urllib.request.urlopen(request, timeout=180) as response, open(tmp, "wb") as handle:
+            shutil.copyfileobj(response, handle)
+        try:
+            tmp.chmod(0o755)
+        except OSError:
+            pass
+        check = subprocess.run([str(tmp), "--version"], capture_output=True, text=True, timeout=30)
+        if check.returncode != 0:
+            raise RuntimeError((check.stderr or "version check failed").strip()[:200])
+        tmp.replace(dest)
+        eprint(f"[sa] installed yt-dlp {check.stdout.strip()} at {dest}")
+        return str(dest)
+    except Exception as exc:  # noqa: BLE001
+        eprint(f"[sa] could not install yt-dlp: {exc}")
+        eprint("[sa] install yt-dlp manually, set YT_DLP=/path/to/yt-dlp, or pass --no-install to disable this.")
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return None
+
+
+def find_ytdlp(allow_install: bool = True) -> Optional[str]:
+    """Locate yt-dlp (YT_DLP env, PATH, cache) and optionally install it."""
+    override = os.environ.get("YT_DLP") or os.environ.get("SOURCE_ANYTHING_YTDLP")
+    if override:
+        candidate = Path(override).expanduser()
+        if candidate.exists() and os.access(str(candidate), os.X_OK):
+            return str(candidate)
+        resolved = shutil.which(override)
+        if resolved:
+            return resolved
+        eprint(f"[sa] YT_DLP/YTDLP is set to {override!r} but no executable was found there; ignoring it.")
+    on_path = shutil.which("yt-dlp")
+    if on_path:
+        return on_path
+    cached = _cached_ytdlp_path()
+    if cached.exists() and os.access(str(cached), os.X_OK):
+        return str(cached)
+    if not allow_install or _env_disables_install():
+        return None
+    return install_ytdlp()
+
+
+def ytdlp_version(ytdlp: Optional[str]) -> Optional[str]:
+    if not ytdlp:
+        return None
+    try:
+        result = subprocess.run([ytdlp, "--version"], capture_output=True, text=True, timeout=20)
+    except Exception:  # noqa: BLE001
+        return None
+    return result.stdout.strip() or None
+
+
+def find_ffmpeg() -> Optional[str]:
+    return shutil.which("ffmpeg")
+
+
+def _probe_duration(path: Any) -> Optional[float]:
+    """Read a downloaded file's real duration with ffprobe when available."""
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return None
+    try:
+        proc = subprocess.run(
+            [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        value = float((proc.stdout or "").strip())
+        return round(value, 3) if value > 0 else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+# --------------------------------------------------------------------------
+# YouTube discovery via yt-dlp (metadata only)
+# --------------------------------------------------------------------------
+
+def yt_search(ytdlp: str, query: str, fetch_n: int, timeout: int = 90) -> list[dict]:
+    command = [
+        ytdlp,
+        "--flat-playlist",
+        "--dump-json",
+        "--no-warnings",
+        f"ytsearch{fetch_n}:{query}",
+    ]
+    try:
+        proc = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"YouTube search timed out after {timeout}s")
+    entries: list[dict] = []
+    seen: set[str] = set()
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        video_id = data.get("id")
+        url = data.get("webpage_url") or data.get("url")
+        if not url and video_id:
+            url = f"https://www.youtube.com/watch?v={video_id}"
+        if not url:
+            continue
+        key = str(video_id or url)
+        if key in seen:
+            continue
+        seen.add(key)
+        entries.append(
+            {
+                "id": video_id,
+                "title": _one_line(data.get("title")) or "Untitled",
+                "channel": _one_line(data.get("channel") or data.get("uploader")) or "",
+                "verified": bool(data.get("channel_is_verified")),
+                "duration": data.get("duration"),
+                "views": data.get("view_count"),
+                "url": url,
+            }
+        )
+    if not entries and proc.returncode != 0:
+        lines = [line.strip() for line in (proc.stderr or "").splitlines() if line.strip()]
+        detail = lines[-1] if lines else f"exit code {proc.returncode}"
+        raise RuntimeError(detail[:240])
+    return entries
+
+
+def _query_tokens(text: str) -> list[str]:
+    stop = {"the", "a", "an", "of", "and", "in", "on", "for", "to", "with", "at", "by"}
+    return [token for token in re.findall(r"[a-z0-9]+", (text or "").lower()) if len(token) > 1 and token not in stop]
+
+
+def score_candidate(entry: dict, subject: str, angle: Optional[str]) -> float:
+    subject_tokens = _query_tokens(subject)
+    angle_tokens = _query_tokens(angle or "")
+    title = (entry.get("title") or "").lower()
+    score = 0.0
+    if subject_tokens:
+        hits = sum(1 for token in subject_tokens if token in title)
+        score += 3.0 * hits
+        if hits == 0:
+            score -= 2.0
+    if angle_tokens:
+        score += 1.5 * sum(1 for token in angle_tokens if token in title)
+    try:
+        views = float(entry.get("views") or 0)
+    except (TypeError, ValueError):
+        views = 0.0
+    if views > 0:
+        score += min(2.0, (views ** 0.25) / 8.0)
+    duration = entry.get("duration")
+    if isinstance(duration, (int, float)):
+        if duration < 45:
+            score -= 0.7
+        elif duration <= 1800:
+            score += 0.5
+        elif duration <= 3600:
+            score -= 0.3
+        else:
+            score -= 1.5
+    if "shorts" in title or "#short" in title:
+        score -= 0.5
+    if entry.get("verified"):
+        score += 1.25
+    return score
+
+
+def rank_candidates(entries: list[dict], subject: str, angle: Optional[str], limit: int, seen: set[str]) -> list[dict]:
+    scored = [(score_candidate(entry, subject, angle), entry) for entry in entries]
+    scored.sort(key=lambda pair: (pair[0], pair[1].get("views") or 0), reverse=True)
+    selected: list[dict] = []
+    for score, entry in scored:
+        if len(selected) >= limit:
+            break
+        key = str(entry.get("id") or entry.get("url"))
+        if key in seen:
+            continue
+        seen.add(key)
+        item = dict(entry)
+        item["score"] = round(score, 3)
+        selected.append(item)
+    return selected
+
+
+def resolve_angles(pack: Optional[str], angles_arg: Optional[str], shots: bool) -> tuple[Optional[str], list[str]]:
+    if angles_arg:
+        angles: list[str] = []
+        for raw in angles_arg.split(","):
+            angle = _one_line(raw)
+            if angle and angle.lower() not in [existing.lower() for existing in angles]:
+                angles.append(angle)
+        if not angles:
+            raise ValueError("--angles was empty; pass comma-separated shot angles")
+        return "custom", angles[:12]
+    if pack:
+        if pack not in PACKS:
+            raise ValueError(f"unknown pack '{pack}' (choose from: {', '.join(sorted(PACKS))})")
+        return pack, list(PACKS[pack])
+    if shots:
+        return "generic", list(PACKS["generic"])
+    return None, []
+
+
+def split_best_shots_subject(subject: str) -> tuple[str, bool]:
+    """Turn 'Lewis Hamilton's best shots' into ('Lewis Hamilton', True)."""
+    cleaned = _one_line(subject)
+    match = PACK_SUFFIX_RE.match(cleaned)
+    if match and match.group(1).strip():
+        return match.group(1).strip(), True
+    return cleaned, False
+
+
+# --------------------------------------------------------------------------
+# Direct downloads and manifest
+# --------------------------------------------------------------------------
+
+def _valid_timestamp(value: str) -> bool:
+    value = value.strip()
+    if re.fullmatch(r"\d+(?:\.\d+)?", value):
+        return True
+    parts = value.split(":")
+    if len(parts) == 2:
+        return all(part.isdigit() for part in parts) and len(parts[1]) <= 2 and int(parts[1]) < 60
+    if len(parts) == 3:
+        return (
+            parts[0].isdigit()
+            and parts[1].isdigit()
+            and parts[2].isdigit()
+            and len(parts[1]) <= 2
+            and len(parts[2]) <= 2
+            and int(parts[1]) < 60
+            and int(parts[2]) < 60
+        )
+    return False
+
+
+def normalize_section(section: Optional[str]) -> Optional[str]:
+    if not section:
+        return None
+    cleaned = section.strip().replace("–", "-").replace("—", "-")
+    if cleaned.count("-") != 1:
+        raise ValueError("--section must look like START-END, e.g. 00:04:25-00:04:43 or 265-283")
+    start, end = [part.strip() for part in cleaned.split("-", 1)]
+    if not _valid_timestamp(start) or not _valid_timestamp(end):
+        raise ValueError("--section must look like START-END, e.g. 00:04:25-00:04:43 or 265-283")
+    return f"{start}-{end}"
+
+
+def _looks_direct(url: str) -> bool:
+    return urllib.parse.urlsplit(url).path.lower().endswith(DIRECT_DOWNLOAD_EXTS)
+
+
+def _looks_stream(url: str) -> bool:
+    return urllib.parse.urlsplit(url).path.lower().endswith(embed.STREAM_EXTS)
+
+
+def _looks_media(url: str) -> bool:
+    return _looks_direct(url) or _looks_stream(url)
+
+
+def _request_stream(url: str, referer: Optional[str], timeout: int) -> Any:
+    headers = {"User-Agent": MEDIA_UA, "Accept": "*/*"}
+    if referer:
+        headers["Referer"] = referer
+    return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout)
+
+
+def download_direct(
+    media_url: str,
+    out_dir: Any,
+    *,
+    referer: Optional[str] = None,
+    source_page: Optional[str] = None,
+    title: Optional[str] = None,
+    publisher: Optional[str] = None,
+    creator: Optional[str] = None,
+    license_str: Optional[str] = None,
+    license_url: Optional[str] = None,
+    max_mb: int = 0,
+    method: str = "direct",
+    timeout: int = 30,
+    extra: Optional[dict] = None,
+) -> dict:
+    """Download a direct media URL with urllib only. Returns {entry, path}."""
+    if not _looks_direct(media_url):
+        raise RuntimeError("not a direct media URL")
+    target_dir = Path(out_dir).expanduser().resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        response = _request_stream(media_url, referer, timeout)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"direct download failed: {exc}") from exc
+
+    with response:
+        final_url = response.geturl()
+        content_type = (response.headers.get_content_type() or "").lower()
+        if content_type in ("text/html", "application/xhtml+xml"):
+            raise RuntimeError("URL returned an HTML page, not a media file")
+        extension = CONTENT_TYPE_EXT.get(content_type)
+        if not extension:
+            path_ext = Path(urllib.parse.urlsplit(final_url).path).suffix.lower()
+            extension = path_ext if path_ext in DIRECT_DOWNLOAD_EXTS else ".mp4"
+        if extension in embed.STREAM_EXTS:
+            raise RuntimeError("URL returned a streaming manifest; use yt-dlp/ffmpeg for HLS/DASH")
+
+        cap = int(max_mb) * 1024 * 1024 if max_mb and max_mb > 0 else 0
+        length = response.headers.get("Content-Length")
+        if cap and length and length.isdigit() and int(length) > cap:
+            raise RuntimeError(f"file is {int(length) // (1024 * 1024)} MB, above --max-mb {max_mb}")
+
+        stem_source = title or Path(urllib.parse.urlsplit(final_url).path).stem or "media"
+        digest = hashlib.sha1(final_url.encode("utf-8")).hexdigest()[:10]
+        filename = f"{slugify(stem_source, 60)}-{digest}{extension}"
+        target = target_dir / filename
+        part = target.with_name(target.name + ".part")
+        total = 0
+        try:
+            with open(part, "wb") as handle:
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if cap and total > cap:
+                        raise RuntimeError(f"file exceeds --max-mb {max_mb}")
+                    handle.write(chunk)
+            if total == 0:
+                raise RuntimeError("downloaded file is empty")
+            part.replace(target)
+        except Exception:
+            try:
+                part.unlink()
+            except OSError:
+                pass
+            raise
+
+    page = source_page or final_url
+    host = urllib.parse.urlsplit(page).hostname or ""
+    entry = {
+        "file": target.name,
+        "source_url": page,
+        "direct_url": final_url,
+        "title": title or filename,
+        "publisher": publisher or host,
+        "creator": creator or publisher or host,
+        "license": license_str or NO_LICENSE,
+        "license_url": license_url,
+        "rights_note": RIGHTS_NOTE,
+        "section": None,
+        "method": method,
+        "downloaded_at": utc_now(),
+        "bytes": total,
+        "duration": _probe_duration(target),
+    }
+    if extra:
+        entry.update(extra)
+    return {"entry": entry, "path": str(target)}
+
+
+def _find_info_json(file_path: Path) -> Optional[Path]:
+    direct = file_path.with_suffix(".info.json")
+    if direct.exists():
+        return direct
+    parent = file_path.parent
+    try:
+        for candidate in parent.iterdir():
+            if candidate.is_file() and candidate.name.startswith(file_path.stem) and candidate.name.endswith(".info.json"):
+                return candidate
+    except OSError:
+        pass
+    return None
+
+
+def _path_from_ytdlp_stdout(stdout: str, out_dir: Path) -> Optional[Path]:
+    for line in reversed((stdout or "").splitlines()):
+        text = line.strip()
+        if not text or text.startswith("["):
+            continue
+        candidate = Path(text).expanduser()
+        if candidate.exists() and candidate.is_file():
+            return candidate.resolve()
+        joined = (out_dir / text).resolve()
+        if joined.exists() and joined.is_file():
+            return joined
+    return None
+
+
+def download_via_ytdlp(
+    url: str,
+    out_dir: Any,
+    *,
+    section: Optional[str] = None,
+    max_height: int = 1080,
+    referer: Optional[str] = None,
+    ytdlp: Optional[str] = None,
+    allow_install: bool = True,
+    source_url: Optional[str] = None,
+    timeout: int = 900,
+) -> dict:
+    """Download with yt-dlp and return one {entry, path} record."""
+    binary = ytdlp or find_ytdlp(allow_install=allow_install)
+    if not binary:
+        raise RuntimeError(
+            "yt-dlp is not available. Install it on PATH, set YT_DLP=/path/to/yt-dlp, or allow auto-install."
+        )
+    target_dir = Path(out_dir).expanduser().resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    section = normalize_section(section)
+    ffmpeg = find_ffmpeg()
+    if section and not ffmpeg:
+        raise RuntimeError("--section needs ffmpeg on PATH (yt-dlp uses it to cut the clip)")
+    height = max(144, min(4320, int(max_height or 1080)))
+    if ffmpeg:
+        fmt = (
+            f"bv*[height<={height}][ext=mp4]+ba[ext=m4a]/"
+            f"bv*[height<={height}]+ba/b[height<={height}]/b"
+        )
+    else:
+        fmt = f"b[height<={height}][ext=mp4]/b[height<={height}]/b"
+    tag = f" [{section.replace(':', '.')}]" if section else ""
+    template = str(target_dir / f"%(title).90s [%(id)s]{tag}.%(ext)s")
+
+    command = [
+        binary,
+        "--no-warnings",
+        "--no-playlist",
+        "--no-progress",
+        "--write-info-json",
+        "--print",
+        "after_move:filepath",
+        "-f",
+        fmt,
+        "-o",
+        template,
+    ]
+    if ffmpeg:
+        command += ["--merge-output-format", "mp4"]
+    if section:
+        command += ["--download-sections", f"*{section}", "--force-keyframes-at-cuts"]
+    if referer:
+        command += ["--referer", referer]
+    command.append(url)
+
+    try:
+        proc = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"yt-dlp timed out after {timeout}s")
+    if proc.returncode != 0:
+        lines = [line.strip() for line in (proc.stderr or "").splitlines() if line.strip()]
+        detail = " | ".join(lines[-3:])[:400] if lines else f"exit code {proc.returncode}"
+        raise RuntimeError(f"yt-dlp failed: {detail}")
+
+    file_path = _path_from_ytdlp_stdout(proc.stdout, target_dir)
+    if not file_path or not file_path.exists():
+        raise RuntimeError("yt-dlp finished but the output file could not be located")
+
+    info: dict = {}
+    info_path = _find_info_json(file_path)
+    if info_path:
+        try:
+            info = json.loads(info_path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            info = {}
+        try:
+            info_path.unlink()
+        except OSError:
+            pass
+
+    license_signal = info.get("license")
+    if not isinstance(license_signal, str) or not license_signal.strip() or license_signal.strip() == "NA":
+        license_signal = NO_LICENSE
+    else:
+        license_signal = f"{license_signal.strip()} (yt-dlp metadata; verify on source page)"
+
+    page_url = info.get("webpage_url") or info.get("original_url") or source_url or url
+    entry = {
+        "file": file_path.name,
+        "source_url": page_url,
+        "direct_url": None,
+        "title": _one_line(info.get("title")) or file_path.stem,
+        "publisher": _one_line(info.get("channel") or info.get("uploader")) or (urllib.parse.urlsplit(url).hostname or ""),
+        "creator": _one_line(info.get("uploader") or info.get("channel")),
+        "license": license_signal,
+        "license_url": info.get("license_url") or None,
+        "rights_note": RIGHTS_NOTE,
+        "section": section,
+        "method": "yt-dlp",
+        "downloaded_at": utc_now(),
+        "bytes": file_path.stat().st_size,
+        "duration": _probe_duration(file_path) or info.get("duration"),
+        "source_duration": info.get("duration"),
+        "id": info.get("id"),
+        "extractor": info.get("extractor_key") or info.get("extractor"),
+        "webpage_url": page_url,
+    }
+    return {"entry": entry, "path": str(file_path)}
+
+
+def write_manifest(out_dir: Any, entries: list[dict]) -> tuple[Path, Path]:
+    """Append entries to <out>/sources.json and regenerate CREDITS.md."""
+    target_dir = Path(out_dir).expanduser().resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = target_dir / "sources.json"
+    assets: list[dict] = []
+    if manifest_path.exists():
+        try:
+            old = json.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(old, dict) and isinstance(old.get("assets"), list):
+                assets = old["assets"]
+            elif isinstance(old, list):
+                assets = old
+        except (OSError, ValueError):
+            try:
+                shutil.copy2(manifest_path, manifest_path.with_name("sources.json.bak"))
+            except OSError:
+                pass
+    assets.extend(entries)
+    manifest = {
+        "project": target_dir.name,
+        "updated": utc_now(),
+        "disclaimer": (
+            "Licence fields record signals found by Source Anything at download time; they are not "
+            "legal clearance. The user is responsible for verifying rights, obtaining any needed "
+            "permissions, and complying with applicable terms and law."
+        ),
+        "assets": assets,
+    }
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    lines = [
+        "# Credits and rights",
+        "",
+        "_Generated by Source Anything from `sources.json`. Licence fields record signals found at "
+        "download time, not legal clearance. Verify each asset and obtain any needed permissions "
+        "before publishing; the user is responsible for how the footage is used._",
+        "",
+    ]
+    if not assets:
+        lines.append("_No downloaded assets recorded._")
+    for number, asset in enumerate(assets, 1):
+        title = _one_line(asset.get("title")) or "Unknown"
+        publisher = _one_line(asset.get("publisher")) or "Unknown"
+        creator = _one_line(asset.get("creator"))
+        people = publisher if not creator or creator == publisher else f"{publisher} / {creator}"
+        licence = _one_line(asset.get("license")) or "Not recorded"
+        if asset.get("license_url"):
+            licence = f"{licence} — {asset['license_url']}"
+        lines.append(f"## {number}. `{asset.get('file', '(no file)')}`")
+        lines.append("")
+        lines.append(f"- **Title:** {title}")
+        lines.append(f"- **Publisher / creator:** {people}")
+        lines.append(f"- **Licence signal:** {licence}")
+        lines.append(f"- **Source:** {asset.get('source_url') or 'Unknown'}")
+        if asset.get("direct_url") and asset.get("direct_url") != asset.get("source_url"):
+            lines.append(f"- **File URL:** {asset['direct_url']}")
+        if asset.get("angle"):
+            lines.append(f"- **Shot type:** {asset['angle']}")
+        if asset.get("section"):
+            lines.append(f"- **Section:** {asset['section']}")
+        detail = f"- **Downloaded:** {asset.get('downloaded_at', 'Unknown')} via {asset.get('method', 'Unknown')}"
+        if asset.get("bytes"):
+            detail += f" ({asset['bytes']} bytes)"
+        lines.append(detail)
+        lines.append("")
+    credits_path = target_dir / "CREDITS.md"
+    credits_path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    return manifest_path, credits_path
+
+
+# --------------------------------------------------------------------------
+# Embedded page and generic download flow
+# --------------------------------------------------------------------------
+
+def download_embedded_page(
+    page_url: str,
+    out_dir: Any,
+    *,
+    limit: int = 1,
+    section: Optional[str] = None,
+    max_height: int = 1080,
+    max_mb: int = 0,
+    allow_install: bool = True,
+    timeout: int = 900,
+) -> list[dict]:
+    """Fetch a page, extract embedded media candidates, and download up to `limit`."""
+    final_page, html_text = embed.fetch_html(page_url)
+    extracted = embed.extract_embedded(html_text, final_page)
+    candidates = extracted.get("candidates") or []
+    if not candidates:
+        raise RuntimeError(
+            "no direct media, stream or player iframe found in the page HTML "
+            "(the player may need JavaScript; try a direct URL or another source)"
+        )
+    page_title = extracted.get("title") or urllib.parse.urlsplit(final_page).hostname or "embedded-media"
+    license_url = extracted.get("license_url")
+    license_str = DETECTED_LICENSE if license_url else None
+    target_dir = Path(out_dir).expanduser().resolve()
+    host = urllib.parse.urlsplit(final_page).hostname or ""
+    limit = max(1, int(limit or 1))
+    records: list[dict] = []
+    failures: list[str] = []
+    ytdlp: Optional[str] = None
+    ytdlp_resolved = False
+
+    for candidate in candidates:
+        if len(records) >= limit:
+            break
+        kind = candidate.get("kind")
+        candidate_url = candidate.get("url")
+        source_label = candidate.get("source") or "embedded"
+        if not candidate_url:
+            continue
+        try:
+            if kind == "direct" and not section:
+                record = download_direct(
+                    candidate_url,
+                    target_dir,
+                    referer=final_page,
+                    source_page=final_page,
+                    title=page_title,
+                    publisher=host,
+                    creator=host,
+                    license_str=license_str,
+                    license_url=license_url,
+                    max_mb=max_mb,
+                    method="embedded-direct",
+                    extra={
+                        "embedded_source": source_label,
+                        "embedded_on": final_page,
+                        "page_title": page_title,
+                    },
+                )
+            else:
+                if not ytdlp_resolved:
+                    ytdlp = find_ytdlp(allow_install=allow_install)
+                    ytdlp_resolved = True
+                if not ytdlp:
+                    raise RuntimeError("yt-dlp is needed for this iframe/stream/section and is not available")
+                record = download_via_ytdlp(
+                    candidate_url,
+                    target_dir,
+                    section=section,
+                    max_height=max_height,
+                    ytdlp=ytdlp,
+                    allow_install=False,
+                    referer=final_page,
+                    source_url=final_page,
+                    timeout=timeout,
+                )
+                record["entry"]["method"] = "embedded-ytdlp"
+                record["entry"]["embedded_source"] = source_label
+                record["entry"]["embedded_on"] = final_page
+                record["entry"]["page_title"] = page_title
+                if record["entry"].get("direct_url") is None:
+                    record["entry"]["direct_url"] = candidate_url
+                if license_url:
+                    if not record["entry"].get("license_url"):
+                        record["entry"]["license_url"] = license_url
+                    current = str(record["entry"].get("license") or "")
+                    if not current or "Not detected" in current:
+                        record["entry"]["license"] = DETECTED_LICENSE
+            records.append(record)
+        except Exception as exc:  # noqa: BLE001
+            failures.append(f"{source_label} ({kind}) {str(candidate_url)[:100]}: {str(exc)[:160]}")
+
+    if not records:
+        raise RuntimeError("embedded candidates failed: " + " | ".join(failures[:4]))
+    return records
+
+
+def download_any(
+    url: str,
+    out_dir: Any,
+    *,
+    embedded: bool = False,
+    section: Optional[str] = None,
+    max_height: int = 1080,
+    max_mb: int = 0,
+    limit: int = 1,
+    allow_install: bool = True,
+    timeout: int = 900,
+) -> list[dict]:
+    """Download from a direct URL, a yt-dlp-supported site, or embedded page media."""
+    url = (url or "").strip()
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        raise ValueError("URL must start with http:// or https://")
+    section = normalize_section(section)
+
+    if embedded and not _looks_media(url):
+        # In pure embedded mode only HTML pages are expected here; direct media
+        # URLs (including .jpg/.png) fall through to the direct-download path.
+        try:
+            return download_embedded_page(
+                url,
+                out_dir,
+                limit=limit,
+                section=section,
+                max_height=max_height,
+                max_mb=max_mb,
+                allow_install=allow_install,
+                timeout=timeout,
+            )
+        except embed.NotHtmlError as exc:
+            raise RuntimeError(f"URL is not an HTML page ({exc.content_type}); use auto mode for direct media") from exc
+
+    if _looks_direct(url) and not section:
+        try:
+            return [download_direct(url, out_dir, source_page=url, max_mb=max_mb, method="direct")]
+        except Exception as direct_exc:  # noqa: BLE001
+            binary = find_ytdlp(allow_install=allow_install)
+            if binary:
+                try:
+                    return [
+                        download_via_ytdlp(
+                            url,
+                            out_dir,
+                            max_height=max_height,
+                            ytdlp=binary,
+                            allow_install=False,
+                            source_url=url,
+                            timeout=timeout,
+                        )
+                    ]
+                except Exception as ytdlp_exc:  # noqa: BLE001
+                    raise RuntimeError(
+                        f"direct download failed ({direct_exc}); yt-dlp fallback failed ({ytdlp_exc})"
+                    ) from ytdlp_exc
+            raise RuntimeError(f"direct download failed: {direct_exc}") from direct_exc
+
+    ytdlp = find_ytdlp(allow_install=allow_install)
+    ytdlp_error: Optional[str] = None
+    if ytdlp:
+        try:
+            return [
+                download_via_ytdlp(
+                    url,
+                    out_dir,
+                    section=section,
+                    max_height=max_height,
+                    ytdlp=ytdlp,
+                    allow_install=False,
+                    source_url=url,
+                    timeout=timeout,
+                )
+            ]
+        except Exception as exc:  # noqa: BLE001
+            ytdlp_error = str(exc)
+            if _looks_stream(url) or section:
+                raise RuntimeError(f"yt-dlp failed: {ytdlp_error}") from exc
+            eprint(f"[sa] yt-dlp could not handle this URL ({ytdlp_error[:160]}); trying embedded HTML extraction ...")
+
+    if _looks_stream(url) or section:
+        raise RuntimeError(ytdlp_error or "yt-dlp/ffmpeg is needed for stream URLs and section downloads")
+
+    try:
+        return download_embedded_page(
+            url,
+            out_dir,
+            limit=limit,
+            section=section,
+            max_height=max_height,
+            max_mb=max_mb,
+            allow_install=allow_install,
+            timeout=timeout,
+        )
+    except embed.NotHtmlError:
+        # The URL was actually a direct media endpoint without a file extension.
+        try:
+            return [download_direct(url, out_dir, source_page=url, max_mb=max_mb, method="direct")]
+        except Exception as direct_exc:  # noqa: BLE001
+            raise RuntimeError(f"URL returned non-HTML content and direct download failed: {direct_exc}") from direct_exc
+    except Exception as embedded_exc:  # noqa: BLE001
+        message = f"download failed: {embedded_exc}"
+        if ytdlp_error:
+            message += f" (yt-dlp: {ytdlp_error[:220]})"
+        raise RuntimeError(message) from embedded_exc
+
+
+# --------------------------------------------------------------------------
+# Open-source result downloads
+# --------------------------------------------------------------------------
+
+def _pick_nasa_file(assets_url: str, kind: str) -> str:
+    payload = scout.get_json(assets_url, timeout=30)
+    hrefs = [
+        item.get("href")
+        for item in ((payload.get("collection") or {}).get("items") or [])
+        if isinstance(item, dict) and item.get("href")
+    ]
+    if kind == "video":
+        matches = [href for href in hrefs if str(href).lower().split("?")[0].endswith((".mp4", ".mov", ".webm"))]
+        matches.sort(key=lambda href: 0 if "~large" in href else 1 if "~orig" in href else 2 if "~medium" in href else 3)
+    else:
+        matches = [href for href in hrefs if str(href).lower().split("?")[0].endswith((".jpg", ".jpeg", ".png"))]
+        matches.sort(key=lambda href: 0 if "~large" in href else 1 if "~medium" in href else 2 if "~orig" in href else 3)
+    if not matches:
+        raise RuntimeError(f"NASA asset manifest has no usable {kind} file")
+    return str(matches[0])
+
+
+def _pick_archive_video(identifier: str) -> str:
+    meta = scout.get_json("https://archive.org/metadata/" + urllib.parse.quote(identifier, safe=""), timeout=30)
+    files = meta.get("files") or []
+    candidates: list[tuple[int, str]] = []
+    for item in files:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "")
+        lower = name.lower()
+        fmt = str(item.get("format") or "").lower()
+        if not lower.endswith((".mp4", ".webm", ".ogv", ".mov")):
+            continue
+        score = 5
+        if lower.endswith(".mp4"):
+            if "512kb" in fmt or "512kb" in lower:
+                score = 0
+            elif "mpeg4" in fmt:
+                score = 1
+            elif "h.264" in fmt or "h264" in fmt or "avc" in fmt:
+                score = 2
+            else:
+                score = 3
+        elif lower.endswith(".webm"):
+            score = 4
+        candidates.append((score, name))
+    if not candidates:
+        raise RuntimeError("Internet Archive item has no downloadable video derivative")
+    candidates.sort(key=lambda pair: (pair[0], len(pair[1])))
+    name = candidates[0][1]
+    return "https://archive.org/download/" + urllib.parse.quote(identifier, safe="") + "/" + urllib.parse.quote(name, safe="/")
+
+
+def resolve_open_media_url(result: dict) -> str:
+    """Resolve a scout result to a direct media URL, or raise if not resolvable."""
+    direct = result.get("media_url")
+    if direct:
+        return str(direct)
+    source = result.get("source")
+    if source == "nasa":
+        assets_url = result.get("assets_url")
+        if not assets_url:
+            page_url = str(result.get("page_url") or "")
+            match = re.search(r"/details/([^/?#]+)", page_url)
+            if not match:
+                raise RuntimeError("NASA result has no asset manifest URL")
+            assets_url = "https://images-api.nasa.gov/asset/" + urllib.parse.quote(
+                urllib.parse.unquote(match.group(1)), safe=""
+            )
+        return _pick_nasa_file(str(assets_url), str(result.get("kind") or "video"))
+    if source == "archive":
+        if result.get("kind") != "video":
+            raise RuntimeError("Internet Archive image results are not auto-resolved; pass the direct file URL")
+        page_url = str(result.get("page_url") or "")
+        match = re.search(r"/details/([^/?#]+)", page_url)
+        if not match:
+            raise RuntimeError("Internet Archive result has no item identifier")
+        identifier = urllib.parse.unquote(match.group(1))
+        return _pick_archive_video(identifier)
+    raise RuntimeError("result has no direct media URL; open the source page")
+
+
+def download_open_result(
+    result: dict,
+    out_dir: Any,
+    *,
+    max_mb: int = 0,
+    max_height: int = 1080,
+    timeout: int = 900,
+    allow_install: bool = True,
+) -> dict:
+    """Download one scout result (Wikimedia, Openverse, NASA, Internet Archive)."""
+    direct = resolve_open_media_url(result)
+    source = str(result.get("source") or "open")
+    record = download_direct(
+        direct,
+        out_dir,
+        referer=result.get("page_url"),
+        source_page=result.get("page_url") or direct,
+        title=result.get("title"),
+        publisher=result.get("provider") or source,
+        creator=result.get("author"),
+        license_str=result.get("license"),
+        license_url=result.get("license_url"),
+        max_mb=max_mb,
+        method="open-direct",
+        extra={
+            "open_source": source,
+            "open_kind": result.get("kind"),
+        },
+    )
+    return record
+
+
+# --------------------------------------------------------------------------
+# find orchestration
+# --------------------------------------------------------------------------
+
+def parse_find_sources(value: str) -> list[str]:
+    requested = [raw.strip().lower() for raw in (value or "").split(",") if raw.strip()]
+    if not requested or "all" in requested:
+        return list(ALL_FIND_SOURCES)
+    chosen: list[str] = []
+    for raw in requested:
+        name = SOURCE_ALIASES.get(raw, raw)
+        if name not in ALL_FIND_SOURCES:
+            raise argparse.ArgumentTypeError(
+                f"unknown source '{raw}' (choose from: {', '.join(ALL_FIND_SOURCES)}, all)"
+            )
+        if name not in chosen:
+            chosen.append(name)
+    return [source for source in ALL_FIND_SOURCES if source in chosen]
+
+
+def _angle_query(subject: str, angle: Optional[str]) -> str:
+    return f"{subject} {angle}".strip() if angle else subject
+
+
+def _filter_open_results(results: list[dict], subject: str) -> list[dict]:
+    """Drop open-source hits whose titles ignore the subject, then rank the rest.
+
+    Archive and NASA keyword search match descriptions, which produces noisy
+    candidates (a turboprop model for "Lewis Hamilton"). Requiring most subject
+    tokens in the title keeps the list focused; title precision decides order.
+    scout.py itself stays unfiltered.
+    """
+    subject_tokens = _query_tokens(subject)
+    if not subject_tokens:
+        return results
+    required = max(1, math.ceil(len(subject_tokens) * 0.6))
+    subject_lower = subject.lower()
+    scored: list[tuple[float, int, dict]] = []
+    for position, item in enumerate(results):
+        title = (item.get("title") or "").lower()
+        title_tokens = _query_tokens(title)
+        hits = sum(1 for token in subject_tokens if token in title_tokens)
+        if hits < required:
+            continue
+        coverage = hits / len(subject_tokens)
+        precision = hits / max(1, len(title_tokens))
+        phrase = 1.0 if subject_lower in title else 0.0
+        scored.append((3.0 * coverage + 2.0 * precision + phrase, position, item))
+    scored.sort(key=lambda triple: (-triple[0], triple[1]))
+    return [item for _, _, item in scored]
+
+
+def run_find(
+    subject_arg: str,
+    *,
+    pack: Optional[str] = None,
+    angles_arg: Optional[str] = None,
+    shots: bool = False,
+    kind: str = "all",
+    sources: Optional[list[str]] = None,
+    per_angle: int = 3,
+    open_limit: int = 5,
+    download_n: int = 0,
+    download_open_n: int = 0,
+    max_duration: int = 1800,
+    out_dir: Optional[str] = None,
+    max_height: int = 1080,
+    max_mb: int = 0,
+    allow_install: bool = True,
+    timeout: int = 900,
+) -> dict:
+    subject, auto_shots = split_best_shots_subject(subject_arg)
+    if auto_shots and not pack and not angles_arg and not shots:
+        shots = True
+    pack_name, angles = resolve_angles(pack, angles_arg, shots)
+    angles_effective: list[Optional[str]] = list(angles) if angles else [None]
+    selected_sources = sources or list(ALL_FIND_SOURCES)
+    open_sources = [source for source in selected_sources if source in OPEN_SOURCES]
+    do_youtube = "youtube" in selected_sources
+    per_angle = max(1, min(10, int(per_angle)))
+    open_limit = max(1, min(25, int(open_limit)))
+    download_n = max(0, min(20, int(download_n)))
+    download_open_n = max(0, min(20, int(download_open_n)))
+    max_duration = max(0, int(max_duration or 0))
+
+    errors: list[dict] = []
+    ytdlp: Optional[str] = None
+    if do_youtube:
+        ytdlp = find_ytdlp(allow_install=allow_install)
+        if not ytdlp:
+            errors.append(
+                {
+                    "source": "youtube",
+                    "message": "yt-dlp is not available; YouTube search was skipped (install yt-dlp, set YT_DLP, or allow auto-install)",
+                }
+            )
+
+    fetch_n = min(20, max(8, per_angle * 4))
+    raw_by_angle: dict[Optional[str], list[dict]] = {}
+    open_payload: Optional[dict] = None
+    open_error: Optional[str] = None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        open_future = None
+        if open_sources:
+            open_future = pool.submit(scout.scout, subject, kind, open_sources, open_limit, 10, 0)
+        youtube_futures = {}
+        if do_youtube and ytdlp:
+            for angle in angles_effective:
+                future = pool.submit(yt_search, ytdlp, _angle_query(subject, angle), fetch_n, 90)
+                youtube_futures[future] = angle
+        for future, angle in youtube_futures.items():
+            try:
+                raw_by_angle[angle] = future.result()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(
+                    {
+                        "source": "youtube",
+                        "angle": angle or "general",
+                        "message": str(exc)[:300],
+                    }
+                )
+                raw_by_angle[angle] = []
+        if open_future is not None:
+            try:
+                open_payload = open_future.result()
+                open_payload["results"] = _filter_open_results(open_payload.get("results") or [], subject)
+            except Exception as exc:  # noqa: BLE001
+                open_error = str(exc)[:300]
+                errors.append({"source": "open", "message": open_error})
+
+    seen: set[str] = set()
+    angle_payloads: list[dict] = []
+    for angle in angles_effective:
+        candidates = rank_candidates(raw_by_angle.get(angle) or [], subject, angle, per_angle, seen)
+        angle_payloads.append(
+            {
+                "name": angle or "general",
+                "query": _angle_query(subject, angle),
+                "candidates": candidates,
+            }
+        )
+
+    payload: dict = {
+        "subject": subject,
+        "pack": pack_name,
+        "angles": angle_payloads,
+        "open": open_payload,
+        "errors": errors,
+        "downloads": [],
+        "download_errors": [],
+    }
+    if open_error:
+        payload["open_error"] = open_error
+
+    if download_n <= 0 and download_open_n <= 0:
+        return payload
+
+    if out_dir:
+        target_dir = Path(out_dir).expanduser().resolve()
+    else:
+        target_dir = (Path.cwd() / "footage" / (slugify(subject) or "subject")).resolve()
+    payload["out_dir"] = str(target_dir)
+    manifest_entries: list[dict] = []
+    download_log: list[dict] = []
+    download_errors: list[dict] = []
+
+    if download_n > 0:
+        if not do_youtube or not ytdlp:
+            download_errors.append({"source": "youtube", "message": "download skipped: yt-dlp is not available"})
+        else:
+            for angle_obj in angle_payloads:
+                obtained = 0
+                if not angle_obj["candidates"]:
+                    download_errors.append(
+                        {"source": "youtube", "angle": angle_obj["name"], "message": "no candidates to download"}
+                    )
+                    continue
+                skipped_long = 0
+                for candidate in angle_obj["candidates"]:
+                    if obtained >= download_n:
+                        break
+                    duration = candidate.get("duration")
+                    if max_duration and isinstance(duration, (int, float)) and duration > max_duration:
+                        skipped_long += 1
+                        continue
+                    try:
+                        record = download_via_ytdlp(
+                            candidate["url"],
+                            target_dir,
+                            max_height=max_height,
+                            ytdlp=ytdlp,
+                            allow_install=False,
+                            source_url=candidate["url"],
+                            timeout=timeout,
+                        )
+                        record["entry"]["angle"] = angle_obj["name"]
+                        manifest_entries.append(record["entry"])
+                        download_log.append({"angle": angle_obj["name"], **record})
+                        obtained += 1
+                    except Exception as exc:  # noqa: BLE001
+                        download_errors.append(
+                            {
+                                "source": "youtube",
+                                "angle": angle_obj["name"],
+                                "url": candidate.get("url"),
+                                "message": str(exc)[:300],
+                            }
+                        )
+                if skipped_long:
+                    download_errors.append(
+                        {
+                            "source": "youtube",
+                            "angle": angle_obj["name"],
+                            "message": f"skipped {skipped_long} candidate(s) longer than --max-duration {max_duration}s",
+                        }
+                    )
+
+    if download_open_n > 0 and not open_payload:
+        download_errors.append({"source": "open", "message": "download skipped: no open sources selected"})
+
+    if download_open_n > 0 and open_payload:
+        obtained = 0
+        results = open_payload.get("results") or []
+        if not results:
+            download_errors.append({"source": "open", "message": "no open-source candidates to download"})
+        for result in results:
+            if obtained >= download_open_n:
+                break
+            try:
+                record = download_open_result(
+                    result,
+                    target_dir,
+                    max_mb=max_mb,
+                    max_height=max_height,
+                    timeout=timeout,
+                    allow_install=allow_install,
+                )
+                record["entry"]["angle"] = f"open:{result.get('source')}"
+                manifest_entries.append(record["entry"])
+                download_log.append({"angle": f"open:{result.get('source')}", **record})
+                obtained += 1
+            except Exception as exc:  # noqa: BLE001
+                download_errors.append(
+                    {
+                        "source": result.get("source") or "open",
+                        "url": result.get("page_url"),
+                        "message": str(exc)[:300],
+                    }
+                )
+
+    payload["downloads"] = download_log
+    payload["download_errors"] = download_errors
+    if manifest_entries:
+        manifest_path, credits_path = write_manifest(target_dir, manifest_entries)
+        payload["manifest"] = str(manifest_path)
+        payload["credits"] = str(credits_path)
+    return payload
+
+
+# --------------------------------------------------------------------------
+# inspect
+# --------------------------------------------------------------------------
+
+def ytdlp_probe(ytdlp: str, url: str, timeout: int = 45) -> dict:
+    command = [ytdlp, "--skip-download", "--no-warnings", "--no-playlist", "--dump-json", url]
+    try:
+        proc = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {"error": f"yt-dlp metadata probe timed out after {timeout}s"}
+    info: Optional[dict] = None
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                info = json.loads(line)
+            except ValueError:
+                continue
+    if proc.returncode != 0 or not info:
+        lines = [line.strip() for line in (proc.stderr or "").splitlines() if line.strip()]
+        return {"error": (lines[-1] if lines else f"exit code {proc.returncode}")[:240]}
+    return {
+        "title": info.get("title"),
+        "uploader": info.get("uploader") or info.get("channel"),
+        "duration": info.get("duration"),
+        "extractor": info.get("extractor_key") or info.get("extractor"),
+        "license": info.get("license"),
+        "webpage_url": info.get("webpage_url") or url,
+        "formats": len(info.get("formats") or []),
+    }
+
+
+def inspect_urls(urls: list[str], probe_ytdlp: bool = True) -> list[dict]:
+    ytdlp = find_ytdlp(allow_install=False) if probe_ytdlp else None
+    reports: list[dict] = []
+    for url in urls:
+        report: dict = {
+            "url": url,
+            "final_url": None,
+            "title": None,
+            "license_url": None,
+            "candidates": [],
+            "yt_dlp": None,
+            "error": None,
+        }
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            report["error"] = "URL must start with http:// or https://"
+            reports.append(report)
+            continue
+        if _looks_direct(url):
+            report["title"] = Path(parts.path).name
+            report["final_url"] = url
+            report["candidates"] = [
+                {"url": url, "kind": "direct", "source": "url", "priority": 0, "extension": Path(parts.path).suffix.lower()}
+            ]
+        elif _looks_stream(url):
+            report["title"] = Path(parts.path).name
+            report["final_url"] = url
+            report["candidates"] = [
+                {"url": url, "kind": "stream", "source": "url", "priority": 0, "extension": Path(parts.path).suffix.lower()}
+            ]
+        else:
+            try:
+                final_url, html_text = embed.fetch_html(url)
+                report["final_url"] = final_url
+                extracted = embed.extract_embedded(html_text, final_url)
+                report["title"] = extracted.get("title")
+                report["license_url"] = extracted.get("license_url")
+                report["candidates"] = extracted.get("candidates") or []
+                if not report["candidates"]:
+                    report["note"] = (
+                        "No media found in the page HTML (the player may be JavaScript-only); "
+                        "yt-dlp may still support this URL."
+                    )
+            except embed.NotHtmlError as exc:
+                report["final_url"] = exc.final_url or url
+                report["note"] = f"URL returned {exc.content_type or 'non-HTML'} content; treat it as a direct media URL."
+            except Exception as exc:  # noqa: BLE001
+                report["error"] = str(exc)[:300]
+        if ytdlp:
+            report["yt_dlp"] = ytdlp_probe(ytdlp, url)
+        reports.append(report)
+    return reports
+
+
+# --------------------------------------------------------------------------
+# Rendering
+# --------------------------------------------------------------------------
+
+def render_download_markdown(payload: dict) -> str:
+    lines: list[str] = []
+    downloads = payload.get("downloads") or []
+    errors = payload.get("errors") or []
+    if downloads:
+        lines.append(f"Downloaded **{len(downloads)}** file(s) to `{payload.get('out_dir')}`.")
+        lines.append("")
+        for item in downloads:
+            entry = item.get("entry") or {}
+            lines.append(f"- `{item.get('path')}` — {_one_line(entry.get('title'))} — licence signal: {_one_line(entry.get('license'))}")
+        lines.append("")
+        if payload.get("manifest"):
+            lines.append(f"Provenance: `{payload['manifest']}` · Credits: `{payload.get('credits')}`")
+            lines.append("")
+    if errors:
+        lines.append("### Errors")
+        for error in errors:
+            lines.append(f"- {error.get('url', '')} — {error.get('message', '')}".strip(" —"))
+        lines.append("")
+    lines.append("Source Anything records licence signals only; it grants no licence and is not legal advice. The user is responsible for how downloaded media is used.")
+    return "\n".join(lines).rstrip()
+
+
+def render_inspect_markdown(reports: list[dict]) -> str:
+    lines: list[str] = []
+    for report in reports:
+        lines.append(f"## {report.get('title') or report.get('url')}")
+        lines.append("")
+        lines.append(f"- URL: {report.get('url')}")
+        if report.get("final_url") and report.get("final_url") != report.get("url"):
+            lines.append(f"- Final URL: {report['final_url']}")
+        if report.get("license_url"):
+            lines.append(f"- Licence link detected: {report['license_url']}")
+        if report.get("note"):
+            lines.append(f"- Note: {report['note']}")
+        if report.get("error"):
+            lines.append(f"- Error: {report['error']}")
+        candidates = report.get("candidates") or []
+        if candidates:
+            lines.append(f"- Media candidates ({len(candidates)}):")
+            for number, candidate in enumerate(candidates, 1):
+                lines.append(
+                    f"  {number}. [{candidate.get('kind')}] {candidate.get('url')} "
+                    f"(source: {candidate.get('source')}, priority: {candidate.get('priority')})"
+                )
+        probe = report.get("yt_dlp")
+        if probe:
+            if probe.get("error"):
+                lines.append(f"- yt-dlp: {probe['error']}")
+            else:
+                bits = [str(probe.get(key)) for key in ("title", "uploader", "duration", "extractor", "license") if probe.get(key)]
+                lines.append(f"- yt-dlp metadata: {' · '.join(bits)}")
+        lines.append("")
+    lines.append("Source Anything records licence signals only; the user is responsible for verifying rights and complying with applicable terms and law.")
+    return "\n".join(lines).rstrip()
+
+
+def render_find_markdown(payload: dict) -> str:
+    lines: list[str] = []
+    heading = f"## Source Anything — {payload['subject']}"
+    if payload.get("pack"):
+        heading += f" · pack: {payload['pack']}"
+    lines.append(heading)
+    lines.append("")
+    angles = payload.get("angles") or []
+    total_youtube = sum(len(angle.get("candidates") or []) for angle in angles)
+    open_payload = payload.get("open") or {}
+    open_results = open_payload.get("results") or []
+    lines.append(
+        f"Found **{total_youtube}** YouTube candidates"
+        + (f" and **{len(open_results)}** open-source candidates" if open_payload else "")
+        + "."
+    )
+    lines.append("")
+    for angle in angles:
+        candidates = angle.get("candidates") or []
+        label = angle.get("name") or "general"
+        lines.append(f"### {'Top results' if label == 'general' else 'Shot type: ' + label} ({len(candidates)})")
+        lines.append("")
+        for number, candidate in enumerate(candidates, 1):
+            meta = [
+                candidate.get("channel") or "unknown channel",
+                human_duration(candidate.get("duration")),
+                f"{human_count(candidate.get('views'))} views",
+            ]
+            lines.append(f"{number}. {_one_line(candidate.get('title'))} — {' · '.join(meta)}")
+            lines.append(f"   {candidate.get('url')}")
+        if not candidates:
+            lines.append("_No candidates._")
+        lines.append("")
+    if open_results:
+        lines.append("### Open sources")
+        lines.append("")
+        source_names = {
+            "wikimedia": "Wikimedia Commons",
+            "openverse": "Openverse",
+            "archive": "Internet Archive",
+            "nasa": "NASA Image and Video Library",
+        }
+        for source in ("wikimedia", "openverse", "archive", "nasa"):
+            group = [item for item in open_results if item.get("source") == source]
+            if not group:
+                continue
+            lines.append(f"**{source_names[source]}** ({len(group)})")
+            for number, item in enumerate(group, 1):
+                meta = [item.get("kind") or "media", item.get("license") or "unknown"]
+                if item.get("author"):
+                    meta.append(_one_line(item["author"], 60))
+                lines.append(f"{number}. {_one_line(item.get('title'))} — {' · '.join(meta)}")
+                lines.append(f"   {item.get('page_url')}")
+            lines.append("")
+    downloads = payload.get("downloads") or []
+    if downloads:
+        lines.append(f"### Downloaded ({len(downloads)}) → {payload.get('out_dir')}")
+        lines.append("")
+        for item in downloads:
+            entry = item.get("entry") or {}
+            lines.append(f"- `{item.get('path')}` — [{item.get('angle')}] {_one_line(entry.get('title'))}")
+        if payload.get("manifest"):
+            lines.append("")
+            lines.append(f"Provenance: `{payload['manifest']}` · Credits: `{payload.get('credits')}`")
+        lines.append("")
+    all_errors = list(payload.get("errors") or []) + list(payload.get("download_errors") or [])
+    if all_errors:
+        lines.append("### Notes and errors")
+        for error in all_errors:
+            prefix = error.get("source") or "error"
+            if error.get("angle"):
+                prefix += f"/{error['angle']}"
+            lines.append(f"- {prefix}: {error.get('message')}")
+        lines.append("")
+    lines.append("Source Anything records licence signals only; it grants no licence. Verify rights and terms before publishing — you are responsible for how the footage is used.")
+    return "\n".join(lines).rstrip()
+
+
+# --------------------------------------------------------------------------
+# CLI commands
+# --------------------------------------------------------------------------
+
+def cmd_find(args: argparse.Namespace) -> int:
+    try:
+        payload = run_find(
+            " ".join(args.subject),
+            pack=args.pack,
+            angles_arg=args.angles,
+            shots=args.shots,
+            kind=args.kind,
+            sources=args.sources,
+            per_angle=args.per_angle,
+            open_limit=args.open_limit,
+            download_n=args.download,
+            download_open_n=args.download_open,
+            max_duration=args.max_duration,
+            out_dir=args.out,
+            max_height=args.max_height,
+            max_mb=args.max_mb,
+            allow_install=not args.no_install,
+        )
+    except ValueError as exc:
+        eprint(f"[sa] {exc}")
+        return 2
+    if args.json:
+        print_json(payload)
+    else:
+        print(render_find_markdown(payload))
+    return 0
+
+
+def cmd_download(args: argparse.Namespace) -> int:
+    target_dir = Path(args.out).expanduser().resolve()
+    all_records: list[dict] = []
+    errors: list[dict] = []
+    for url in args.urls:
+        eprint(f"[sa] downloading {url} ...")
+        try:
+            records = download_any(
+                url,
+                target_dir,
+                embedded=args.embedded,
+                section=args.section,
+                max_height=args.max_height,
+                max_mb=args.max_mb,
+                limit=args.limit,
+                allow_install=not args.no_install,
+            )
+            all_records.extend(records)
+            for record in records:
+                eprint(f"[sa] saved {record['path']}")
+        except Exception as exc:  # noqa: BLE001
+            errors.append({"url": url, "message": str(exc)[:400]})
+            eprint(f"[sa] failed: {exc}")
+    payload: dict = {
+        "downloads": all_records,
+        "errors": errors,
+        "out_dir": str(target_dir),
+    }
+    if all_records:
+        manifest_path, credits_path = write_manifest(target_dir, [record["entry"] for record in all_records])
+        payload["manifest"] = str(manifest_path)
+        payload["credits"] = str(credits_path)
+        payload["out_dir"] = str(manifest_path.parent)
+    if args.json:
+        print_json(payload)
+    else:
+        print(render_download_markdown(payload))
+    return 0 if all_records else 1
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    reports = inspect_urls(args.urls)
+    if args.json:
+        print_json({"pages": reports})
+    else:
+        print(render_inspect_markdown(reports))
+    if reports and all(report.get("error") for report in reports):
+        return 1
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    ytdlp = find_ytdlp(allow_install=bool(args.install))
+    ffmpeg = find_ffmpeg()
+    ffprobe = shutil.which("ffprobe")
+    payload = {
+        "version": VERSION,
+        "python": ".".join(str(part) for part in sys.version_info[:3]),
+        "cache_dir": str(cache_root()),
+        "yt_dlp": {"path": ytdlp, "version": ytdlp_version(ytdlp)},
+        "ffmpeg": {"path": ffmpeg},
+        "ffprobe": {"path": ffprobe},
+        "auto_install_disabled": _env_disables_install(),
+    }
+    if args.json:
+        print_json(payload)
+        return 0
+    lines = [
+        f"Source Anything {VERSION}",
+        f"- Python: {payload['python']}",
+        f"- Cache: {payload['cache_dir']}",
+        f"- yt-dlp: {ytdlp + ' (' + str(payload['yt_dlp']['version']) + ')' if ytdlp else 'not found — run `sa.py doctor --install` or install it on PATH'}",
+        f"- ffmpeg: {ffmpeg or 'not found — optional; needed for merged 1080p downloads and --section clipping'}",
+        f"- ffprobe: {ffprobe or 'not found'}",
+        f"- Auto-install disabled: {'yes' if payload['auto_install_disabled'] else 'no'}",
+    ]
+    print("\n".join(lines))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    pack_list = ", ".join(sorted(PACKS))
+    epilog = (
+        "Shot packs for `find --pack`:\n"
+        + "\n".join(f"  {name:<18} {', '.join(angles)}" for name, angles in PACKS.items())
+        + "\n\nExamples:\n"
+        "  sa.py find \"Lewis Hamilton\" --pack motorsport --download 2\n"
+        "  sa.py find \"Lewis Hamilton's best shots\" --pack motorsport --per-angle 3\n"
+        "  sa.py find \"cricket world cup final\" --pack cricket --download 1 --download-open 2\n"
+        "  sa.py inspect https://example.com/article\n"
+        "  sa.py download https://www.youtube.com/watch?v=ID --section 00:04:25-00:04:43\n"
+        "  sa.py download https://example.com/article --embedded\n"
+        "  sa.py doctor --install\n"
+    )
+    parser = argparse.ArgumentParser(
+        prog="sa.py",
+        description=(
+            "Find, inspect and download footage from YouTube, open archives and embedded web players. "
+            "Self-contained Python; yt-dlp is auto-provisioned if missing; ffmpeg is optional. "
+            "Source Anything grants no licence — the user is responsible for how downloaded media is used."
+        ),
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_find = sub.add_parser(
+        "find",
+        help="search YouTube + open sources by subject and shot angles; optionally download",
+        description="Proactively find footage candidates for a subject, grouped by shot angle, with optional downloads.",
+    )
+    p_find.add_argument("subject", nargs="+", help='subject, e.g. "Lewis Hamilton" or "Lewis Hamilton\'s best shots"')
+    p_find.add_argument("--pack", choices=sorted(PACKS), help="built-in shot-angle pack")
+    p_find.add_argument("--angles", help="comma-separated custom shot angles; overrides --pack")
+    p_find.add_argument("--shots", action="store_true", help="use the generic shot pack when no pack/angles are given")
+    p_find.add_argument("--kind", choices=("video", "image", "all"), default="all", help="media kind for open sources (default: all)")
+    p_find.add_argument("--sources", type=parse_find_sources, default=list(ALL_FIND_SOURCES), metavar="LIST", help="comma-separated: youtube,wikimedia,openverse,archive,nasa or all (default: all)")
+    p_find.add_argument("--per-angle", type=int, default=3, metavar="N", help="YouTube candidates returned per shot angle (default: 3)")
+    p_find.add_argument("--open-limit", type=int, default=5, metavar="N", help="candidates returned per open source (default: 5)")
+    p_find.add_argument("--download", type=int, default=0, metavar="N", help="download up to N YouTube candidates per shot angle")
+    p_find.add_argument("--download-open", type=int, default=0, metavar="N", help="download up to N open-source results")
+    p_find.add_argument("--max-duration", type=int, default=1800, metavar="SECONDS", help="skip YouTube candidates longer than this when downloading; 0 = no limit (default: 1800)")
+    p_find.add_argument("--out", help="output directory (default for downloads: footage/<subject>)")
+    p_find.add_argument("--max-height", type=int, default=1080, metavar="P", help="max video height for yt-dlp downloads (default: 1080)")
+    p_find.add_argument("--max-mb", type=int, default=0, metavar="N", help="max file size in MB for direct downloads; 0 = unlimited (default: 0)")
+    p_find.add_argument("--no-install", action="store_true", help="do not auto-install yt-dlp if missing")
+    p_find.add_argument("--json", action="store_true", help="emit machine-readable JSON (downloads go to stderr)")
+    p_find.set_defaults(func=cmd_find)
+
+    p_download = sub.add_parser(
+        "download",
+        help="download direct media, yt-dlp-supported URLs, or media embedded in a page",
+        description="Download footage. Auto mode handles direct files, yt-dlp-supported sites and embedded-page fallback.",
+    )
+    p_download.add_argument("urls", nargs="+", metavar="URL", help="page or direct media URL")
+    p_download.add_argument("--out", default="downloads", help="output directory (default: downloads)")
+    p_download.add_argument("--embedded", action="store_true", help="parse the page HTML for embedded media instead of letting yt-dlp handle the page URL first")
+    p_download.add_argument("--section", metavar="START-END", help="download only this time range (needs ffmpeg), e.g. 00:04:25-00:04:43")
+    p_download.add_argument("--max-height", type=int, default=1080, metavar="P", help="max video height for yt-dlp downloads (default: 1080)")
+    p_download.add_argument("--max-mb", type=int, default=0, metavar="N", help="max file size in MB for direct downloads; 0 = unlimited (default: 0)")
+    p_download.add_argument("--limit", type=int, default=1, metavar="N", help="with --embedded, download up to N embedded candidates (default: 1)")
+    p_download.add_argument("--no-install", action="store_true", help="do not auto-install yt-dlp if missing")
+    p_download.add_argument("--json", action="store_true", help="emit machine-readable JSON (progress goes to stderr)")
+    p_download.set_defaults(func=cmd_download)
+
+    p_inspect = sub.add_parser(
+        "inspect",
+        help="list embedded/direct media candidates on a page without downloading",
+        description="Inspect a page's HTML for embedded/direct media candidates and licence links (no browser automation).",
+    )
+    p_inspect.add_argument("urls", nargs="+", metavar="URL")
+    p_inspect.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    p_inspect.set_defaults(func=cmd_inspect)
+
+    p_doctor = sub.add_parser("doctor", help="check Python, yt-dlp and ffmpeg availability", description="Check the local toolchain.")
+    p_doctor.add_argument("--install", action="store_true", help="install yt-dlp into the cache if it is missing")
+    p_doctor.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    p_doctor.set_defaults(func=cmd_doctor)
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args) or 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

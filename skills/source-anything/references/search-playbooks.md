@@ -1,8 +1,107 @@
 # Search playbooks
 
-How to find the exact asset without wasting tokens, downloads or time. Commands assume `curl`, `yt-dlp` and `ffmpeg` are on `PATH`; `scout.py` needs only Python 3.9+.
+How to find, inspect and download the exact asset without wasting tokens, time or disk. Examples run from the repository root (`python3 skills/source-anything/scripts/...`); if your working directory is the skill folder, drop the `skills/source-anything/` prefix. `sa.py` and `scout.py` need only Python 3.9+ and the standard library; `curl`, `yt-dlp` and `ffmpeg` are optional extras for hand-run recipes, yt-dlp sites and clipping.
 
-## 1. Query grammar
+**Responsibility:** Source Anything records licence signals and provenance; it grants no licence and does not decide permissions. The user is responsible for clearance and compliance (see [DISCLAIMER.md](../DISCLAIMER.md)). Do not use these commands to bypass DRM, paywalls, logins or bot challenges.
+
+## 1. The `sa.py` toolkit
+
+`sa.py` is the bundled stdlib CLI. It works out of the box: if `yt-dlp` is not on `PATH`, it downloads the official release binary from the [yt-dlp GitHub releases](https://github.com/yt-dlp/yt-dlp/releases/latest) into `~/.cache/source-anything/bin/` (disable with `--no-install` or `SOURCE_ANYTHING_NO_INSTALL=1`). `ffmpeg`/`ffprobe` are optional and never auto-installed; they enable merged 1080p downloads and `--section` clipping. Without `ffmpeg`, yt-dlp falls back to the best single-file format up to `--max-height`. Logs go to stderr so `--json` output stays clean.
+
+| Setting | Effect |
+|---|---|
+| `SOURCE_ANYTHING_CACHE` | Override the cache directory (default `~/.cache/source-anything`). |
+| `YT_DLP=/path/to/yt-dlp` | Use a specific yt-dlp binary. |
+| `SOURCE_ANYTHING_NO_INSTALL=1` or `--no-install` | Disable yt-dlp auto-install. |
+
+### `sa.py find SUBJECT`
+
+Proactive shot finder. Runs YouTube search (yt-dlp flat search, no API key) and the keyless open sources (Wikimedia Commons, Openverse, Internet Archive, NASA via `scout.py`) at the same time, then groups candidates by shot angle.
+
+```bash
+# Plain subject search: top results
+python3 skills/source-anything/scripts/sa.py find "Lewis Hamilton"
+
+# Motorsport pack: group by angle and download the top 2 YouTube candidates per angle
+python3 skills/source-anything/scripts/sa.py find "Lewis Hamilton" --pack motorsport --download 2
+
+# Custom angles override the pack; also pull top open-source results
+python3 skills/source-anything/scripts/sa.py find "India vs Australia 2023 World Cup final" \
+  --angles "wicket,celebration,crowd" --download 2 --download-open 2 --out footage/ind-aus-2023
+
+# Generic shot angles, NASA and Internet Archive only, machine-readable
+python3 skills/source-anything/scripts/sa.py find "Artemis" --shots --sources nasa,archive --kind all --json
+```
+
+| Flag | Default | Notes |
+|---|---|---|
+| `--pack NAME` | — | Built-in pack: `generic`, `motorsport`, `cricket`, `football`, `american-football`, `rugby`, `basketball`. |
+| `--angles "a,b,c"` | — | Custom shot angles/types, overriding the pack, e.g. `"onboard,overtakes,podium,helmet,interview"`. |
+| `--shots` | — | Use the `generic` pack when neither `--pack` nor `--angles` is given. Without any of the three, `find` does a plain subject search — except that a subject ending in "best shots", "best moments", "top clips" or "top highlights" is trimmed and treated as the chosen pack (or `--shots`). |
+| `--kind video\|image\|all` | `all` | Media kind for open sources. |
+| `--sources LIST` | `all` | Comma list from `youtube,wikimedia,openverse,archive,nasa`, or `all`. |
+| `--per-angle N` | `3` | YouTube candidates returned per shot angle. |
+| `--open-limit N` | `5` | Candidates per open source. |
+| `--download N` | off | Download up to the top N YouTube candidates per angle, falling through to the next candidate if one fails. |
+| `--download-open N` | off | Download up to the top N open-source results (direct media from Wikimedia/Openverse, NASA asset manifests, Internet Archive video files). |
+| `--max-duration SECONDS` | `1800` | When downloading, skip YouTube candidates longer than this and move to the next candidate; `0` disables the limit. |
+| `--out DIR` | `footage/<subject-slug>` when downloading | Output folder. |
+| `--max-height N` | `1080` | Maximum video height for yt-dlp downloads. |
+| `--max-mb N` | `0` (unlimited) | Maximum file size in MB for direct downloads; `0` is unlimited. |
+| `--no-install` | off | Do not auto-install yt-dlp. |
+| `--json` | off | Machine-readable output. |
+
+Packs and their shot angles:
+
+| Pack | Angles |
+|---|---|
+| `generic` | highlights, best moments, skills, celebration, interview, behind the scenes, slow motion, iconic moments |
+| `motorsport` | onboard, overtakes, pole lap, podium celebration, helmet, race start, interview, title win |
+| `cricket` | batting, bowling, wicket, six, century celebration, crowd, interview, training |
+| `football` | goals, skills, celebration, crowd, interview, training, press conference |
+| `american-football` | touchdowns, catches, celebration, interview, draft highlights, mic'd up |
+| `rugby` | tries, big hits, celebration, interview, scrum, crowd |
+| `basketball` | dunks, three pointers, celebration, crossover, interview, crowd |
+
+`find` writes `sources.json` and `CREDITS.md` in the output folder whenever it downloads.
+
+### `sa.py download URL [URL ...]`
+
+Downloads media from direct URLs, yt-dlp-supported sites (YouTube, Vimeo, Dailymotion, etc.) and pages with embedded players. Auto behaviour for a page URL: direct media URLs are fetched in pure Python; otherwise `yt-dlp` is tried first, then the embedded extractor.
+
+```bash
+python3 skills/source-anything/scripts/sa.py download "URL" --out downloads
+python3 skills/source-anything/scripts/sa.py download "URL" --out footage/race --section 00:04:25-00:04:43
+python3 skills/source-anything/scripts/sa.py download "https://example.com/launch" --embedded --limit 3 --out footage/launch
+```
+
+| Flag | Default | Notes |
+|---|---|---|
+| `--out DIR` | `downloads` | Output folder. |
+| `--embedded` | off | Skip page-level yt-dlp; parse the page HTML for embedded media. |
+| `--section START-END` | — | e.g. `00:04:25-00:04:43`; timestamp or seconds; requires ffmpeg (yt-dlp download path). |
+| `--max-height N` | `1080` | Maximum video height for yt-dlp downloads. |
+| `--max-mb N` | `0` (unlimited) | Maximum file size in MB for direct downloads; `0` is unlimited. |
+| `--limit N` | `1` | How many embedded candidates to pull when using `--embedded`. |
+| `--no-install` | off | Do not auto-install yt-dlp. |
+| `--json` | off | Machine-readable output. |
+
+**Embedded extractor.** Parses `<video>`/`<source>` tags, Open Graph and Twitter video meta, JSON-LD `VideoObject` `contentUrl`/`embedUrl`, inline player config URLs (`.mp4`, `.webm`, `.mov`, `.m4v`, `.m3u8`, `.mpd`) and player `<iframe>`s. Stream and iframe candidates are delegated to `yt-dlp`; plain direct-media candidates are fetched with Python `urllib` using the page as `Referer`. No browser automation. The extractor also detects CC/licence links on the page when present.
+
+Each successful download appends an entry to `<out>/sources.json` and regenerates `<out>/CREDITS.md` (`license`, `license_url`, `rights_note`, `method`, `section` and file facts). The schema is in [rights.md](rights.md).
+
+### `sa.py inspect URL [URL ...]` and `sa.py doctor`
+
+```bash
+# List embedded/direct media candidates without downloading: kind, source, URL, licence link, page title
+python3 skills/source-anything/scripts/sa.py inspect "https://example.com/press-kit" --json
+
+# Show Python version, yt-dlp path/version, ffmpeg/ffprobe availability, cache dir
+python3 skills/source-anything/scripts/sa.py doctor
+python3 skills/source-anything/scripts/sa.py doctor --install --json   # install yt-dlp into the cache if missing
+```
+
+## 2. Query grammar
 
 Build every query from four slots:
 
@@ -26,7 +125,7 @@ Vary one slot at a time. If the official name fails, try the nickname, sponsor n
 - People and places: diacritics, transliterations, former names, rebrands (`Hotstar` → `JioHotstar`, `Europa League` → `UEFA Europa League`).
 - Products: codename, model number, regional name.
 
-## 2. Web search operators
+## 3. Web search operators
 
 Search engines differ slightly; these work in most and in agent web-search tools:
 
@@ -45,9 +144,11 @@ Search engines differ slightly; these work in most and in agent web-search tools
 
 Search operators are hints, not guarantees. If a site's search engine ignores a filter, switch to its own API or search page.
 
-## 3. YouTube: discovery, inspection, clipping
+## 4. YouTube: discovery, inspection, clipping
 
-YouTube is where most real-world footage surfaces first, especially sport, launches, interviews and scene packs. Use it for discovery by default; download only what you are entitled to download and use.
+YouTube is where most real-world footage surfaces first, especially sport, launches, interviews and scene packs. Use it for discovery and download through `sa.py` or `yt-dlp`, record the licence signal, and let the user decide on use.
+
+If `yt-dlp` is not on `PATH`, run `python3 skills/source-anything/scripts/sa.py doctor --install`; the binary lands in `~/.cache/source-anything/bin/` (the file name varies by platform, e.g. `yt-dlp_macos` on macOS, `yt-dlp.exe` on Windows).
 
 ### Search filters
 
@@ -71,7 +172,7 @@ Quotes favour exact phrases and a leading minus removes a word in YouTube search
 
 ### Metadata-only discovery with `yt-dlp`
 
-No download, no API key. Start with a small batch and widen only if needed:
+No download, no API key. `sa.py find` already runs flat YouTube searches per angle; for hand-tuned queries start with a small batch and widen only if needed:
 
 ```bash
 yt-dlp "ytsearch12:India vs Australia 2023 World Cup final highlights" \
@@ -106,17 +207,24 @@ yt-dlp --skip-download --write-subs --write-auto-subs \
   -o "work/%(id)s.%(ext)s" "URL"
 ```
 
-### Clipping only the seconds you need
+### Downloading selected moments
 
-When you are authorised to download, try a section download first:
+Try a section download first. With `sa.py` (requires `ffmpeg` on the yt-dlp path):
 
 ```bash
-yt-dlp -f "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080]" \
-  --download-sections "*00:04:25-00:04:43" --force-keyframes-at-cuts \
-  --merge-output-format mp4 -o "assets/%(id)s.%(ext)s" "URL"
+python3 skills/source-anything/scripts/sa.py download "URL" \
+  --section 00:04:25-00:04:43 --max-height 1080 --out assets
 ```
 
-If section downloads fail (some live, premiere or DRM-protected videos), do not bypass the protection. Download the full file only if you are allowed to, then trim locally:
+Or with `yt-dlp` directly:
+
+```bash
+yt-dlp -f "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/b[height<=1080]/b" \
+  --download-sections "*00:04:25-00:04:43" --force-keyframes-at-cuts \
+  --merge-output-format mp4 -o "assets/%(id)s [%(section_start)s-%(section_end)s].%(ext)s" "URL"
+```
+
+If a section download fails (some live, premiere or DRM-protected videos), do not try to bypass the protection. Fall back to the full file when it downloads normally, then trim locally:
 
 ```bash
 # Fast, keyframe-aligned copy
@@ -126,7 +234,7 @@ ffmpeg -ss 00:04:25 -i full.mp4 -t 18 -c copy clip.mp4
 ffmpeg -i full.mp4 -ss 00:04:25 -t 18 -c:v libx264 -preset fast -crf 18 -c:a aac -b:a 192k clip.mp4
 ```
 
-For multiple moments, run `--download-sections` once per range or cut each from the full file. Record source URL and exact timecodes in `sources.json`.
+For multiple moments, run `--download-sections` once per range or cut each from the full file. Record source URL, exact timecodes and the licence signal in `sources.json`; `sa.py` does this automatically for downloads it makes.
 
 ### `yt-dlp` etiquette
 
@@ -134,42 +242,45 @@ For multiple moments, run `--download-sections` once per range or cut each from 
 - Some channels or networks trigger "confirm you are not a bot". Wait and retry later, use a browser where a human could pass the check, or move to another source. Never use browser cookies or spoofed clients to get around a block.
 - Heavy listing can trigger rate limits that last hours. Prefer channel pages and playlists over dozens of searches.
 - Keep `yt-dlp` current; YouTube changes break old versions.
-- Downloading a video does not change its licence. A Creative Commons mark, explicit permission or your own footage is what makes reuse lawful; otherwise treat it as tier C.
+- Downloading a video does not change its licence. A Creative Commons mark or explicit permission is a positive licence signal; otherwise record it as flagged (tier C). `sa.py` stores the signal in `sources.json`; the user decides on clearance.
 
-## 4. Scene packs and clip compilations
+## 5. Scene packs and clip compilations
 
 A "scene pack" is a compilation of short clips from a film, series, anime, game, stream or event, usually re-uploaded by a fan for edits. The uploader almost never owns the underlying footage, so a title like "no copyright" or "free to use" is a claim, not a licence.
 
-**Use scene packs to discover, not to clear:**
+**Use scene packs to find shots, and record where each one comes from:**
 
 1. Search for `"<title>" scene pack`, `"<title>" clip pack`, `"<franchise>" green screen pack`, `"<title>" no copyright clips`, `"<topic>" b-roll pack`.
-2. Use `yt-dlp` metadata-only discovery to scan titles, descriptions and chapters. Check the channel's About/description for an actual licence statement, permission or original-creator status.
+2. Use `sa.py find "<title> scene pack" --download 2`, `sa.py inspect` or `yt-dlp` metadata-only discovery to scan titles, descriptions and chapters. Check the channel's About/description for an actual licence statement, permission or original-creator status.
 3. Trace each useful shot to its original source: the studio/publisher trailer, the official press kit, the game publisher's asset page, the league or team channel, or a stock/CC library.
-4. Use only shots whose original source is open/cleared, or whose reuse is permitted for your specific output. If neither is true, keep the pack as a reference for a shot list or recreate the look with cleared footage.
+4. Record both signals in `sources.json` (the fan upload and the original rights holder) and tell the user. If they need a cleaner licence position, point to the alternatives below.
 
-**Cleaner alternatives to fan packs**
+**Cleaner routes when a fan pack's licence signal is not enough**
 
 - Publisher/studio press portals and official trailers; game press kits from the publisher's newsroom.
 - Pexels, Pixabay, Mixkit and Coverr for generic B-roll and green-screen elements.
 - Wikimedia Commons and Internet Archive for open/archival material.
 - NASA, ESA and museum open access for science and space.
-- Your own capture from a game or software you are licensed to capture, labelled if from a pre-release.
+- The user's own capture from a game or software they are licensed to capture, labelled if from a pre-release.
 
-If a client insists on a specific copyrighted scene, that is a clearance conversation, not a search problem.
+If the user needs a cleared copy of a specific copyrighted scene, that is a clearance conversation with the rights holder; name the route for them.
 
-## 5. Open archive recipes
+## 6. Open archive recipes
 
-### `scout.py` (no keys)
+### `scout.py` and `sa.py find` (no keys)
 
 ```bash
-# Video candidates from all four sources (Openverse is images-only, so it is skipped)
-python3 scripts/scout.py "cricket highlights" --kind video --limit 5
+# One-pass finder: YouTube + all open sources, grouped by angle, with downloads
+python3 skills/source-anything/scripts/sa.py find "cricket century" --angles "batting,celebration,crowd" --download-open 2
+
+# Standalone scout: video candidates from open sources (Openverse is images-only, so it is skipped)
+python3 skills/source-anything/scripts/scout.py "cricket highlights" --kind video --limit 5
 
 # Restrict sources and get JSON for downstream filtering
-python3 scripts/scout.py "Apollo 11" --kind all --source wikimedia,archive,nasa --limit 8 --json
+python3 skills/source-anything/scripts/scout.py "Apollo 11" --kind all --source wikimedia,archive,nasa --limit 8 --json
 
 # Use a source-specific Lucene query with Internet Archive
-python3 scripts/scout.py "collection:(prelinger) AND title:(factory)" --source archive --kind video --json
+python3 skills/source-anything/scripts/scout.py "collection:(prelinger) AND title:(factory)" --source archive --kind video --json
 ```
 
 What each source covers:
@@ -183,17 +294,17 @@ What each source covers:
 
 Notes:
 
-- Results are **candidates**. `scout.py` surfaces licences but cannot verify them; open the page.
+- Results are **candidates**. `scout.py` and `sa.py` surface licence metadata but cannot verify it; open the page.
+- `sa.py find` filters open-source hits to titles that mention most of the subject and ranks them by title relevance; standalone `scout.py` returns the raw API results. `find` also downloads the top open result first when `--download-open` is used, so subject names matter: use `"Apollo 11"`, not `"moon stuff"`.
 - Wikimedia search occasionally returns `cirrussearch-too-busy-error`; the script retries, then reports it under `errors`. Retry later or use category pages.
 - Internet Archive plain queries look in title and subject to cut noise; full-text search is much broader and much messier. If an item looks right but is missing, try explicit `description:(...)`.
-- NASA's search result does not include the final file. Fetch the asset manifest:
-  `curl -sS "https://images-api.nasa.gov/asset/<nasa_id>"` and pick the `~orig` / `~large` rendition.
+- NASA's search result does not include the final file. `sa.py find --download-open` resolves the asset manifest for you; by hand, fetch `curl -sS "https://images-api.nasa.gov/asset/<nasa_id>"` and pick the `~orig` / `~large` rendition.
 - Set a contactable User-Agent if you call these APIs heavily: `export SOURCE_ANYTHING_UA="your-project/1.0 (you@example.com)"`.
 
 ### Wikimedia Commons by hand
 
 ```bash
-curl -sS -A "source-anything/0.1 (media research)" \
+curl -sS -A "source-anything/0.2 (media research)" \
   "https://commons.wikimedia.org/w/api.php?action=query&format=json&formatversion=2&generator=search&gsrsearch=cricket%20filetype:video&gsrnamespace=6&gsrlimit=5&prop=imageinfo&iiprop=url%7Cmime%7Cextmetadata&iiurlwidth=640"
 ```
 
@@ -214,13 +325,13 @@ curl -sS "https://archive.org/metadata/<identifier>" | python3 -c \
 ```
 
 - Direct file URL shape: `https://archive.org/download/<identifier>/<file name>` (URL-encode spaces).
-- `licenseurl` is absent on many items. An item can be public domain, infringing, or orphaned; the item description and collection notes are your evidence. If rights are unclear, treat it as tier C and find another source.
+- `licenseurl` is absent on many items. An item can be public domain, infringing, or orphaned; the item description and collection notes are your evidence. If rights are unclear, record it as flagged tier C and tell the user.
 - Prefer MP4/M4V derivatives when present; OGV/MPEG-2 originals may be huge.
 
 ### Openverse by hand
 
 ```bash
-curl -sS -A "source-anything/0.1 (media research)" \
+curl -sS -A "source-anything/0.2 (media research)" \
   "https://api.openverse.org/v1/images/?q=cricket&page_size=5"
 ```
 
@@ -232,28 +343,28 @@ The API also has `/v1/audio/` (CC music and SFX), but no video endpoint. Anonymo
 - **The Met:** `https://collectionapi.metmuseum.org/public/collection/v1.1/search?q=<query>&hasImages=true&limit=10` — the old `/v1/search` was retired on 2026-10-01. Only objects flagged public domain are open access.
 - **Flickr:** public feeds (`flickr.com/services/feeds/photos_public.gne?tags=<tag>&format=json&nojsoncallback=1`) need no key but are tag-limited. Full search and Commons filtering need a free API key.
 
-## 6. Reddit and community leads
+## 7. Reddit and community leads
 
 - `site:reddit.com/r/<subreddit> "<entity>" highlights` often surfaces clips faster than YouTube search.
 - Reddit search supports qualifiers such as `title:` (and `flair:` on many subreddits); sort by Top → All time for the canonical moment.
 - Streamable, X, TikTok and streamable mirrors disappear and are watermarked. Use them to identify the exact date, minute and rights holder, then find the official version.
 - Subreddit names change and some are restricted. If one returns nothing, search Reddit globally for the entity name.
 
-## 7. Verify before you commit
+## 8. Verify before you deliver
 
 Run this checklist on every finalist:
 
 1. **Entity check** — exact team/player, event + season + date, product model, venue. Read the description, not just the title.
 2. **Frame check** — thumbnail or contact sheet at the actual crop; no watermark, wrong kit, wrong sponsor, wrong year, stray caption or letterbox.
 3. **File check** — `ffprobe` for codec, resolution, frame rate and duration; decode check with `ffmpeg -v error -i file -f null -`.
-4. **Rights check** — licence line on the source page, author/credit, restrictions (editorial, NC, ND, SA, no AI, platform-only). Screenshot or quote the evidence if the page is likely to change.
-5. **Provenance check** — page URL, direct file URL, download date, timecode, credit line. Do it now; it is much harder after the edit is rendered.
+4. **Licence signal check** — licence line on the source page, author/credit, restrictions (editorial, NC, ND, SA, no AI, platform-only). Screenshot or quote the evidence if the page is likely to change.
+5. **Provenance check** — page URL, direct file URL, download date, timecode, credit line. `sa.py` writes these on download; add `shot`, `beat`, `changes` and any clip timecode by hand.
 
 If candidate footage shows two teams in generic kits with no scoreboard, no readable signage and a vague description, assume it is the wrong match until proven otherwise.
 
-## 8. Stop rules and fallbacks
+## 9. Stop rules and fallbacks
 
-Stop searching a source after two failed queries or two blocked attempts. Then:
+Stop searching a source after two failed queries or two blocked attempts. Never work around DRM, paywalls, logins or bot challenges; move on instead. Then:
 
 1. Switch source (official → archive → stock → platform).
 2. Reword one slot: use a different name, date-range, language or asset type.

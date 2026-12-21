@@ -2,6 +2,8 @@
 
 Checked 2026-12-21. Access rules and licences change; the item page always beats this table. "No key" means an agent can search without an account, not that plain `curl` will always get through: many sites challenge bots. When a site blocks you, use its API, open it in a browser, or move to the next source. Do not bypass challenges.
 
+Licence notes below are factual signals, not clearance: the user decides whether to use an asset and is responsible for permissions and compliance. See [DISCLAIMER.md](../DISCLAIMER.md). For one-pass searching and downloading, use `python3 skills/source-anything/scripts/sa.py find "<subject>" [--pack NAME] [--download N]` and `sa.py download URL`; `scout.py` remains available standalone.
+
 ## Route by need
 
 | Need | First stop | Then | If nothing fits |
@@ -9,12 +11,12 @@ Checked 2026-12-21. Access rules and licences change; the item page always beats
 | Generic B-roll | Pexels, Mixkit, Coverr | Pixabay, Wikimedia Commons | Design a motion graphic or generate and label it |
 | A named person, team, brand, product or place | Their own site, newsroom, press kit or official channel | Wikimedia Commons, Openverse, news wires | Licensed agency or recreate |
 | A launch, keynote or event | Official event page, newsroom and YouTube channel | Trade press and attendee footage | Press assets from the exhibitor or organiser |
-| Sport highlights or moments | Official league, team, federation or broadcaster channels | Wikimedia Commons, Internet Archive, fan communities | Licensed sport wires (tier C by default) |
+| Sport highlights or moments | Official league, team, federation or broadcaster channels | Wikimedia Commons, Internet Archive, fan communities | Licensed sport wires (match footage is usually flagged tier C) |
 | History or archive | Internet Archive, Library of Congress, national archives, Wikimedia Commons | BFI, NFB, museums, Europeana | Licensed archive house |
 | Science, space, nature | NASA, ESA/Hubble/Webb, NOAA, USGS, Smithsonian | Wikimedia Commons, Openverse | Licensed agency or recreate with data |
 | Photos or illustrations | Wikimedia Commons, Openverse, Unsplash, Pexels | Museum open access, Flickr Commons | Official press image or generate |
 | Music or sound effects | Freesound (CC0 filter), Mixkit, Pixabay | Incompetech, Free Music Archive, Jamendo, ccMixter | Licensed library or generate |
-| Reference or pacing | film-grab, ShotDeck, Mobbin, Refs | Are.na, Vimeo Staff Picks | Study only — never put frames in the output |
+| Reference or pacing | film-grab, ShotDeck, Mobbin, Refs | Are.na, Vimeo Staff Picks | Reference only — do not ship frames as footage |
 
 ## 1. Stock footage and photos (generic)
 
@@ -52,12 +54,14 @@ Checked 2026-12-21. Access rules and licences change; the item page always beats
 
 | Source | Best for | How to use it |
 |---|---|---|
-| YouTube | Official channels, keynotes, highlights, interviews, press conferences, scene packs | Official channels and playlists first. For search, use the Filters panel and `yt-dlp` metadata-only discovery (see `search-playbooks.md`). Downloading is governed by YouTube's terms and the rights holder's licence; downloading is not a reuse licence. |
+| YouTube | Official channels, keynotes, highlights, interviews, press conferences, scene packs | Official channels and playlists first. For search, use the Filters panel, `sa.py find` and `yt-dlp` metadata-only discovery (see `search-playbooks.md`). Downloading is governed by YouTube's terms and the rights holder's licence; downloading is not a reuse licence. |
 | Vimeo | Brand films, shorts, animation, CC-licensed uploads | Search filters include licence; still verify on the page. API exists but is optional. |
 | Dailymotion | News and entertainment clips, especially in Europe and South Asia | Useful for discovery; check the uploader and original rights holder. |
 | Reddit | Fastest index of "which moment exists" and mirror links | Search `site:reddit.com/r/<sub> "<subject>"`; treat clips as leads to the original broadcaster, not as a licence. |
 | X, Instagram, TikTok | Live, locker-room, fan and brand clips | Many are phone-only, watermarked or not downloadable. Find the original uploader, request permission, or use the official channel version. |
 | [Liquipedia](https://liquipedia.net/) and [HLTV](https://www.hltv.org/) | Esports schedules, results and match context | Use for finding the event, teams and date; then find the official broadcast or publisher channel. |
+
+`sa.py find` searches YouTube and the open sources together and can download the top candidates per shot angle. `sa.py download URL` handles a direct media URL, a yt-dlp-supported site or a page with an embedded player (`--embedded` parses the page HTML; `sa.py inspect URL` lists candidates first). A download is an action, not a licence: record the signal and let the user decide on clearance.
 
 ## 4. Images, logos, GIFs and screenshots
 
@@ -88,13 +92,14 @@ Almost every major launch has an official replay, a launch film, and a press kit
 | SpaceX | [SpaceX Updates](https://www.spacex.com/updates) | Launch and Starship webcasts, mission recaps; pair with NASA footage for crewed missions. |
 | Amazon devices | [About Amazon — Devices](https://www.aboutamazon.com/news/devices) | Device launch events, product news, press materials. |
 | Event stages | [CES](https://www.ces.tech/) · [MWC Barcelona](https://www.mwcbarcelona.com/) · [IFA](https://www.ifa-berlin.com/) | Keynotes and exhibitor showcases; reusable assets usually live on the exhibitor's own newsroom. |
-| Trade press | [The Verge](https://www.theverge.com/) · [TechCrunch](https://techcrunch.com/) | Hands-ons, event recaps, launch coverage. Copyrighted editorial — embed or ask, do not treat as stock. |
+| Trade press | [The Verge](https://www.theverge.com/) · [TechCrunch](https://techcrunch.com/) | Hands-ons, event recaps, launch coverage. Copyrighted editorial — embed, credit or clear; it is not stock. |
 
 **Finder patterns for launches**
 
 - `<brand> newsroom <product> press kit`, `<product> press assets`, `<brand> media kit`, `<brand> brand guidelines`
 - `<event> <year> keynote full`, `<product> launch film`, `<product> official trailer`, `<product> hands-on`
 - `site:youtube.com "<product>" keynote`; then open the official channel's Videos or Playlists tab.
+- To pull media embedded on a press or launch page, run `sa.py inspect URL` to list candidates and `sa.py download URL --embedded` to fetch them; the extractor records CC/licence links when present.
 - Press rooms live under paths such as `/newsroom`, `/news`, `/press`, `/media`, `/brand` or `/investors`; find them by search instead of guessing deep links.
 
 ## 6. Anything else: entity cheat sheet
@@ -107,8 +112,8 @@ Almost every major launch has an official replay, a launch film, and a press kit
 | Product or device | Brand press kit, launch event, official product film and renders | Wikimedia Commons product photos, Openverse | Reviewer footage (The Verge, MKBHD, etc.) — embed/ask; stock lookalikes are not the product |
 | History, politics, conflict | Government and institutional archives | Internet Archive, Library of Congress, NARA, IWM, national archives, Wikimedia Commons, BFI | Getty, Reuters, AP, CriticalPast and other licensed archives |
 | Science, health, nature | NASA, ESA, NOAA, USGS, universities, journals' press offices | Wikimedia Commons, Openverse, museum open access | Licensed science libraries; recreate diagrams/charts from data |
-| Film, TV, game or anime | Studio/publisher press site, official trailer and channel, game press kit | Wikimedia Commons stills/logos (limited), Internet Archive for old/public-domain works | Fan scene packs (rights unclear), official clips; game capture from publisher or your own capture |
-| Music artist or tour | Label/artist press site, official channels, festival press office | Wikimedia Commons photos, archive concert footage | Broadcaster/festival clips, wires (tier C unless licensed) |
+| Film, TV, game or anime | Studio/publisher press site, official trailer and channel, game press kit | Wikimedia Commons stills/logos (limited), Internet Archive for old/public-domain works | Fan scene packs (usually flagged tier C), official clips; game capture from publisher or your own capture |
+| Music artist or tour | Label/artist press site, official channels, festival press office | Wikimedia Commons photos, archive concert footage | Broadcaster/festival clips, wires (usually flagged tier C; licensed routes for clearance) |
 
 ## 7. Audio quick picks (adjacent, not the main job)
 
@@ -119,9 +124,9 @@ Almost every major launch has an official replay, a launch film, and a press kit
 | One-search CC audio | [Openverse audio](https://openverse.org/) API | Can be slow; licence varies per track. |
 | Non-commercial only | [BBC Sound Effects](https://sound-effects.bbcrewind.co.uk/) | RemArc licence bars commercial use; do not ship in paid or sponsored work. |
 
-## 8. Reference and taste (study only)
+## 8. Reference and taste (research only)
 
-Use these to decide pacing, framing, colour or UI — never copy frames into the output.
+Use these to decide pacing, framing, colour or UI — they are research references, not footage to ship as your own.
 
 - [film-grab](https://film-grab.com/) — film frames by title
 - [ShotDeck](https://shotdeck.com/) — searchable film stills (paid account)
@@ -130,4 +135,4 @@ Use these to decide pacing, framing, colour or UI — never copy frames into the
 - [Are.na](https://www.are.na/) — moodboards and visual research
 - Vimeo Staff Picks — short-form craft
 
-Next: `sports.md` for league, team, federation and archive routes by sport; `search-playbooks.md` for commands; `rights.md` for the licence gate and provenance records.
+Next: `sports.md` for league, team, federation and archive routes by sport; `search-playbooks.md` for commands; `rights.md` for licence signals and provenance records.
