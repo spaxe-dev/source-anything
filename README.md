@@ -81,7 +81,7 @@ source-anything/
 ├── scripts/
 │   ├── run_evals.py                  # offline/live eval runner + loopback fixture checks
 │   └── check_docs.py                 # links, versions, disclaimers, CLI-doc coverage, policy scan
-├── .github/workflows/                # CI matrix (Ubuntu/macOS/Windows × Python 3.9/3.12/3.14) + manual live evals
+├── .github/workflows/                # CI matrix (Ubuntu 24.04/macOS/Windows × Python 3.9/3.12/3.14) + manual live evals
 └── skills/source-anything/
     ├── SKILL.md                      # the agent workflow
     ├── DISCLAIMER.md                 # copy shipped inside the installed skill
@@ -233,7 +233,7 @@ The agent-facing workflow is in [SKILL.md](skills/source-anything/SKILL.md), bac
 - **Open archives remain noisy and rate-limited.** Openverse may return `429`, Wikimedia CirrusSearch can be busy, Archive full-text is noisy (mitigated by title-first search and fallbacks) and NASA renditions vary in size. Failures are surfaced.
 - **Optional render requires a user-installed backend.** No Playwright, browser or Obscura binary is bundled or auto-installed; JS-only/MSE/DRM pages still fail cleanly without a backend, and no stealth/anti-detection or access-control bypass is supported.
 - **Licence signals are not clearance.** Normalization covers Creative Commons/CC0/PDM plus standard YouTube/NASA labels; stock/editorial/press-kit/custom licences stay raw text. Page evidence can be incomplete or wrong; verify at source.
-- **Benchmarks are early.** The eval harness ships 72 cases, offline fixture checks and a 10-case live baseline (small and volatile — live results drift by day/region/rate limits). Unit tests run offline on Linux; the CI matrix covers Linux/macOS/Windows with Python 3.9/3.12/3.14 but has not run on GitHub yet from this local build.
+- **Benchmarks are early.** The eval harness ships 72 cases, offline fixture checks and a 10-case live baseline (small and volatile — live results drift by day/region/rate limits). The CI matrix passes on GitHub-hosted Ubuntu 24.04, macOS and Windows with Python 3.9/3.12/3.14; Windows skips 35 POSIX-only fake-tool tests and the fake-tool section fixture check.
 - **Downloads still depend on third parties.** yt-dlp formats/403s change over time; H.264 preference can pick a lower resolution than VP9/AV1 when only low-res H.264 exists (`--transcode h264` helps); without ffmpeg there is no merge/section/codec check; occasional YouTube 403s are normal and reported.
 
 Full list with mitigations: [docs/limitations.md](docs/limitations.md).
@@ -243,7 +243,7 @@ Full list with mitigations: [docs/limitations.md](docs/limitations.md).
 - `python3 -m unittest discover -s tests -v` — offline unit/integration tests (no external network; local loopback fixtures only).
 - `python3 scripts/check_docs.py` — relative links, byte-identical DISCLAIMER copies, version alignment, SKILL frontmatter, CLI flag documentation, no-gatekeeping scan.
 - `python3 scripts/run_evals.py` — offline fixture regression baseline; `--check-fixtures` runs loopback CLI checks; `--mode live` is the opt-in, metadata-only live baseline.
-- `.github/workflows/ci.yml` — Ubuntu/macOS/Windows × Python 3.9/3.12/3.14; offline tests, syntax checks, docs checks, offline evals with thresholds.
+- `.github/workflows/ci.yml` — Ubuntu 24.04/macOS/Windows × Python 3.9/3.12/3.14; offline tests, syntax checks, docs checks, offline evals with thresholds.
 - `.github/workflows/live-evals.yml` — manual/weekly live eval, no secrets, uploads reports as artifacts.
 
 Baselines and how to add cases are in [evals/README.md](evals/README.md).

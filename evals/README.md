@@ -213,6 +213,6 @@ What failed in this run: `noresult-martian-cricket-world-cup` returned a real IC
 
 ## CI
 
-- `.github/workflows/ci.yml`: Ubuntu / macOS / Windows × Python 3.9 / 3.12 / 3.14 — offline unit tests, `py_compile` on all scripts, `scripts/check_docs.py`, and offline evals with `--check-fixtures` + thresholds. No network calls in CI jobs; only loopback `127.0.0.1` fixture traffic.
+- `.github/workflows/ci.yml`: Ubuntu 24.04 / macOS / Windows × Python 3.9 / 3.12 / 3.14 — offline unit tests, `py_compile` on all scripts, `scripts/check_docs.py`, and offline evals with `--check-fixtures` + thresholds. No network calls in CI jobs; only loopback `127.0.0.1` fixture traffic. Windows skips the 35 POSIX-shebang fake-tool unit tests and the fake-tool section fixture; its offline eval still passes with 70/71 behaviour.
 - `.github/workflows/live-evals.yml`: manual dispatch or weekly cron, no secrets, installs yt-dlp, runs the bounded live eval with `--check-fixtures`, uploads `evals/live-report.*` as artifacts. It does not commit results back.
 - `tests/test_docs_consistency.py` also runs all docs checks, so drift fails unit tests as well as the explicit `check_docs.py` step.
