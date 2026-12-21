@@ -1,8 +1,8 @@
 # Source Anything evals report - offline fixture baseline
 
 - **Mode:** Offline fixture mode: candidates are hand-authored mock results for scorer/harness regression; they are NOT a measurement of live retrieval quality.
-- **Generated (UTC):** 2026-12-21T18:43:50Z
-- **Code commit:** `5d20f93` (dirty working tree)
+- **Generated (UTC):** 2026-12-21T18:45:51Z
+- **Code commit:** `478022a` (clean)
 - **Environment:** Python 3.14.10 on Linux 7.3.8-arch1-1 (x86_64)
 - **Dataset:** 72 cases in `evals/cases.jsonl` (sha256 `1d60e642e0d7`)
 - **Scorer:** `heuristic-keyword-v1`
