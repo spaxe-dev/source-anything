@@ -562,6 +562,24 @@ class LiveSelectionTests(unittest.TestCase):
         self.assertNotIn("--shots", best)
         self.assertNotIn("--pack", best)
 
+    def test_code_dirty_lines_ignores_generated_reports(self) -> None:
+        porcelain = "\n".join(
+            [
+                " M evals/report.md",
+                " M evals/live-report.json",
+                "?? evals/ci-report.md",
+                " M README.md",
+                " M scripts/run_evals.py",
+                "A  evals/cases.jsonl",
+                "",
+            ]
+        )
+        self.assertEqual(
+            run_evals.code_dirty_lines(porcelain),
+            ["README.md", "scripts/run_evals.py", "evals/cases.jsonl"],
+        )
+        self.assertEqual(run_evals.code_dirty_lines(""), [])
+
     def test_live_config_defaults_are_bounded(self) -> None:
         parser = run_evals.build_parser()
         args = parser.parse_args(["--mode", "live"])

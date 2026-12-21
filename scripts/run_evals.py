@@ -170,6 +170,32 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+GENERATED_REPORT_PATHS = {
+    "evals/report.md",
+    "evals/report.json",
+    "evals/live-report.md",
+    "evals/live-report.json",
+    "evals/ci-report.md",
+    "evals/ci-report.json",
+}
+
+
+def code_dirty_lines(porcelain_text: str) -> List[str]:
+    """Return changed paths that are not generated eval report outputs."""
+    changed: List[str] = []
+    for line in porcelain_text.splitlines():
+        if not line.strip():
+            continue
+        path = line[3:].strip() if len(line) > 3 else line.strip()
+        if " -> " in path:
+            path = path.split(" -> ", 1)[1]
+        path = path.strip('"')
+        if path in GENERATED_REPORT_PATHS:
+            continue
+        changed.append(path)
+    return changed
+
+
 def git_info() -> Tuple[str, Optional[bool]]:
     try:
         commit = subprocess.run(
@@ -184,7 +210,9 @@ def git_info() -> Tuple[str, Optional[bool]]:
             timeout=10,
             cwd=str(ROOT),
         )
-        return commit.stdout.strip() or "unknown", bool(dirty.stdout.strip())
+        # Regenerating a tracked baseline report is not a code change, so it does
+        # not make the code commit "dirty" in the report header.
+        return commit.stdout.strip() or "unknown", bool(code_dirty_lines(dirty.stdout))
     except Exception:  # noqa: BLE001
         return "unknown", None
 
