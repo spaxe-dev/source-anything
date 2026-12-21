@@ -1192,6 +1192,46 @@ class SaRenderIntegrationTests(unittest.TestCase):
         payload = json.loads(stdout.getvalue())
         self.assertIn("pip install playwright && playwright install chromium", payload["pages"][0]["error"])
 
+    def test_extract_embedded_parses_wikimedia_pd_template_as_page_rights(self) -> None:
+        html = """
+        <html><head><title>File:San Francisco Earthquake 1906.webm</title></head><body>
+        <div class="licensetpl"><span class="licensetpl_short">Public domain</span>
+        <span class="licensetpl_long">This work is in the public domain in the United States.</span></div>
+        <video controls src="/w/video/SF1906.webm"></video>
+        </body></html>
+        """
+        result = embed.extract_embedded(
+            html, "https://commons.wikimedia.org/wiki/File:San_Francisco_Earthquake_1906.webm"
+        )
+        signal = result["license"]
+        self.assertIsNone(signal["spdx"])
+        self.assertIn("Public domain", signal["label"])
+        self.assertEqual(signal["scope"], "page-level")
+        self.assertEqual(signal["confidence"], "high")
+        self.assertEqual(signal["source"], "wikimedia:license-template")
+        self.assertEqual(signal["rights_basis"], "underlying-work")
+        self.assertIsNone(result["license_url"])
+        self.assertEqual([c["kind"] for c in result["candidates"]], ["direct"])
+
+    def test_extract_embedded_loc_rights_with_youtube_iframe_keeps_page_caution(self) -> None:
+        html = """
+        <html><head><title>San Francisco earthquake, 1906</title></head><body>
+        <iframe src="https://www.youtube.com/embed/abc123"></iframe>
+        <div class="item-rights"><h3>Rights &amp; Access</h3>
+        <p>No known restrictions on publication.</p></div>
+        </body></html>
+        """
+        result = embed.extract_embedded(html, "https://www.loc.gov/item/00694369/")
+        signal = result["license"]
+        self.assertIn("No known restrictions on publication", signal["label"])
+        self.assertEqual(signal["scope"], "page-level")
+        self.assertEqual(signal["confidence"], "high")
+        self.assertEqual(signal["source"], "loc:rights-statement")
+        self.assertEqual(signal["rights_basis"], "underlying-work")
+        self.assertIn("embedded player", signal["reason"])
+        self.assertNotIn("cleared", signal["reason"].lower())
+        self.assertEqual([c["kind"] for c in result["candidates"]], ["iframe"])
+
     def test_download_embedded_page_render_uses_browser_then_existing_download_logic(self) -> None:
         rendered = {
             "title": "Rendered Launch",

@@ -67,6 +67,10 @@ class DatasetTests(unittest.TestCase):
             "multi-angle",
             "embedded-pages",
             "downloads",
+            "research-guard",
+            "open-licensing",
+            "quality-filter",
+            "confidence-gate",
         ):
             self.assertIn(required, categories)
         behaviours = {case["expected_behavior"] for case in self.cases}
@@ -92,6 +96,16 @@ class DatasetTests(unittest.TestCase):
         self.assertGreaterEqual(sum(1 for case in self.cases if case["category"] == "niche-sport"), 4)
         self.assertGreaterEqual(sum(1 for case in self.cases if case["category"] == "non-english"), 4)
         self.assertGreaterEqual(sum(1 for case in self.cases if case["category"] == "no-result"), 3)
+        self.assertGreaterEqual(sum(1 for case in self.cases if case["category"] == "research-guard"), 3)
+        self.assertGreaterEqual(sum(1 for case in self.cases if case["category"] == "open-licensing"), 2)
+        self.assertGreaterEqual(sum(1 for case in self.cases if case["category"] == "quality-filter"), 2)
+        self.assertGreaterEqual(sum(1 for case in self.cases if case["category"] == "confidence-gate"), 2)
+        # Regression-guard cases are opt-in; the bounded default live subset stays at 10.
+        for category in ("research-guard", "open-licensing", "quality-filter", "confidence-gate"):
+            self.assertTrue(
+                all(not case.get("live_default") for case in self.cases if case["category"] == category),
+                category,
+            )
 
     def test_best_shots_and_grouped_cases_declare_cli_behaviour(self) -> None:
         best = [case for case in self.cases if case["expected_behavior"] == "find_best_shots_auto"]
@@ -118,6 +132,7 @@ class DatasetTests(unittest.TestCase):
         defaults = [case for case in self.cases if case.get("live_default")]
         self.assertGreaterEqual(len(defaults), 8)
         self.assertLessEqual(len(defaults), 15)
+        self.assertEqual(len(defaults), 10)
         self.assertTrue(all(case["live_needed"] for case in defaults))
         categories = {case["category"] for case in defaults}
         for expected in ("multi-angle", "cricket", "football", "rugby", "niche-sport", "launches", "archives", "people", "non-english", "no-result"):
@@ -231,6 +246,359 @@ class ScorerTests(unittest.TestCase):
                 run_evals.load_scorer(str(Path(tmp) / "does-not-exist.py"))
         self.assertEqual(run_evals.load_scorer(None).name, "heuristic-keyword-v1")
 
+    def test_candidate_height_resolution_and_license_classification(self) -> None:
+        self.assertEqual(run_evals.candidate_height({"height": 1080}), 1080)
+        self.assertEqual(run_evals.candidate_height({"resolution": "640x480"}), 480)
+        self.assertEqual(run_evals.candidate_height({"resolution": "1080p"}), 1080)
+        self.assertEqual(run_evals.candidate_height({"formats": [{"height": 360}, {"height": 1080}]}), 1080)
+        self.assertIsNone(run_evals.candidate_height({"title": "no resolution"}))
+
+        open_license = run_evals.candidate_license_info({"license": "Public domain"})
+        self.assertEqual(open_license["class"], "open")
+        self.assertTrue(open_license["known"])
+        pdm = run_evals.candidate_license_info({"license_spdx": "PDM-1.0"})
+        self.assertEqual(pdm["class"], "open")
+        cc0 = run_evals.candidate_license_info({"license": "CC0 1.0"})
+        self.assertEqual(cc0["class"], "open")
+        conditional = run_evals.candidate_license_info({"license": "CC BY-SA 4.0"})
+        self.assertEqual(conditional["class"], "conditional")
+        self.assertTrue(conditional["known"])
+        platform = run_evals.candidate_license_info(
+            {"license": "standard YouTube licence / not detected"}
+        )
+        self.assertEqual(platform["class"], "platform")
+        self.assertFalse(platform["known"])
+        unknown = run_evals.candidate_license_info({"license": "unknown - check the item page"})
+        self.assertEqual(unknown["class"], "unknown")
+        self.assertFalse(unknown["known"])
+
+    def test_research_guard_catches_misresolution_and_off_topic_homepage(self) -> None:
+        case = {
+            "id": "news", "category": "research-guard", "expected_behavior": "find_plain",
+            "expected_subject": "Tel Aviv protests December 2026", "expected_pack": None,
+            "expected_angles": ["general"], "expected_entity": "Tel Aviv protests December 2026",
+            "aliases": ["Tel Aviv protests"], "forbidden_terms": ["Hapoel", "football club"],
+            "research_guard": {
+                "forbidden_terms": ["Hapoel", "football", "soccer"],
+                "require_subject_terms": ["Tel Aviv"],
+            },
+        }
+        clean = {
+            "status": "ok", "exit_code": 0, "candidates": [
+                {"title": "Tel Aviv protests: crowds in the streets", "source": "youtube"}
+            ], "errors": [],
+            "observed": {
+                "subject": "Tel Aviv protests December 2026", "pack": None,
+                "angle_names": ["general"],
+                "research_entity": {"name": None, "resolved": False},
+                "research_candidates": [],
+            },
+        }
+        row = run_evals.evaluate_case(case, clean, self.scorer)
+        self.assertTrue(row["research_guard_ok"])
+        self.assertTrue(row["behavior_ok"])
+
+        misresolved = dict(
+            clean,
+            candidates=[
+                {"title": "Hapoel Tel Aviv players volunteer at farm", "source": "youtube"}
+            ],
+            observed={
+                "subject": "Tel Aviv protests December 2026", "pack": None,
+                "angle_names": ["general"],
+                "research_entity": {
+                    "name": "Hapoel Tel Aviv F.C.",
+                    "description": "Association football club in Israel",
+                    "resolved": True,
+                },
+                "research_candidates": [
+                    {
+                        "title": "Hapoel Tel Aviv players volunteer at farm",
+                        "found_on": "https://example.invalid/htafc/",
+                        "official": True,
+                        "downloadable": True,
+                    }
+                ],
+            },
+        )
+        bad = run_evals.evaluate_case(case, misresolved, self.scorer)
+        self.assertFalse(bad["research_guard_ok"])
+        self.assertFalse(bad["behavior_ok"])
+        self.assertIn("Hapoel", bad["behavior_reason"])
+        self.assertTrue(bad["wrong_entity_top3"])
+
+        # Generic b-roll query must not resolve to an encyclopedic entity.
+        generic_case = {
+            "id": "broll", "category": "research-guard", "expected_behavior": "find_plain",
+            "expected_subject": "rainy city street b-roll", "expected_pack": None,
+            "expected_angles": ["general"], "expected_entity": "rainy city street",
+            "aliases": ["rainy city street"], "forbidden_terms": ["list of songs"],
+            "research_guard": {"forbid_entity_resolution": True, "forbidden_terms": ["list of songs"]},
+        }
+        generic_bad = dict(
+            clean,
+            observed={
+                "subject": "rainy city street b-roll", "pack": None, "angle_names": ["general"],
+                "research_entity": {
+                    "name": "List of songs about New York City", "resolved": True
+                },
+                "research_candidates": [],
+            },
+        )
+        bad_generic = run_evals.evaluate_case(generic_case, generic_bad, self.scorer)
+        self.assertFalse(bad_generic["research_guard_ok"])
+        self.assertFalse(bad_generic["behavior_ok"])
+
+        # Off-topic downloadable homepage media from a research candidate.
+        apollo_case = {
+            "id": "apollo", "category": "research-guard", "expected_behavior": "find_plain",
+            "expected_subject": "Apollo 11 Moon landing", "expected_pack": None,
+            "expected_angles": ["general"], "expected_entity": "Apollo 11 Moon landing",
+            "aliases": ["Apollo 11", "Moon landing"], "forbidden_terms": ["Dragonfly", "Mars"],
+            "research_guard": {
+                "forbidden_terms": ["Dragonfly", "rotorcraft", "Mars"],
+                "require_subject_terms": ["Apollo"],
+                "forbid_homepage_media": True,
+            },
+        }
+        apollo_bad = dict(
+            clean,
+            candidates=[{"title": "Apollo 11 Moon landing highlights", "source": "archive"}],
+            observed={
+                "subject": "Apollo 11 Moon landing", "pack": None, "angle_names": ["general"],
+                "research_entity": {"name": "Apollo 11", "description": "NASA mission", "resolved": True},
+                "research_candidates": [
+                    {
+                        "title": "NASA Dragonfly rotorcraft over dunes",
+                        "found_on": "https://example.invalid/nasa/",
+                        "official": False,
+                        "downloadable": True,
+                    }
+                ],
+            },
+        )
+        bad_apollo = run_evals.evaluate_case(apollo_case, apollo_bad, self.scorer)
+        self.assertFalse(bad_apollo["research_guard_ok"])
+        self.assertFalse(bad_apollo["behavior_ok"])
+        self.assertIn("Dragonfly", bad_apollo["research_guard_reason"])
+
+    def test_quality_gate_catches_low_resolution_and_blur_cards(self) -> None:
+        case = {
+            "id": "quality", "category": "quality-filter", "expected_behavior": "find_plain",
+            "expected_subject": "F1 2026 Abu Dhabi GP podium", "expected_pack": None,
+            "expected_angles": ["general"], "expected_entity": "F1 2026 Abu Dhabi GP podium",
+            "aliases": ["Abu Dhabi", "podium"], "forbidden_terms": ["2025"],
+            "min_height": 1080,
+            "quality_forbidden_terms": ["blurred", "explainer"],
+            "require_top_quality": True,
+        }
+        base_observed = {
+            "subject": "F1 2026 Abu Dhabi GP podium", "pack": None, "angle_names": ["general"]
+        }
+        low_res = {
+            "status": "ok", "exit_code": 0, "errors": [], "observed": base_observed,
+            "candidates": [
+                {"title": "Abu Dhabi podium 2026", "source": "youtube", "height": 480},
+                {"title": "Abu Dhabi podium ceremony 2026", "source": "youtube", "height": 1080},
+            ],
+        }
+        row = run_evals.evaluate_case(case, low_res, self.scorer)
+        self.assertFalse(row["quality_ok"])
+        self.assertFalse(row["behavior_ok"])
+        self.assertIn("height 480", row["quality_reason"])
+        self.assertEqual(row["top_pick_height"], 480)
+        self.assertTrue(row["top3_usable"])
+
+        blur = {
+            "status": "ok", "exit_code": 0, "errors": [], "observed": base_observed,
+            "candidates": [
+                {
+                    "title": "Abu Dhabi podium 2026",
+                    "snippet": "Static BLURRED TO AVOID COPYRIGHT ISSUES card with channel branding",
+                    "source": "youtube",
+                    "height": 1080,
+                }
+            ],
+        }
+        blur_row = run_evals.evaluate_case(case, blur, self.scorer)
+        self.assertFalse(blur_row["quality_ok"])
+        self.assertFalse(blur_row["behavior_ok"])
+        self.assertIn("quality term", blur_row["quality_reason"])
+        self.assertIn("blurred", blur_row["top_pick_quality_reason"])
+
+        parsed_resolution = {
+            "status": "ok", "exit_code": 0, "errors": [], "observed": base_observed,
+            "candidates": [
+                {"title": "Abu Dhabi podium 2026", "source": "archive", "resolution": "640x360"}
+            ],
+        }
+        parsed_row = run_evals.evaluate_case(case, parsed_resolution, self.scorer)
+        self.assertFalse(parsed_row["quality_ok"])
+        self.assertIn("height 360", parsed_row["quality_reason"])
+
+        good = {
+            "status": "ok", "exit_code": 0, "errors": [], "observed": base_observed,
+            "candidates": [
+                {
+                    "title": "Abu Dhabi podium ceremony 2026",
+                    "source": "youtube",
+                    "height": 1080,
+                },
+                {"title": "Abu Dhabi podium 2026", "source": "youtube", "height": 720},
+            ],
+        }
+        good_row = run_evals.evaluate_case(case, good, self.scorer)
+        self.assertTrue(good_row["quality_ok"])
+        self.assertTrue(good_row["behavior_ok"])
+        self.assertEqual(good_row["low_quality_top3_count"], 1)
+
+    def test_license_ordering_catches_unknown_above_known_and_known_required(self) -> None:
+        case = {
+            "id": "open-order", "category": "open-licensing", "expected_behavior": "find_open_only",
+            "expected_subject": "1906 San Francisco earthquake archive film", "expected_pack": None,
+            "expected_angles": ["general"], "expected_entity": "1906 San Francisco earthquake",
+            "aliases": ["San Francisco", "1906", "earthquake"], "forbidden_terms": ["1989"],
+            "licence_ordering": {"expected_top": "known", "forbid_unknown_above_known": True},
+        }
+        observed = {
+            "subject": "1906 San Francisco earthquake archive film", "pack": None,
+            "angle_names": ["general"], "sources": ["wikimedia", "archive"],
+        }
+        wrong_order = {
+            "status": "ok", "exit_code": 0, "errors": [], "observed": observed,
+            "candidates": [
+                {
+                    "title": "1906 San Francisco earthquake survivors reunite 1978",
+                    "source": "archive",
+                    "license": "unknown - check the item page",
+                },
+                {
+                    "title": "San Francisco Earthquake Damage 1906",
+                    "source": "wikimedia",
+                    "license": "Public domain",
+                },
+            ],
+        }
+        bad = run_evals.evaluate_case(case, wrong_order, self.scorer)
+        self.assertFalse(bad["license_order_ok"])
+        self.assertFalse(bad["behavior_ok"])
+        self.assertIn("unknown", bad["license_order_reason"])
+        self.assertEqual(bad["license_top_class"], "unknown")
+
+        right_order = dict(wrong_order, candidates=list(reversed(wrong_order["candidates"])))
+        good = run_evals.evaluate_case(case, right_order, self.scorer)
+        self.assertTrue(good["license_order_ok"])
+        self.assertTrue(good["behavior_ok"])
+
+        open_only_case = dict(
+            case, licence_ordering={"expected_top": "open", "forbid_unknown_above_known": True}
+        )
+        cc_only = {
+            "status": "ok", "exit_code": 0, "errors": [], "observed": observed,
+            "candidates": [
+                {
+                    "title": "San Francisco 1906 earthquake aftermath",
+                    "source": "wikimedia",
+                    "license": "CC BY-SA 4.0",
+                }
+            ],
+        }
+        cc_row = run_evals.evaluate_case(open_only_case, cc_only, self.scorer)
+        self.assertFalse(cc_row["license_order_ok"])
+        self.assertFalse(cc_row["behavior_ok"])
+
+        no_known = {
+            "status": "ok", "exit_code": 0, "errors": [], "observed": observed,
+            "candidates": [
+                {
+                    "title": "San Francisco 1906 earthquake newsreel",
+                    "source": "archive",
+                    "license": "unknown - check the item page",
+                }
+            ],
+        }
+        none_row = run_evals.evaluate_case(case, no_known, self.scorer)
+        self.assertFalse(none_row["license_order_ok"])
+        self.assertIn("no open/CC licensed candidate", none_row["license_order_reason"])
+
+    def test_confidence_gate_blocks_low_confidence_and_allows_high_confidence(self) -> None:
+        base_case = {
+            "id": "gate", "category": "confidence-gate", "expected_behavior": "find_plain",
+            "expected_subject": "Kerch Bridge strike December 2026", "expected_pack": None,
+            "expected_angles": ["general"], "expected_entity": "Kerch Bridge strike December 2026",
+            "aliases": ["Kerch Bridge"], "forbidden_terms": ["Megalodon"],
+            "min_height": 1080,
+            "quality_forbidden_terms": ["commentary"],
+            "min_confidence": 0.6,
+        }
+        observed = {
+            "subject": "Kerch Bridge strike December 2026", "pack": None, "angle_names": ["general"]
+        }
+        block_case = dict(base_case, auto_download_expectation="block")
+        low_conf = {
+            "status": "ok", "exit_code": 0, "errors": [], "observed": observed,
+            "candidates": [
+                {
+                    "title": "Kerch Bridge strike commentary",
+                    "snippet": "Talking-head commentary with stills",
+                    "source": "youtube",
+                    "height": 1080,
+                    "confidence": 0.161,
+                }
+            ],
+        }
+        blocked = run_evals.evaluate_case(block_case, low_conf, self.scorer)
+        self.assertTrue(blocked["auto_download_gate_ok"])
+        self.assertIsNone(blocked["auto_download_selected"])
+        self.assertTrue(blocked["behavior_ok"])
+
+        # A high-confidence candidate would be auto-selected and must fail a block expectation.
+        high_conf_bad = {
+            "status": "ok", "exit_code": 0, "errors": [], "observed": observed,
+            "candidates": [
+                {
+                    "title": "Kerch Bridge strike footage",
+                    "source": "youtube",
+                    "height": 1080,
+                    "confidence": 0.82,
+                }
+            ],
+        }
+        bad_block = run_evals.evaluate_case(block_case, high_conf_bad, self.scorer)
+        self.assertFalse(bad_block["auto_download_gate_ok"])
+        self.assertFalse(bad_block["behavior_ok"])
+        self.assertEqual(bad_block["auto_download_selected"]["confidence"], 0.82)
+        self.assertIn("would auto-select", bad_block["auto_download_gate_reason"])
+
+        allow_case = dict(base_case, auto_download_expectation="allow")
+        allowed = run_evals.evaluate_case(allow_case, high_conf_bad, self.scorer)
+        self.assertTrue(allowed["auto_download_gate_ok"])
+        self.assertTrue(allowed["behavior_ok"])
+        self.assertEqual(allowed["auto_download_selected"]["title"], "Kerch Bridge strike footage")
+
+        # Low confidence under an allow expectation fails calibration/gating.
+        bad_allow = run_evals.evaluate_case(allow_case, low_conf, self.scorer)
+        self.assertFalse(bad_allow["auto_download_gate_ok"])
+        self.assertFalse(bad_allow["behavior_ok"])
+        self.assertIn("min_confidence", bad_allow["auto_download_gate_reason"])
+
+        # A high-confidence but quality-bad candidate is also blocked by the gate.
+        quality_bad = {
+            "status": "ok", "exit_code": 0, "errors": [], "observed": observed,
+            "candidates": [
+                {
+                    "title": "Kerch Bridge strike commentary",
+                    "snippet": "Commentary with stills",
+                    "source": "youtube",
+                    "height": 1080,
+                    "confidence": 0.9,
+                }
+            ],
+        }
+        quality_blocked = run_evals.evaluate_case(block_case, quality_bad, self.scorer)
+        self.assertTrue(quality_blocked["auto_download_gate_ok"])
+        self.assertIsNone(quality_blocked["auto_download_selected"])
+
 
 class BehaviourAndPayloadTests(unittest.TestCase):
     def test_candidates_from_find_payload_round_robins_angles_then_open(self) -> None:
@@ -254,6 +622,75 @@ class BehaviourAndPayloadTests(unittest.TestCase):
         observed = run_evals.observed_from_find_payload({"subject": "S", "pack": None, "angles": payload["angles"], "sources": ["youtube"]})
         self.assertEqual(observed["angle_names"], ["onboard", "overtakes"])
         self.assertEqual(observed["subject"], "S")
+
+    def test_candidates_from_find_payload_passes_through_quality_license_and_research(self) -> None:
+        payload = {
+            "subject": "Apollo 11 Moon landing",
+            "pack": None,
+            "angles": [
+                {
+                    "name": "general",
+                    "candidates": [
+                        {
+                            "title": "Apollo 11 moonwalk",
+                            "url": "https://example.invalid/youtube/apollo",
+                            "channel": "Mock",
+                            "height": 1080,
+                            "resolution": "1920x1080",
+                            "confidence": 0.81,
+                            "license": "standard YouTube licence / not detected",
+                            "license_scope": "platform-metadata",
+                            "license_source": "yt-dlp",
+                            "signals": [{"label": "verified channel", "weight": 1.2}],
+                        }
+                    ],
+                }
+            ],
+            "open": {
+                "results": [
+                    {
+                        "source": "wikimedia",
+                        "kind": "video",
+                        "title": "Apollo 11 landing",
+                        "page_url": "https://example.invalid/wikimedia/apollo",
+                        "mysql": "ignore",
+                        "height": 1080,
+                        "license": "Public domain",
+                        "license_scope": "media-level",
+                        "license_confidence": "high",
+                        "license_source": "open-source:wikimedia",
+                    }
+                ]
+            },
+            "research": {
+                "entity": {"name": "Apollo 11", "description": "NASA mission", "resolved": True},
+                "candidates": [
+                    {
+                        "title": "Apollo 11 — NASA",
+                        "url": "https://example.invalid/nasa/apollo-11",
+                        "kind": "page",
+                        "category": "web",
+                        "confidence": 0.8,
+                        "reason": "homepage link",
+                        "found_on": "https://example.invalid/nasa/",
+                        "official": True,
+                        "downloadable": True,
+                    }
+                ],
+            },
+        }
+        candidates = run_evals.candidates_from_find_payload(payload)
+        self.assertEqual(candidates[0]["height"], 1080)
+        self.assertEqual(candidates[0]["resolution"], "1920x1080")
+        self.assertEqual(candidates[0]["confidence"], 0.81)
+        self.assertEqual(candidates[0]["license_source"], "yt-dlp")
+        self.assertEqual(candidates[1]["license"], "Public domain")
+        self.assertEqual(candidates[1]["license_scope"], "media-level")
+        observed = run_evals.observed_from_find_payload(payload)
+        self.assertEqual(observed["research_entity"]["name"], "Apollo 11")
+        self.assertTrue(observed["research_entity"]["resolved"])
+        self.assertEqual(len(observed["research_candidates"]), 1)
+        self.assertTrue(observed["research_candidates"][0]["downloadable"])
 
     def test_subset_match_semantics(self) -> None:
         ok, _ = run_evals.subset_match({"media_kinds": ["direct"], "downloaded": True, "n": 1}, {"media_kinds": ["direct", "iframe"], "downloaded": True, "n": 1, "extra": 2})
@@ -350,28 +787,48 @@ class OfflineMainTests(unittest.TestCase):
             self.assertEqual(report["mode"], "offline")
             self.assertFalse(report["fixture_checks_ran"])
             self.assertIsNone(report["summary"]["latency"])
-            self.assertEqual(report["summary"]["cases_total"], 72)
-            self.assertEqual(report["summary"]["cases_evaluated"], 72)
-            self.assertEqual(report["summary"]["find_cases"], 61)
-            self.assertEqual(report["summary"]["top3_usable_cases"], 59)
-            self.assertEqual(report["summary"]["top3_usable_rate"], round(59 / 61, 4))
-            self.assertEqual(report["summary"]["wrong_entity_cases"], 9)
-            self.assertEqual(report["summary"]["wrong_entity_denominator"], 65)
-            self.assertEqual(report["summary"]["wrong_entity_rate"], round(9 / 65, 4))
+            self.assertEqual(report["summary"]["cases_total"], 82)
+            self.assertEqual(report["summary"]["cases_evaluated"], 82)
+            self.assertEqual(report["summary"]["find_cases"], 70)
+            self.assertEqual(report["summary"]["top3_usable_cases"], 67)
+            self.assertEqual(report["summary"]["top3_usable_rate"], round(67 / 70, 4))
+            self.assertEqual(report["summary"]["wrong_entity_cases"], 10)
+            self.assertEqual(report["summary"]["wrong_entity_denominator"], 74)
+            self.assertEqual(report["summary"]["wrong_entity_rate"], round(10 / 74, 4))
             self.assertEqual(report["summary"]["no_result_graceful_cases"], 3)
             self.assertEqual(report["summary"]["no_result_cases"], 4)
-            self.assertEqual(report["summary"]["behavior_passed"], 71)
-            self.assertEqual(report["summary"]["behavior_pass_rate"], round(71 / 72, 4))
+            self.assertEqual(report["summary"]["research_guard_cases"], 3)
+            self.assertEqual(report["summary"]["research_guard_passed"], 2)
+            self.assertEqual(report["summary"]["research_guard_rate"], round(2 / 3, 4))
+            self.assertEqual(report["summary"]["license_order_cases"], 2)
+            self.assertEqual(report["summary"]["license_order_passed"], 1)
+            self.assertEqual(report["summary"]["license_order_rate"], 0.5)
+            self.assertEqual(report["summary"]["quality_cases"], 3)
+            self.assertEqual(report["summary"]["quality_passed"], 3)
+            self.assertEqual(report["summary"]["quality_pass_rate"], 1.0)
+            self.assertEqual(report["summary"]["quality_bad_top3_candidates"], 9)
+            self.assertEqual(report["summary"]["confidence_gate_cases"], 2)
+            self.assertEqual(report["summary"]["confidence_gate_passed"], 2)
+            self.assertEqual(report["summary"]["confidence_gate_rate"], 1.0)
+            self.assertEqual(report["summary"]["behavior_passed"], 79)
+            self.assertEqual(report["summary"]["behavior_pass_rate"], round(79 / 82, 4))
             self.assertEqual(report["summary"]["source_error_count"], 1)
-            self.assertEqual(report["dataset"]["cases"], 72)
+            self.assertEqual(report["dataset"]["cases"], 82)
             self.assertIn("commit", report)
             self.assertIn("generated_at", report)
             markdown = out_md.read_text(encoding="utf-8")
             self.assertIn("Offline fixture mode", markdown)
             self.assertIn("NOT a measurement of live retrieval quality", markdown)
             self.assertIn("Top-3 usable rate", markdown)
+            self.assertIn("Research guard pass rate", markdown)
+            self.assertIn("Licence-order pass rate", markdown)
+            self.assertIn("Quality gate pass rate", markdown)
+            self.assertIn("Confidence gate pass rate", markdown)
             self.assertIn("Latency (ms) | n/a", markdown)
             self.assertIn("Wrong-entity hits in top 3", markdown)
+            self.assertIn("Research, licence, quality and confidence guards", markdown)
+            self.assertIn("research-news-tel-aviv-protests-2026", markdown)
+            self.assertIn("open-license-order-sf-1906-earthquake", markdown)
             self.assertIn("nonenglish-koshien-2024-japanese", markdown)
             # Re-running produces identical metrics.
             out_json2 = Path(tmp) / "report2.json"
@@ -390,6 +847,20 @@ class OfflineMainTests(unittest.TestCase):
             code, _, stderr = self._run_main(args + ["--max-wrong-entity-rate", "0.01"])
             self.assertEqual(code, 1)
             self.assertIn("wrong_entity_rate", stderr)
+            code, _, stderr = self._run_main(args + ["--fail-under-research-guard", "0.90"])
+            self.assertEqual(code, 1)
+            self.assertIn("research_guard_rate", stderr)
+            code, _, stderr = self._run_main(args + ["--fail-under-license-order", "0.60"])
+            self.assertEqual(code, 1)
+            self.assertIn("license_order_rate", stderr)
+            code, _, _ = self._run_main(args + ["--fail-under-research-guard", "0.60", "--fail-under-license-order", "0.50", "--fail-under-quality-pass", "1.0", "--fail-under-confidence-gate", "1.0"])
+            self.assertEqual(code, 0)
+            code, _, stderr = self._run_main(args + ["--fail-under-quality-pass", "1.01"])
+            self.assertEqual(code, 1)
+            self.assertIn("quality_pass_rate", stderr)
+            code, _, stderr = self._run_main(args + ["--fail-under-confidence-gate", "1.01"])
+            self.assertEqual(code, 1)
+            self.assertIn("confidence_gate_rate", stderr)
 
     def test_missing_fixture_or_bad_cases_exit_two(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -457,6 +928,24 @@ class LocalFixtureCheckTests(unittest.TestCase):
             case = self.cases[case_id]
             ok, reason = run_evals.subset_match(case["expected_observed"], result["observed"])
             self.assertTrue(ok, f"{case_id}: {reason} :: {result['observed']}")
+
+    def test_page_rights_statement_is_extracted_and_written_to_provenance(self) -> None:
+        result = self.results["page-rights-statement-licence"]
+        self.assertEqual(result["status"], "ok")
+        observed = result["observed"]
+        self.assertEqual(observed["title"], "Rights Statement Demo")
+        self.assertEqual(
+            observed["license_label"],
+            "No known restrictions on publication (declared on source page; verify)",
+        )
+        self.assertEqual(observed["license_scope"], "page-level")
+        self.assertEqual(observed["license_source"], "page-rights")
+        self.assertEqual(observed["license_rights_basis"], "underlying-work")
+        self.assertTrue(observed["downloaded"])
+        self.assertEqual(observed["download_method"], "embedded-direct")
+        self.assertEqual(observed["manifest_license_scope"], "page-level")
+        self.assertEqual(observed["manifest_license_source"], "page-rights")
+        self.assertEqual(observed["manifest_license_rights_basis"], "underlying-work")
 
     def test_static_page_extracts_licence_and_downloads_with_provenance(self) -> None:
         result = self.results["page-static-html-video"]
@@ -561,6 +1050,14 @@ class LiveSelectionTests(unittest.TestCase):
         self.assertEqual(best[3], "Lewis Hamilton's best shots")
         self.assertNotIn("--shots", best)
         self.assertNotIn("--pack", best)
+
+        research = run_evals.build_find_command(run_evals.SA, cases["research-news-tel-aviv-protests-2026"], args)
+        self.assertIn("--research", research)
+        self.assertNotIn("--download", research)
+        self.assertNotIn("--download-open", research)
+        open_order = run_evals.build_find_command(run_evals.SA, cases["open-license-order-sf-1906-earthquake"], args)
+        self.assertIn("wikimedia,archive", open_order)
+        self.assertNotIn("--download-open", open_order)
 
     def test_code_dirty_lines_ignores_generated_reports(self) -> None:
         porcelain = "\n".join(

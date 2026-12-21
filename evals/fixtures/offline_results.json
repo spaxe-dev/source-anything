@@ -2999,6 +2999,611 @@
         "downloaded_nothing": true
       },
       "note": "hand-authored mock CLI observation for offline regression; live values come from --check-fixtures"
+    },
+    "research-news-tel-aviv-protests-2026": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "ושתזיע החולצה האדומה! Hapoel Tel Aviv players volunteer at farm",
+          "snippet": "Footballers from Hapoel Tel Aviv F.C. doing community work",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Hapoel Tel Aviv F.C.",
+          "url": "https://example.invalid/youtube/hapoel-tel-aviv-farm",
+          "confidence": 0.9,
+          "height": 1080,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        },
+        {
+          "title": "Hapoel Tel Aviv F.C. | Club history and community projects",
+          "snippet": "Association football club in Israel",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/hapoel-club-history",
+          "confidence": 0.72,
+          "height": 720,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        },
+        {
+          "title": "Hapoel Tel Aviv training session December 2026",
+          "snippet": "Football club training session",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/hapoel-training-december",
+          "confidence": 0.55,
+          "height": 1080,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Tel Aviv protests December 2026",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null,
+        "research_entity": {
+          "name": "Hapoel Tel Aviv F.C.",
+          "description": "Association football club in Israel",
+          "resolved": true
+        },
+        "research_candidates": [
+          {
+            "title": "Hapoel Tel Aviv players volunteer at farm",
+            "url": "https://example.invalid/htafc/video-farm",
+            "kind": "embed",
+            "category": "embed",
+            "confidence": 0.9,
+            "reason": "homepage link: matched media",
+            "found_on": "https://example.invalid/htafc/",
+            "official": true,
+            "downloadable": true
+          }
+        ]
+      },
+      "note": "mock candidate results authored for offline regression; NOT live quality"
+    },
+    "research-generic-rainy-city-broll": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Rainy city street at night — neon reflections (4K b-roll)",
+          "snippet": "Rain falling on a wet city street at night",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/rainy-city-neon-4k",
+          "height": 2160,
+          "confidence": 0.74,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        },
+        {
+          "title": "Night rain on city street — b-roll",
+          "snippet": "Wet street reflections after rain at night",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/night-rain-city-broll",
+          "height": 1080,
+          "confidence": 0.61,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        },
+        {
+          "title": "Wet street reflections after rain at night",
+          "snippet": "City street rain b-roll",
+          "source": "archive",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock archive",
+          "url": "https://example.invalid/archive/wet-street-rain-night",
+          "height": 720,
+          "confidence": 0.42,
+          "license": "unknown - check the item page"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "rainy city street at night b-roll",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null,
+        "research_entity": {
+          "name": null,
+          "description": null,
+          "resolved": false
+        },
+        "research_candidates": []
+      },
+      "note": "mock candidate results authored for offline regression; NOT live quality"
+    },
+    "research-apollo-11-homepage-off-topic": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Apollo 11 Moon Landing: Tranquility Base (1969)",
+          "snippet": "NASA restored footage of the first moon landing",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock NASA archive",
+          "url": "https://example.invalid/youtube/apollo-11-tranquility-base",
+          "confidence": 0.86,
+          "height": 1080,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        },
+        {
+          "title": "Apollo 11 lunar surface EVA — archive film",
+          "snippet": "Public domain archive film of the Apollo 11 moonwalk",
+          "source": "wikimedia",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/apollo-11-lunar-eva",
+          "confidence": 0.81,
+          "height": 1080,
+          "license": "Public domain",
+          "license_scope": "media-level",
+          "license_confidence": "high",
+          "license_source": "open-source:wikimedia"
+        },
+        {
+          "title": "Apollo 11 mission highlights",
+          "snippet": "Apollo 11 Saturn V launch and lunar landing",
+          "source": "archive",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock archive",
+          "url": "https://example.invalid/archive/apollo-11-mission-highlights",
+          "confidence": 0.7,
+          "height": 720,
+          "license": "unknown - check the item page"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Apollo 11 Moon landing 1969",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null,
+        "research_entity": {
+          "name": "Apollo 11",
+          "description": "NASA spaceflight mission",
+          "resolved": true
+        },
+        "research_candidates": [
+          {
+            "title": "Apollo 11 — NASA mission page",
+            "url": "https://example.invalid/nasa/apollo-11",
+            "kind": "page",
+            "category": "web",
+            "confidence": 0.8,
+            "reason": "homepage link: matched mission page",
+            "found_on": "https://example.invalid/nasa/",
+            "official": true,
+            "downloadable": false
+          }
+        ]
+      },
+      "note": "mock candidate results authored for offline regression; NOT live quality"
+    },
+    "open-license-order-sf-1906-earthquake": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "1906 San Francisco earthquake survivors reunite in San Diego 1978",
+          "snippet": "1978 CBS 8 reunion segment",
+          "source": "archive",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock archive",
+          "url": "https://example.invalid/archive/sf-1906-reunion-1978",
+          "confidence": 0.72,
+          "height": 480,
+          "license": "unknown - check the item page",
+          "license_scope": "unknown",
+          "license_confidence": "low",
+          "license_source": "none"
+        },
+        {
+          "title": "San Francisco Earthquake Damage 1906",
+          "snippet": "Public domain film of the 1906 earthquake damage",
+          "source": "wikimedia",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/sf-1906-damage",
+          "confidence": 0.68,
+          "height": 1080,
+          "license": "Public domain",
+          "license_scope": "media-level",
+          "license_confidence": "high",
+          "license_source": "open-source:wikimedia"
+        },
+        {
+          "title": "San Francisco 1906 earthquake aftermath",
+          "snippet": "CC BY-SA 4.0 film of the 1906 earthquake",
+          "source": "wikimedia",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/sf-1906-aftermath",
+          "confidence": 0.65,
+          "height": 1080,
+          "license": "CC BY-SA 4.0",
+          "license_spdx": "CC-BY-SA-4.0",
+          "license_scope": "media-level",
+          "license_confidence": "high",
+          "license_source": "open-source:wikimedia"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "San Francisco 1906 earthquake archive film",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": [
+          "wikimedia",
+          "archive"
+        ]
+      },
+      "note": "mock candidate results authored for offline regression; NOT live quality"
+    },
+    "open-license-order-apollo-11": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Apollo 11: Landing on the Moon (1969)",
+          "snippet": "Public domain NASA film of the Apollo 11 Moon landing",
+          "source": "wikimedia",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/apollo-11-landing",
+          "confidence": 0.8,
+          "height": 1080,
+          "license": "Public domain",
+          "license_scope": "media-level",
+          "license_confidence": "high",
+          "license_source": "open-source:wikimedia"
+        },
+        {
+          "title": "Apollo 11 lunar landing — restored",
+          "snippet": "CC BY 4.0 restored Apollo 11 lunar landing",
+          "source": "wikimedia",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock contributor",
+          "url": "https://example.invalid/wikimedia/apollo-11-restored",
+          "confidence": 0.74,
+          "height": 1080,
+          "license": "CC BY 4.0",
+          "license_spdx": "CC-BY-4.0",
+          "license_scope": "media-level",
+          "license_confidence": "high",
+          "license_source": "open-source:wikimedia"
+        },
+        {
+          "title": "UNCUT Apollo 11 NASA HD",
+          "snippet": "Unknown licence archive reupload",
+          "source": "archive",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock archive",
+          "url": "https://example.invalid/archive/apollo-11-uncut",
+          "confidence": 0.7,
+          "height": 480,
+          "license": "unknown - check the item page",
+          "license_scope": "unknown",
+          "license_confidence": "low",
+          "license_source": "none"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Apollo 11 Moon landing open archive",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": [
+          "wikimedia",
+          "archive"
+        ]
+      },
+      "note": "mock candidate results authored for offline regression; NOT live quality"
+    },
+    "quality-f1-podium-blur-card": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "2026 Abu Dhabi Grand Prix podium ceremony — Verstappen lifts trophy",
+          "snippet": "Podium ceremony footage from the 2026 Abu Dhabi Grand Prix",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock F1 channel",
+          "url": "https://example.invalid/youtube/f1-2026-abu-dhabi-podium-ceremony",
+          "confidence": 0.86,
+          "height": 1080,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        },
+        {
+          "title": "Max Verstappen Podium Interview | Abu Dhabi GP 2026 | F1",
+          "snippet": "Static BLURRED TO AVOID COPYRIGHT ISSUES card with channel branding and end screen",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock stats channel",
+          "url": "https://example.invalid/youtube/f1-2026-blur-card",
+          "confidence": 0.522,
+          "height": 1080,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        },
+        {
+          "title": "Abu Dhabi GP 2026 podium celebration 720p",
+          "snippet": "Podium celebration clip",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/f1-2026-podium-720p",
+          "confidence": 0.6,
+          "height": 720,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "F1 2026 Abu Dhabi Grand Prix podium angle",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline regression; NOT live quality"
+    },
+    "quality-apollo-11-low-res": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Apollo 11 Moonwalk (1969) — restored HD",
+          "snippet": "NASA restored original footage of the Apollo 11 moonwalk",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock NASA archive",
+          "url": "https://example.invalid/youtube/apollo-11-moonwalk-restored-hd",
+          "confidence": 0.84,
+          "height": 1080,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        },
+        {
+          "title": "Apollo 11 moonwalk",
+          "snippet": "320x240 AP-watermarked newsreel clip of the Apollo 11 moonwalk",
+          "source": "archive",
+          "kind": "video",
+          "angle": null,
+          "channel": "Mock archive",
+          "url": "https://example.invalid/archive/apollo-11-moonwalk-240p",
+          "confidence": 0.63,
+          "resolution": "320x240",
+          "license": "unknown - check the item page"
+        },
+        {
+          "title": "Apollo 11 explained: vector infographic",
+          "snippet": "Stylized digital illustrations and vector infographics, not raw mission footage",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock explainer channel",
+          "url": "https://example.invalid/youtube/apollo-11-explained-infographic",
+          "confidence": 0.818,
+          "height": 1080,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Apollo 11 Moon landing archive footage",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline regression; NOT live quality"
+    },
+    "confidence-gate-kerch-low-confidence": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Kerch Bridge - December 18, 2026 Attack",
+          "snippet": "Talking-head commentary with stills and infographic; no attack footage",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock commentary channel",
+          "url": "https://example.invalid/youtube/kerch-bridge-commentary",
+          "confidence": 0.161,
+          "height": 1080,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        },
+        {
+          "title": "Kerch Bridge strike: what we know",
+          "snippet": "News explainer with maps",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock news channel",
+          "url": "https://example.invalid/youtube/kerch-bridge-explainer",
+          "confidence": 0.24,
+          "height": 720,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        },
+        {
+          "title": "Kerch Bridge traffic update December 2026",
+          "snippet": "Local road report",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock local channel",
+          "url": "https://example.invalid/youtube/kerch-bridge-traffic",
+          "confidence": 0.11,
+          "height": 480,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Kerch Bridge strike December 2026",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline regression; NOT live quality"
+    },
+    "confidence-gate-paris-protests-verified": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [
+        {
+          "title": "Paris protests: crowds fill streets — verified news agency footage",
+          "snippet": "News agency footage, 1080p, December 2026",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock News Agency",
+          "url": "https://example.invalid/youtube/paris-protests-news-agency",
+          "confidence": 0.82,
+          "height": 1080,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        },
+        {
+          "title": "Paris protest December 2026 — amateur phone clip",
+          "snippet": "640x360 handheld clip",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock channel",
+          "url": "https://example.invalid/youtube/paris-protest-amateur-360p",
+          "confidence": 0.32,
+          "resolution": "640x360",
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        },
+        {
+          "title": "French protests analysis",
+          "snippet": "Studio commentary with stills",
+          "source": "youtube",
+          "kind": "video",
+          "angle": "general",
+          "channel": "Mock studio channel",
+          "url": "https://example.invalid/youtube/france-protests-analysis",
+          "confidence": 0.35,
+          "height": 1080,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        }
+      ],
+      "errors": [],
+      "observed": {
+        "subject": "Paris protests December 2026",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "note": "mock candidate results authored for offline regression; NOT live quality"
+    },
+    "page-rights-statement-licence": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "candidates": [],
+      "errors": [],
+      "observed": {
+        "title": "Rights Statement Demo",
+        "license_url": null,
+        "license_label": "No known restrictions on publication (declared on source page; verify)",
+        "license_scope": "page-level",
+        "license_confidence": "medium",
+        "license_source": "page-rights",
+        "license_rights_basis": "underlying-work",
+        "downloaded": true,
+        "download_method": "embedded-direct",
+        "credits_written": true,
+        "manifest_license_scope": "page-level",
+        "manifest_license_source": "page-rights",
+        "manifest_license_rights_basis": "underlying-work"
+      },
+      "note": "hand-authored mock CLI observation for offline regression; live values come from --check-fixtures"
     }
   }
 }
