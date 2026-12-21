@@ -725,7 +725,7 @@ class DashPartialTests(unittest.TestCase):
             self.assertIn("/dash/chunk-a1-00002.m4s", fetched)
             self.assertNotIn("/dash/chunk-v720-00001.m4s", fetched)
             self.assertNotIn("/dash/chunk-v720-00003.m4s", fetched)
-            self.assertEqual(result["path"], str(self.out / "dash.mp4"))
+            self.assertEqual(Path(result["path"]).resolve(), (self.out / "dash.mp4").resolve())
         finally:
             server.close()
 
