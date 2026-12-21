@@ -54,6 +54,7 @@ import browser_fetch  # noqa: E402  (optional render backend; imports no third-p
 import embed  # noqa: E402  (local module next to this script)
 import licensing  # noqa: E402
 import scout  # noqa: E402
+import verify  # noqa: E402
 
 VERSION = "0.2.1"
 OPEN_SOURCES = ("wikimedia", "openverse", "archive", "nasa")
@@ -685,56 +686,191 @@ def _query_tokens(text: str) -> list[str]:
     return [token for token in re.findall(r"[a-z0-9]+", (text or "").lower()) if len(token) > 1 and token not in stop]
 
 
-def score_candidate(entry: dict, subject: str, angle: Optional[str]) -> float:
-    subject_tokens = _query_tokens(subject)
-    angle_tokens = _query_tokens(angle or "")
-    title = (entry.get("title") or "").lower()
-    score = 0.0
-    if subject_tokens:
-        hits = sum(1 for token in subject_tokens if token in title)
-        score += 3.0 * hits
-        if hits == 0:
-            score -= 2.0
-    if angle_tokens:
-        score += 1.5 * sum(1 for token in angle_tokens if token in title)
+def _entry_views(entry: dict) -> float:
     try:
-        views = float(entry.get("views") or 0)
+        value = float(entry.get("views") or 0)
     except (TypeError, ValueError):
-        views = 0.0
-    if views > 0:
-        score += min(2.0, (views ** 0.25) / 8.0)
-    duration = entry.get("duration")
-    if isinstance(duration, (int, float)):
-        if duration < 45:
-            score -= 0.7
-        elif duration <= 1800:
-            score += 0.5
-        elif duration <= 3600:
-            score -= 0.3
-        else:
-            score -= 1.5
-    if "shorts" in title or "#short" in title:
-        score -= 0.5
-    if entry.get("verified"):
-        score += 1.25
-    return score
+        return 0.0
+    return value if value > 0 else 0.0
 
 
-def rank_candidates(entries: list[dict], subject: str, angle: Optional[str], limit: int, seen: set[str]) -> list[dict]:
-    scored = [(score_candidate(entry, subject, angle), entry) for entry in entries]
-    scored.sort(key=lambda pair: (pair[0], pair[1].get("views") or 0), reverse=True)
+def score_candidate(
+    entry: dict,
+    subject: str,
+    angle: Optional[str],
+    *,
+    pack: Optional[str] = None,
+    shots: bool = False,
+    user_words: Optional[str] = None,
+) -> float:
+    """Compatibility wrapper: raw verification score (see verify.verify_candidate)."""
+    intent = verify.parse_intent(subject, angle, user_words, pack=pack, shots=shots)
+    return verify.verify_candidate(entry, intent)["score"]
+
+
+def _apply_verification(entry: dict, result: dict) -> dict:
+    item = dict(entry)
+    item["score"] = result["score"]
+    item["confidence"] = result["confidence"]
+    item["signals"] = result["signals"]
+    return item
+
+
+def rank_candidates(
+    entries: list[dict],
+    subject: str,
+    angle: Optional[str],
+    limit: int,
+    seen: set[str],
+    *,
+    pack: Optional[str] = None,
+    shots: bool = False,
+    user_words: Optional[str] = None,
+) -> list[dict]:
+    """Verify, rank and dedupe candidates for one angle (id + normalised title)."""
+    intent = verify.parse_intent(subject, angle, user_words, pack=pack, shots=shots)
+    scored = []
+    for entry in entries:
+        result = verify.verify_candidate(entry, intent)
+        scored.append((result["confidence"], result["score"], _entry_views(entry), entry, result))
+    scored.sort(key=lambda row: (row[0], row[1], row[2]), reverse=True)
     selected: list[dict] = []
-    for score, entry in scored:
+    for _, _, _, entry, result in scored:
         if len(selected) >= limit:
             break
-        key = str(entry.get("id") or entry.get("url"))
-        if key in seen:
+        keys = verify.candidate_keys(entry)
+        if not keys or any(key in seen for key in keys):
             continue
-        seen.add(key)
-        item = dict(entry)
-        item["score"] = round(score, 3)
-        selected.append(item)
+        seen.update(keys)
+        selected.append(_apply_verification(entry, result))
     return selected
+
+
+def _rank_by_angles(
+    raw_by_angle: dict[Optional[str], list[dict]],
+    angles_effective: list[Optional[str]],
+    subject: str,
+    per_angle: int,
+    *,
+    pack: Optional[str] = None,
+    shots: bool = False,
+    user_words: Optional[str] = None,
+) -> tuple[list[dict], dict[Optional[str], verify.Intent]]:
+    """Verify every candidate against its angle intent, then fill angle slots.
+
+    Candidates are considered in confidence order across all angles, so a video
+    that surfaces under several angles is kept once, in the angle where it
+    scores highest. Dedupe keys are the video id (or URL) and normalised title.
+    """
+    intents: dict[Optional[str], verify.Intent] = {}
+    verified: list[tuple[Optional[str], dict, dict]] = []
+    for angle in angles_effective:
+        intent = verify.parse_intent(subject, angle, user_words, pack=pack, shots=shots)
+        intents[angle] = intent
+        for entry in raw_by_angle.get(angle) or []:
+            verified.append((angle, entry, verify.verify_candidate(entry, intent)))
+    verified.sort(key=lambda row: (row[2]["confidence"], row[2]["score"], _entry_views(row[1])), reverse=True)
+    seen: set[str] = set()
+    chosen: dict[Optional[str], list[dict]] = {angle: [] for angle in angles_effective}
+    for angle, entry, result in verified:
+        if len(chosen[angle]) >= per_angle:
+            continue
+        keys = verify.candidate_keys(entry)
+        if not keys or any(key in seen for key in keys):
+            continue
+        seen.update(keys)
+        chosen[angle].append(_apply_verification(entry, result))
+    payloads: list[dict] = []
+    for angle in angles_effective:
+        payloads.append(
+            {
+                "name": angle or "general",
+                "query": _angle_query(subject, angle),
+                "candidates": chosen[angle],
+            }
+        )
+    return payloads, intents
+
+
+def _deep_enrich(
+    angle_payloads: list[dict],
+    intents: dict[Optional[str], verify.Intent],
+    angles_effective: list[Optional[str]],
+    ytdlp: str,
+    timeout: int = 45,
+    max_workers: int = 6,
+) -> int:
+    """Enrich finalists with chapters/captions evidence from yt-dlp (metadata only)."""
+    jobs: list[tuple[dict, dict, verify.Intent]] = []
+    for angle, angle_obj in zip(angles_effective, angle_payloads):
+        intent = intents[angle]
+        for candidate in angle_obj.get("candidates") or []:
+            jobs.append((angle_obj, candidate, intent))
+    if not jobs:
+        return 0
+    cache_dir = str(cache_root() / "verify")
+
+    def run(job: tuple[dict, dict, verify.Intent]) -> tuple[dict, dict, verify.Intent, dict]:
+        angle_obj, candidate, intent = job
+        try:
+            lookup = verify.lookup_video_moments(
+                candidate.get("url") or candidate.get("id"),
+                verify.query_terms_for_intent(intent),
+                ytdlp,
+                subject_terms=verify.subject_terms_for_intent(intent),
+                years=intent.years,
+                timeout=timeout,
+                cache_dir=cache_dir,
+            )
+        except Exception as exc:  # noqa: BLE001 - deep checks must never break find
+            lookup = {
+                "ok": False,
+                "video_id": verify.extract_youtube_id(candidate.get("url") or candidate.get("id")),
+                "cached": False,
+                "status": "error",
+                "error": str(exc)[:200],
+                "notes": [],
+                "available": False,
+                "chapters_count": 0,
+                "transcript": None,
+                "matches": [],
+                "subject_mentioned": False,
+                "subject_matches": [],
+                "year_confirmed": False,
+            }
+        return angle_obj, candidate, intent, lookup
+
+    workers = max(1, min(max_workers, len(jobs)))
+    if workers == 1:
+        results = [run(job) for job in jobs]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(run, jobs))
+
+    touched: set[int] = set()
+    for angle_obj, candidate, intent, lookup in results:
+        base = {
+            "confidence": candidate.get("confidence", 0.0),
+            "score": candidate.get("score", 0.0),
+            "signals": candidate.get("signals") or [],
+        }
+        updated = verify.apply_lookup(base, intent, lookup)
+        candidate["confidence"] = updated["confidence"]
+        candidate["score"] = updated["score"]
+        candidate["signals"] = updated["signals"]
+        candidate["deep"] = verify.summarize_lookup(lookup)
+        touched.add(id(angle_obj))
+    for angle_obj in angle_payloads:
+        if id(angle_obj) in touched:
+            angle_obj["candidates"].sort(
+                key=lambda item: (
+                    item.get("confidence") or 0.0,
+                    item.get("score") or 0.0,
+                    _entry_views(item),
+                ),
+                reverse=True,
+            )
+    return len(results)
 
 
 def resolve_angles(pack: Optional[str], angles_arg: Optional[str], shots: bool) -> tuple[Optional[str], list[str]]:
@@ -2478,6 +2614,9 @@ def run_find(
     allow_install: bool = True,
     timeout: int = 900,
     transcode: Optional[str] = None,
+    deep: bool = False,
+    deep_timeout: int = 45,
+    user_words: Optional[str] = None,
 ) -> dict:
     subject, auto_shots = split_best_shots_subject(subject_arg)
     if auto_shots and not pack and not angles_arg and not shots:
@@ -2544,18 +2683,30 @@ def run_find(
                 open_error = str(exc)[:300]
                 errors.append({"source": "open", "message": open_error})
 
-    seen: set[str] = set()
-    angle_payloads: list[dict] = []
-    for angle in angles_effective:
-        candidates = rank_candidates(raw_by_angle.get(angle) or [], subject, angle, per_angle, seen)
-        angle_payloads.append(
-            {
-                "name": angle or "general",
-                "query": _angle_query(subject, angle),
-                "candidates": candidates,
-            }
-        )
+    shots_intent = bool(auto_shots or pack_name == "generic")
+    angle_payloads, intents = _rank_by_angles(
+        raw_by_angle,
+        angles_effective,
+        subject,
+        per_angle,
+        pack=pack_name,
+        shots=shots_intent,
+        user_words=user_words,
+    )
+    deep_checked = 0
+    if deep:
+        if do_youtube and ytdlp:
+            deep_timeout = max(5, min(300, int(deep_timeout or 45)))
+            deep_checked = _deep_enrich(angle_payloads, intents, angles_effective, ytdlp, deep_timeout)
+        elif not do_youtube:
+            errors.append(
+                {
+                    "source": "deep",
+                    "message": "deep verification only applies to YouTube candidates; skipped because YouTube is not in --sources",
+                }
+            )
 
+    base_intent = intents[angles_effective[0]].summary() if angles_effective else None
     payload: dict = {
         "subject": subject,
         "pack": pack_name,
@@ -2567,6 +2718,12 @@ def run_find(
         "errors": errors,
         "downloads": [],
         "download_errors": [],
+        "verification": {
+            "engine": "verify",
+            "deep": bool(deep),
+            "deep_checked": deep_checked,
+            "intent": base_intent,
+        },
     }
     if open_error:
         payload["open_error"] = open_error
@@ -2916,6 +3073,78 @@ def render_inspect_markdown(reports: list[dict]) -> str:
     return "\n".join(lines).rstrip()
 
 
+def _format_signals(signals: list[dict], limit: int = 5) -> str:
+    parts: list[str] = []
+    for signal in signals[:limit]:
+        if not isinstance(signal, dict):
+            continue
+        label = _one_line(signal.get("label") or signal.get("code") or "", 96)
+        if not label:
+            continue
+        weight = signal.get("weight")
+        if isinstance(weight, (int, float)):
+            if weight > 0:
+                parts.append(f"+ {label}")
+            elif weight < 0:
+                parts.append(f"- {label}")
+            else:
+                parts.append(label)
+        else:
+            parts.append(label)
+    remaining = max(0, len(signals) - limit)
+    text = " · ".join(parts)
+    if remaining:
+        text += f" · +{remaining} more"
+    return text
+
+
+def _format_deep_moments(deep: dict) -> str:
+    if not isinstance(deep, dict) or not deep:
+        return ""
+    matches = deep.get("matches") or []
+    if matches:
+        parts: list[str] = []
+        for match in matches[:3]:
+            start_raw = match.get("start")
+            end_raw = match.get("end")
+            span = verify.format_timestamp(start_raw)
+            if isinstance(end_raw, (int, float)) and isinstance(start_raw, (int, float)) and end_raw > start_raw:
+                span += "–" + verify.format_timestamp(end_raw)
+            text = _one_line(match.get("text") or "", 64)
+            parts.append(f"{span} [{match.get('source')}] \"{text}\"")
+        return " · ".join(parts)
+    status = deep.get("status")
+    if status == "no_data":
+        return "none (no chapters or subtitles found)"
+    if status == "error":
+        return "unavailable (" + _one_line(deep.get("error") or "deep check failed", 64) + ")"
+    return ""
+
+
+def _verification_focus(verification: dict) -> list[str]:
+    intent = (verification or {}).get("intent") or {}
+    focus: list[str] = []
+    if intent.get("years"):
+        focus.append("year " + ", ".join(str(year) for year in intent["years"]))
+    if intent.get("seasons"):
+        focus.append("season " + ", ".join(intent["seasons"]))
+    if intent.get("season_numbers"):
+        focus.append("season #" + ", ".join(str(number) for number in intent["season_numbers"]))
+    if intent.get("numbers"):
+        focus.append("number " + ", ".join(intent["numbers"]))
+    if intent.get("women_required"):
+        focus.append("women's")
+    if intent.get("exclude_women"):
+        focus.append("not women's")
+    for term in intent.get("exclusions") or []:
+        focus.append(f"excluding '{term}'")
+    if intent.get("sport_codes"):
+        focus.append("sport: " + ", ".join(code.replace("_", " ") for code in intent["sport_codes"]))
+    if intent.get("shots"):
+        focus.append("shots (short clips)")
+    return focus
+
+
 def render_find_markdown(payload: dict) -> str:
     lines: list[str] = []
     heading = f"## Source Anything — {payload['subject']}"
@@ -2940,6 +3169,16 @@ def render_find_markdown(payload: dict) -> str:
     else:
         lines.append("No search source completed; see Notes and errors below.")
     lines.append("")
+    verification = payload.get("verification") or {}
+    focus = _verification_focus(verification)
+    if focus:
+        lines.append("Verification focus: " + " · ".join(focus) + ".")
+        if verification.get("deep"):
+            lines.append("Deep check: chapters and captions inspected for finalists (metadata only).")
+        lines.append("")
+    elif verification.get("deep"):
+        lines.append("Deep check: chapters and captions inspected for finalists (metadata only).")
+        lines.append("")
     if youtube_searched:
         for angle in angles:
             candidates = angle.get("candidates") or []
@@ -2952,8 +3191,17 @@ def render_find_markdown(payload: dict) -> str:
                     human_duration(candidate.get("duration")),
                     f"{human_count(candidate.get('views'))} views",
                 ]
+                confidence = candidate.get("confidence")
+                if isinstance(confidence, (int, float)):
+                    meta.append(f"confidence {confidence:.2f}")
                 lines.append(f"{number}. {_one_line(candidate.get('title'))} — {' · '.join(meta)}")
+                signal_line = _format_signals(candidate.get("signals") or [])
+                if signal_line:
+                    lines.append(f"   signals: {signal_line}")
                 lines.append(f"   {candidate.get('url')}")
+                moment_line = _format_deep_moments(candidate.get("deep") or {})
+                if moment_line:
+                    lines.append(f"   moments: {moment_line}")
             if not candidates:
                 lines.append("_No candidates._")
             lines.append("")
@@ -3028,6 +3276,8 @@ def cmd_find(args: argparse.Namespace) -> int:
             max_mb=args.max_mb,
             allow_install=not args.no_install,
             transcode=getattr(args, "transcode", None),
+            deep=bool(getattr(args, "deep", False)),
+            user_words=getattr(args, "words", None),
         )
     except ValueError as exc:
         eprint(f"[sa] {exc}")
@@ -3148,6 +3398,7 @@ def build_parser() -> argparse.ArgumentParser:
         + "\n".join(f"  {name:<18} {', '.join(angles)}" for name, angles in PACKS.items())
         + "\n\nExamples:\n"
         "  sa.py find \"Lewis Hamilton\" --pack motorsport --download 2\n"
+        "  sa.py find \"Lewis Hamilton\" --pack motorsport --deep --per-angle 2\n"
         "  sa.py find \"Lewis Hamilton's best shots\" --pack motorsport --per-angle 3\n"
         "  sa.py find \"cricket world cup final\" --pack cricket --download 1 --download-open 2\n"
         "  sa.py inspect https://example.com/article\n"
@@ -3192,6 +3443,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_find.add_argument("--max-mb", type=int, default=0, metavar="N", help="max file size in MB for downloads (direct and yt-dlp); 0 = unlimited (default: 0)")
     p_find.add_argument("--transcode", choices=("h264",), default=None, help="transcode downloads that are not H.264/AAC MP4 with ffmpeg (off by default; needs ffmpeg and ffprobe)")
     p_find.add_argument("--no-install", action="store_true", help="do not auto-install yt-dlp if missing")
+    p_find.add_argument("--deep", action="store_true", help="deep-verify finalists: inspect chapters and captions with yt-dlp (metadata only) for matching moments; slower")
+    p_find.add_argument("--words", metavar="TEXT", help="extra intent words for verification, e.g. \"not soccer, women, 2024\"; used for scoring, not for the search query")
     p_find.add_argument("--json", action="store_true", help="emit machine-readable JSON (downloads go to stderr)")
     p_find.set_defaults(func=cmd_find)
 
