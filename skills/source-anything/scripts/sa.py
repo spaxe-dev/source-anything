@@ -39,6 +39,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -188,6 +189,13 @@ DIRECT_RETRIES = 3
 DIRECT_BACKOFF = 0.5
 DIRECT_MAX_BACKOFF = 8.0
 _RETRYABLE_HTTP_STATUS = {408, 425, 429}
+FIND_DEFAULT_MAX_DURATION = 1800
+DOWNLOAD_DEFAULT_MAX_DURATION = 0
+DEFAULT_MAX_HEIGHT = 1080
+DEFAULT_MAX_MB = 0
+YTDLP_TRANSIENT_RETRIES = 1
+YTDLP_RETRY_BACKOFF = 1.0
+_YTDLP_RETRYABLE_HTTP_STATUS = {403, 408, 425, 429} | set(range(500, 600))
 
 
 class DownloadLimitError(RuntimeError):
@@ -271,6 +279,405 @@ def _one_line(text: Any, max_len: int = 0) -> str:
 def _encode_url(url: str) -> str:
     """Percent-encode spaces/control/non-ASCII characters without double-encoding."""
     return urllib.parse.quote((url or "").strip(), safe=URL_SAFE_CHARS)
+
+
+def _verbose_enabled() -> bool:
+    return os.environ.get("SOURCE_ANYTHING_VERBOSE", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _verbose_log(label: str, text: Any, *, limit: int = 4000) -> None:
+    """Print raw diagnostics only when SOURCE_ANYTHING_VERBOSE is enabled."""
+    if not _verbose_enabled():
+        return
+    body = str(text or "").strip()
+    if not body:
+        return
+    if len(body) > limit:
+        body = body[-limit:]
+    eprint(f"[sa] verbose {label}:\n{body}")
+
+
+def _summarize_error_text(value: Any, max_len: int = 300) -> str:
+    """Collapse multi-line/traceback output into one concise error line."""
+    text = str(value or "")
+    kept: list[str] = []
+    in_traceback = False
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("Traceback (most recent call last):"):
+            if kept:
+                # Keep the concise message that came before an attached traceback.
+                break
+            in_traceback = True
+            continue
+        if in_traceback:
+            if raw.startswith((" ", "\t")) or stripped.startswith('File "'):
+                continue
+            if stripped.startswith(
+                ("During handling of the above exception", "The above exception was the direct cause")
+            ):
+                continue
+            in_traceback = False
+        if stripped.startswith(
+            (
+                'File "',
+                "During handling of the above exception",
+                "The above exception was the direct cause",
+            )
+        ):
+            continue
+        kept.append(stripped)
+    if not kept:
+        return ""
+    error_lines = [line for line in kept if re.search(r"\bERROR:\b", line)]
+    line = error_lines[-1] if error_lines else kept[-1]
+    return _one_line(line, max_len)
+
+
+def _summarize_ytdlp_error(stderr: str, stdout: str = "", returncode: int = 1) -> str:
+    summary = _summarize_error_text(stderr, 300)
+    if not summary or summary.lower().startswith("exit code"):
+        summary = _summarize_error_text(stdout, 300) or summary
+    return summary or f"exit code {returncode}"
+
+
+def _summarize_exception(exc: BaseException, max_len: int = 400) -> str:
+    summary = _summarize_error_text(str(exc), max_len)
+    if summary:
+        return summary
+    return type(exc).__name__
+
+
+# -- filenames -------------------------------------------------------------
+
+_FILENAME_EXT_RE = re.compile(
+    r"\.(?:mp4|webm|mov|m4v|ogv|mkv|avi|mp3|m4a|wav|flac|jpg|jpeg|png|webp|gif|tiff?|svg)$",
+    re.IGNORECASE,
+)
+_FILENAME_TRANSLATION = str.maketrans(
+    {
+        "\u3000": " ",  # ideographic space
+        "\u00a0": " ",
+        "\u2007": " ",
+        "\u202f": " ",
+        "\u200b": "",
+        "\u200c": "",
+        "\u200d": "",
+        "\ufeff": "",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2212": "-",
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201a": "'",
+        "\u201b": "'",
+        "\u201c": "'",
+        "\u201d": "'",
+        "\u201e": "'",
+        "\u2026": "...",
+        ":": " - ",
+        "|": " - ",
+        "/": "-",
+        "\\": "-",
+        "?": "",
+        "*": "-",
+        '"': "'",
+        "<": "",
+        ">": "",
+    }
+)
+
+
+def _normalize_filename(name: str) -> str:
+    """Make a generated filename readable and shell/Windows-friendly, keeping the extension.
+
+    Fullwidth punctuation (yt-dlp substitutes fullwidth lookalikes for characters that are
+    illegal on Windows, e.g. ``：`` and ``｜``) is folded to ASCII, then awkward characters
+    become readable separators instead of raw Unicode punctuation.
+    """
+    text = str(name or "")
+    if not text:
+        return "media"
+    stem = text
+    suffix = ""
+    if "." in text.lstrip("."):
+        head, _, tail = text.rpartition(".")
+        if head and 0 < len(tail) <= 8 and re.fullmatch(r"[A-Za-z0-9]+", tail):
+            stem = head
+            suffix = "." + tail
+    stem = unicodedata.normalize("NFKC", stem).translate(_FILENAME_TRANSLATION)
+    stem = re.sub(r"[\x00-\x1f\x7f]", "", stem)
+    stem = re.sub(r"\s+", " ", stem)
+    stem = re.sub(r"(?:\s*-\s*){2,}", " - ", stem)
+    stem = re.sub(r"\s+([,.;!?])", r"\1", stem)
+    stem = stem.strip(" .-")
+    if not stem:
+        stem = "media"
+    return stem + suffix
+
+
+def _unique_path(target_dir: Path, name: str) -> Path:
+    """Return target_dir/name, adding `` (2)``-style suffixes to avoid overwriting files."""
+    candidate = target_dir / name
+    if not candidate.exists():
+        return candidate
+    stem = candidate.stem
+    suffix = candidate.suffix
+    for index in range(2, 10000):
+        alternate = target_dir / f"{stem} ({index}){suffix}"
+        if not alternate.exists():
+            return alternate
+    raise RuntimeError(f"could not find a free filename for {name}")
+
+
+# -- attribution / titles --------------------------------------------------
+
+_CDN_HOST_SUFFIXES = (
+    "cloudfront.net",
+    "akamaihd.net",
+    "akamaized.net",
+    "fastly.net",
+    "cloudflarestorage.com",
+    "amazonaws.com",
+    "googleusercontent.com",
+    "googleapis.com",
+    "azureedge.net",
+    "fbcdn.net",
+    "cdninstagram.com",
+    "vimeocdn.com",
+    "ytimg.com",
+    "googlevideo.com",
+    "twimg.com",
+    "tiktokcdn.com",
+    "cloudinary.com",
+    "imgix.net",
+    "bunnycdn.com",
+    "jsdelivr.net",
+)
+
+
+def _humanize_slug(value: str) -> str:
+    text = urllib.parse.unquote(str(value or "").strip())
+    text = _FILENAME_EXT_RE.sub("", text)
+    text = re.sub(r"[-_]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"(?:\s+[0-9a-f]{8,})+\s*$", "", text, flags=re.IGNORECASE).strip()
+    if not text:
+        return ""
+    if text[0].islower():
+        text = text[0].upper() + text[1:]
+    return text
+
+
+def _looks_like_filename_or_url(value: str) -> bool:
+    text = str(value or "").strip()
+    if not text:
+        return False
+    if re.match(r"^https?://", text, re.IGNORECASE):
+        return True
+    if _FILENAME_EXT_RE.search(text):
+        return True
+    if re.search(r"(?:\s|[-_])[0-9a-f]{8,}$", text, re.IGNORECASE):
+        return True
+    return False
+
+
+def _readable_media_title(title: Optional[str], url: Optional[str] = None, fallback: str = "") -> str:
+    """Return a human-readable title from metadata, URL or filename fallbacks."""
+    candidate = _one_line(title, 200)
+    if candidate and not _looks_like_filename_or_url(candidate):
+        if candidate.count(" ") <= 10 and re.search(r"\s[0-9a-f]{8,}$", candidate, re.IGNORECASE):
+            candidate = re.sub(r"\s[0-9a-f]{8,}$", "", candidate, flags=re.IGNORECASE).strip()
+        if candidate:
+            return candidate
+    source = ""
+    if url:
+        try:
+            source = Path(urllib.parse.unquote(urllib.parse.urlsplit(str(url)).path or "")).name
+        except ValueError:
+            source = ""
+    if not source:
+        source = _one_line(title, 200) or _one_line(fallback, 200)
+    human = _humanize_slug(source)
+    if human:
+        return human
+    return _one_line(fallback, 200) or "Unknown"
+
+
+def _human_hostname(url: Optional[str]) -> str:
+    try:
+        host = (urllib.parse.urlsplit(str(url or "")).hostname or "").strip(".").lower()
+    except ValueError:
+        return ""
+    for prefix in ("www.", "m.", "mobile."):
+        if host.startswith(prefix) and host.count(".") >= 2:
+            host = host[len(prefix):]
+            break
+    return host
+
+
+def _is_cdn_host(host: str) -> bool:
+    lowered = (host or "").lower()
+    return any(lowered == suffix or lowered.endswith("." + suffix) for suffix in _CDN_HOST_SUFFIXES)
+
+
+def _readable_publisher(origin_or_page: Optional[str] = None, media_url: Optional[str] = None) -> str:
+    """Prefer a readable origin-site host over a CDN host or bare IP."""
+    for url in (origin_or_page, media_url):
+        host = _human_hostname(url)
+        if host and not _is_cdn_host(host) and not re.fullmatch(r"[0-9.]+", host):
+            return host
+    host = _human_hostname(origin_or_page) or _human_hostname(media_url)
+    if host and _is_cdn_host(host):
+        return f"Unknown publisher (CDN: {host})"
+    return host or "Unknown"
+
+
+def _normalize_publisher(value: Any, origin_page: Optional[str] = None) -> str:
+    text = _one_line(value, 160)
+    if not text:
+        return ""
+    if (
+        " " not in text
+        and "." in text
+        and "://" not in text
+        and re.fullmatch(r"[A-Za-z0-9.-]+", text)
+    ):
+        host = _human_hostname("http://" + text)
+        if _is_cdn_host(host):
+            return _readable_publisher(origin_page) if origin_page else _readable_publisher(None, "http://" + text)
+        return host
+    return text
+
+
+def _resolve_research_title(
+    candidate: dict, origin_title: Optional[str] = None, entity_name: Optional[str] = None
+) -> str:
+    """Choose a readable title for a research candidate (candidate link text, page title, URL)."""
+    url = str(candidate.get("url") or "")
+    raw = _one_line(candidate.get("title"), 200)
+    try:
+        path_name = Path(urllib.parse.unquote(urllib.parse.urlsplit(url).path or "")).name
+    except ValueError:
+        path_name = ""
+    url_title = _humanize_slug(path_name) if path_name else ""
+    weak = (
+        not raw
+        or _looks_like_filename_or_url(raw)
+        or (url_title and raw.lower() in (url_title.lower(), path_name.lower(), url.lower()))
+    )
+    if not weak:
+        return raw
+    if origin_title:
+        return _one_line(origin_title, 200)
+    if url_title:
+        return url_title
+    if entity_name:
+        return _one_line(entity_name, 200)
+    return _readable_media_title(raw, url, fallback="Unknown")
+
+
+def _default_project_name(entry: dict) -> Optional[str]:
+    research = entry.get("research") if isinstance(entry.get("research"), dict) else {}
+    for value in (
+        research.get("subject"),
+        research.get("entity"),
+        entry.get("page_title"),
+        entry.get("origin_title"),
+        entry.get("title"),
+    ):
+        text = _one_line(value, 120)
+        if not text or text.lower() in ("unknown", "embedded media", "media"):
+            continue
+        if _looks_like_filename_or_url(text):
+            human = _humanize_slug(text)
+            if human:
+                return human
+            continue
+        return text
+    return None
+
+
+# -- login/challenge URL guard --------------------------------------------
+
+_LOGIN_HOSTS = {
+    "accounts.google.com",
+    "accounts.youtube.com",
+    "consent.google.com",
+    "consent.youtube.com",
+    "login.live.com",
+    "login.microsoftonline.com",
+    "login.yahoo.com",
+    "appleid.apple.com",
+    "challenges.cloudflare.com",
+    "auth.openai.com",
+}
+_LOGIN_PATH_RE = re.compile(
+    r"(?:^|/)(?:service)?log-?in(?:[/?.=&]|$)"
+    r"|(?:^|/)sign-?in(?:[/?.=&]|$)"
+    r"|(?:^|/)logon(?:[/?.=&]|$)"
+    r"|(?:^|/)oauth2?(?:[/?.=&]|$)"
+    r"|(?:^|/)authorize(?:[/?.=&]|$)"
+    r"|(?:^|/)authenticate(?:[/?.=&]|$)"
+    r"|(?:^|/)challenge(?:[/?.=&]|$)"
+    r"|(?:^|/)captcha(?:[/?.=&]|$)"
+    r"|(?:^|/)checkpoint(?:[/?.=&]|$)"
+    r"|/v\d+/signin"
+    r"|(?:^|/)accounts/login"
+    r"|(?:^|/)session/new"
+    r"|(?:^|/)consent(?:[/?.=&]|$)",
+    re.IGNORECASE,
+)
+
+
+def _is_login_or_challenge_url(url: Any) -> bool:
+    """True for account/login/challenge URLs that must be skipped, not followed."""
+    if not url:
+        return False
+    try:
+        parts = urllib.parse.urlsplit(str(url))
+    except ValueError:
+        return False
+    if parts.scheme not in ("http", "https"):
+        return False
+    host = (parts.hostname or "").lower().strip(".")
+    if not host:
+        return False
+    if host in _LOGIN_HOSTS:
+        return True
+    if host.startswith(("accounts.", "login.", "signin.", "sso.", "auth.")) and host.count(".") >= 2:
+        return True
+    path_and_query = (parts.path or "") + ("?" + parts.query if parts.query else "")
+    return bool(_LOGIN_PATH_RE.search(path_and_query))
+
+
+def _filter_login_candidates(candidates: list[dict]) -> tuple[list[dict], list[str]]:
+    kept: list[dict] = []
+    skipped: list[str] = []
+    for candidate in candidates or []:
+        if not isinstance(candidate, dict):
+            continue
+        url = str(candidate.get("url") or "")
+        if _is_login_or_challenge_url(url):
+            skipped.append(url)
+            continue
+        kept.append(candidate)
+    return kept, skipped
+
+
+# -- limit guidance --------------------------------------------------------
+
+def _duration_limit_guidance(limit: int, actual: Optional[float] = None) -> str:
+    example = ""
+    if isinstance(actual, (int, float)) and float(actual) > 0:
+        example = f" (e.g. --max-duration {int(float(actual)) + 1} or 0 for no limit)"
+    return f"Raise --max-duration{example} or download a clip with --section START-END on the chosen URL."
+
+
+def _size_limit_guidance() -> str:
+    return "Raise --max-mb (or 0 for unlimited) or download a shorter clip with --section START-END on the chosen URL."
 
 
 def _configure_stdio() -> None:
@@ -605,8 +1012,8 @@ def _transcode_to_h264(path: Any, ffmpeg: str, *, timeout: int = 1800) -> Path:
         raise RuntimeError(f"could not run ffmpeg: {exc}") from exc
     if proc.returncode != 0 or not tmp.exists() or tmp.stat().st_size == 0:
         _unlink_quiet(tmp)
-        lines = [line.strip() for line in (proc.stderr or "").splitlines() if line.strip()]
-        detail = " | ".join(lines[-3:])[:300] if lines else f"exit code {proc.returncode}"
+        detail = _summarize_error_text(proc.stderr or "", 300) or f"exit code {proc.returncode}"
+        _verbose_log("ffmpeg stderr", proc.stderr or "")
         raise RuntimeError(f"ffmpeg transcode failed: {detail}")
     check = _probe_media(tmp)
     if (
@@ -677,9 +1084,8 @@ def yt_search(ytdlp: str, query: str, fetch_n: int, timeout: int = 90) -> list[d
             }
         )
     if not entries and proc.returncode != 0:
-        lines = [line.strip() for line in (proc.stderr or "").splitlines() if line.strip()]
-        detail = lines[-1] if lines else f"exit code {proc.returncode}"
-        raise RuntimeError(detail[:240])
+        _verbose_log("yt-dlp search stderr", proc.stderr or "")
+        raise RuntimeError(_summarize_ytdlp_error(proc.stderr or "", proc.stdout or "", proc.returncode)[:240])
     return entries
 
 
@@ -830,7 +1236,7 @@ def _deep_enrich(
                 "video_id": verify.extract_youtube_id(candidate.get("url") or candidate.get("id")),
                 "cached": False,
                 "status": "error",
-                "error": str(exc)[:200],
+                "error": _summarize_exception(exc, 200),
                 "notes": [],
                 "available": False,
                 "chapters_count": 0,
@@ -1228,7 +1634,9 @@ def _direct_fetch_once(
                 pass
             if total is not None and total > 0 and existing_size == total:
                 if cap and total > cap:
-                    raise DirectDownloadError(f"file is larger than --max-mb {max_mb}", fallback=False)
+                    raise DirectDownloadError(
+                        f"file is larger than --max-mb {max_mb}. {_size_limit_guidance()}", fallback=False
+                    )
                 _existing_part_is_media(existing, content_type)
                 final_url = getattr(exc, "url", None) or media_url
                 extension = _direct_extension(content_type, final_url)
@@ -1277,7 +1685,9 @@ def _direct_fetch_once(
                 if range_start is None or range_start != existing_size:
                     raise _RestartDirectFresh("server returned an unexpected byte range; restarting from scratch")
                 if range_total is not None and cap and range_total > cap:
-                    raise DirectDownloadError(f"file is larger than --max-mb {max_mb}", fallback=False)
+                    raise DirectDownloadError(
+                        f"file is larger than --max-mb {max_mb}. {_size_limit_guidance()}", fallback=False
+                    )
                 if range_total is not None and range_end is not None and range_end >= range_total:
                     raise _RestartDirectFresh("server returned an invalid Content-Range; restarting from scratch")
                 _existing_part_is_media(existing, content_type)
@@ -1317,9 +1727,13 @@ def _direct_fetch_once(
             _unlink_quiet(existing)
 
         if range_total is not None and cap and range_total > cap:
-            raise DirectDownloadError(f"file is larger than --max-mb {max_mb}", fallback=False)
+            raise DirectDownloadError(
+                f"file is larger than --max-mb {max_mb}. {_size_limit_guidance()}", fallback=False
+            )
         if declared_remaining is not None and cap and offset + declared_remaining > cap:
-            raise DirectDownloadError(f"file is larger than --max-mb {max_mb}", fallback=False)
+            raise DirectDownloadError(
+                f"file is larger than --max-mb {max_mb}. {_size_limit_guidance()}", fallback=False
+            )
 
         if appending:
             first = b""
@@ -1345,7 +1759,10 @@ def _direct_fetch_once(
                 while chunk:
                     new_total = total + len(chunk)
                     if cap and new_total > cap:
-                        raise DirectDownloadError(f"file exceeds --max-mb {max_mb}", fallback=False)
+                        raise DirectDownloadError(
+                            f"file exceeds --max-mb {max_mb}; partial file removed. {_size_limit_guidance()}",
+                            fallback=False,
+                        )
                     handle.write(chunk)
                     total = new_total
                     wrote += len(chunk)
@@ -1384,9 +1801,13 @@ def download_direct(
     *,
     referer: Optional[str] = None,
     source_page: Optional[str] = None,
+    origin_page: Optional[str] = None,
+    page_title: Optional[str] = None,
     title: Optional[str] = None,
     publisher: Optional[str] = None,
     creator: Optional[str] = None,
+    angle: Optional[str] = None,
+    shot: Optional[str] = None,
     license_str: Optional[str] = None,
     license_url: Optional[str] = None,
     license_signal: Optional[dict] = None,
@@ -1449,7 +1870,9 @@ def download_direct(
                         _unlink_quiet(existing)
                         existing = None
             if existing is not None and cap and existing.stat().st_size > cap:
-                raise DirectDownloadError(f"file is larger than --max-mb {max_mb}", fallback=False)
+                raise DirectDownloadError(
+                    f"file is larger than --max-mb {max_mb}. {_size_limit_guidance()}", fallback=False
+                )
             try:
                 final = _direct_fetch_once(
                     media_url,
@@ -1503,7 +1926,8 @@ def download_direct(
     if limit and isinstance(duration, (int, float)) and duration > limit:
         _unlink_quiet(target)
         raise DurationLimitError(
-            f"downloaded media is {float(duration):.1f}s, longer than --max-duration {limit}s; removed it"
+            f"downloaded media is {float(duration):.1f}s, longer than --max-duration {limit}s; removed it. "
+            f"{_duration_limit_guidance(limit, duration)}"
         )
     transcode_fields: dict[str, Any] = {}
     if transcode == "h264" and probe.get("video_codec") and not probe.get("editor_ready"):
@@ -1526,7 +1950,12 @@ def download_direct(
     _warn_if_not_editor_ready(target, probe)
     final_url = final.get("final_url") or media_url
     page = source_page or final_url
-    host = urllib.parse.urlsplit(page).hostname or ""
+    origin = origin_page if _is_http_url(str(origin_page or "")) else None
+    resolved_publisher = _normalize_publisher(publisher, origin or page) or _readable_publisher(
+        origin or page, final_url
+    )
+    resolved_creator = _normalize_publisher(creator, origin or page) or resolved_publisher
+    resolved_title = _readable_media_title(title, page, fallback=target.name)
     signal = license_signal
     extra_signals = list(license_signals or [])
     if signal is None and (license_str or license_url):
@@ -1543,9 +1972,9 @@ def download_direct(
         "file": target.name,
         "source_url": page,
         "direct_url": final_url,
-        "title": title or target.name,
-        "publisher": publisher or host,
-        "creator": creator or publisher or host,
+        "title": resolved_title,
+        "publisher": resolved_publisher,
+        "creator": resolved_creator,
         "license": entry_license,
         "license_url": entry_license_url,
         "rights_note": RIGHTS_NOTE,
@@ -1554,7 +1983,13 @@ def download_direct(
         "downloaded_at": utc_now(),
         "bytes": target.stat().st_size,
         "duration": probe.get("duration"),
+        "angle": angle,
+        "shot": shot,
     }
+    if origin:
+        entry["origin_page"] = origin
+    if page_title:
+        entry["page_title"] = _one_line(page_title, 200)
     entry.update(_media_manifest_fields(probe))
     entry.update(transcode_fields)
     if final.get("resumed_from"):
@@ -1636,13 +2071,71 @@ def ytdlp_format_selector(max_height: int, ffmpeg_available: bool) -> str:
     )
 
 
+_YTDLP_NON_RETRYABLE_MARKERS = (
+    "sign in",
+    "log in",
+    "login",
+    "cookies",
+    "captcha",
+    "not a bot",
+    "confirm you",
+    "challenge",
+    "unsupported url",
+    "video unavailable",
+    "private video",
+    "not available",
+    "requested format is not available",
+    "members-only",
+    "members only",
+    "copyright",
+    "drm",
+    "age-restricted",
+    "age restricted",
+    "removed by the uploader",
+)
+
+
+def _is_transient_ytdlp_error(text: str) -> bool:
+    """True for transient yt-dlp network/403/5xx failures worth one bounded retry."""
+    lowered = (text or "").lower()
+    if not lowered.strip():
+        return False
+    if any(marker in lowered for marker in _YTDLP_NON_RETRYABLE_MARKERS):
+        return False
+    for match in re.finditer(r"http error (\d{3})", lowered):
+        if int(match.group(1)) in _YTDLP_RETRYABLE_HTTP_STATUS:
+            return True
+    markers = (
+        "timed out",
+        "timeout",
+        "connection reset",
+        "connection refused",
+        "connection aborted",
+        "remote end closed connection",
+        "temporary failure in name resolution",
+        "name or service not known",
+        "network is unreachable",
+        "urlopen error",
+        "incompleteread",
+        "eof occurred",
+        "transport error",
+        "broken pipe",
+        "read operation timed out",
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "internal server error",
+    )
+    return any(marker in lowered for marker in markers)
+
+
 def download_via_ytdlp(
     url: str,
     out_dir: Any,
     *,
     section: Optional[str] = None,
-    max_height: int = 1080,
-    max_mb: int = 0,
+    max_height: int = DEFAULT_MAX_HEIGHT,
+    max_mb: int = DEFAULT_MAX_MB,
     max_duration: int = 0,
     referer: Optional[str] = None,
     ytdlp: Optional[str] = None,
@@ -1650,8 +2143,22 @@ def download_via_ytdlp(
     source_url: Optional[str] = None,
     timeout: int = 900,
     transcode: Optional[str] = None,
+    title: Optional[str] = None,
+    publisher: Optional[str] = None,
+    creator: Optional[str] = None,
+    origin_page: Optional[str] = None,
+    page_title: Optional[str] = None,
+    angle: Optional[str] = None,
+    shot: Optional[str] = None,
+    transient_retries: int = YTDLP_TRANSIENT_RETRIES,
+    retry_backoff: float = YTDLP_RETRY_BACKOFF,
 ) -> dict:
-    """Download with yt-dlp and return one {entry, path} record."""
+    """Download with yt-dlp and return one {entry, path} record.
+
+    Non-zero yt-dlp failures that look transient (HTTP 403/408/425/429/5xx or
+    connection/timeout errors) get one bounded retry with a short backoff;
+    login/challenge/unsupported-URL errors are raised without retrying.
+    """
     binary = ytdlp or find_ytdlp(allow_install=allow_install)
     if not binary:
         raise RuntimeError(
@@ -1701,18 +2208,48 @@ def download_via_ytdlp(
         command += ["--referer", _encode_url(referer)]
     command.append(url)
 
-    before_files = {path.name for path in target_dir.iterdir() if path.is_file()}
-    try:
-        proc = subprocess.run(
-            command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout
-        )
-    except subprocess.TimeoutExpired:
+    retries_left = max(0, int(transient_retries))
+    retry_attempt = 0
+    while True:
+        before_files = {path.name for path in target_dir.iterdir() if path.is_file()}
+        try:
+            proc = subprocess.run(
+                command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout
+            )
+        except subprocess.TimeoutExpired:
+            _remove_new_files(target_dir, before_files)
+            raise RuntimeError(f"yt-dlp timed out after {timeout}s")
+        if proc.returncode == 0:
+            break
         _remove_new_files(target_dir, before_files)
-        raise RuntimeError(f"yt-dlp timed out after {timeout}s")
-    if proc.returncode != 0:
-        _remove_new_files(target_dir, before_files)
-        lines = [line.strip() for line in (proc.stderr or "").splitlines() if line.strip()]
-        detail = " | ".join(lines[-3:])[:400] if lines else f"exit code {proc.returncode}"
+        raw_detail = f"{proc.stderr or ''}\n{proc.stdout or ''}"
+        lower_raw = raw_detail.lower()
+        detail = _summarize_ytdlp_error(proc.stderr or "", proc.stdout or "", proc.returncode)
+        if max_mb and int(max_mb) > 0 and ("max-filesize" in lower_raw or "max_filesize" in lower_raw):
+            raise DownloadLimitError(
+                f"download did not complete within --max-mb {max_mb}; removed partial files. "
+                f"{_size_limit_guidance()}"
+            )
+        if limit and not section and (
+            "does not pass filter" in lower_raw or "filtered out" in lower_raw or "duration <=?" in lower_raw
+        ):
+            raise DurationLimitError(
+                f"video is longer than --max-duration {limit}s; skipped without downloading. "
+                f"{_duration_limit_guidance(limit)}"
+            )
+        if retries_left > 0 and _is_transient_ytdlp_error(raw_detail):
+            retries_left -= 1
+            retry_attempt += 1
+            delay = max(0.0, float(retry_backoff or 0.0))
+            eprint(
+                f"[sa] yt-dlp transient failure ({_one_line(detail, 140)}); "
+                f"retry {retry_attempt} in {delay:g}s ..."
+            )
+            _verbose_log("yt-dlp stderr (retrying)", proc.stderr or "")
+            if delay > 0:
+                time.sleep(delay)
+            continue
+        _verbose_log("yt-dlp stderr", proc.stderr or "")
         raise RuntimeError(f"yt-dlp failed: {detail}")
 
     file_path = _path_from_ytdlp_stdout(proc.stdout, target_dir)
@@ -1721,11 +2258,13 @@ def download_via_ytdlp(
         combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".lower()
         if limit and not section and ("pass filter" in combined or not (max_mb and int(max_mb) > 0)):
             raise DurationLimitError(
-                f"video is longer than --max-duration {limit}s; skipped without downloading"
+                f"video is longer than --max-duration {limit}s; skipped without downloading. "
+                f"{_duration_limit_guidance(limit)}"
             )
         if max_mb and int(max_mb) > 0:
             raise DownloadLimitError(
-                f"download did not complete within --max-mb {max_mb}; removed partial files"
+                f"download did not complete within --max-mb {max_mb}; removed partial files. "
+                f"{_size_limit_guidance()}"
             )
         raise RuntimeError("yt-dlp finished without a completed output file; removed any partial files")
 
@@ -1733,7 +2272,9 @@ def download_via_ytdlp(
     if cap and file_path.stat().st_size > cap:
         _remove_new_files(target_dir, before_files)
         _unlink_quiet(file_path)
-        raise DownloadLimitError(f"downloaded file is larger than --max-mb {max_mb}; removed it")
+        raise DownloadLimitError(
+            f"downloaded file is larger than --max-mb {max_mb}; removed it. {_size_limit_guidance()}"
+        )
 
     info: dict = {}
     info_path = _find_info_json(file_path)
@@ -1746,6 +2287,18 @@ def download_via_ytdlp(
             info_path.unlink()
         except OSError:
             pass
+
+    # Normalize fullwidth/awkward punctuation in the generated filename (e.g. "：" or "｜").
+    normalized_name = _normalize_filename(file_path.name)
+    if normalized_name != file_path.name:
+        new_path = _unique_path(target_dir, normalized_name)
+        try:
+            file_path.replace(new_path)
+        except OSError:
+            pass
+        else:
+            file_path = new_path
+
     probe = _probe_media(file_path)
     if limit:
         actual_duration = probe.get("duration")
@@ -1756,7 +2309,7 @@ def download_via_ytdlp(
             _unlink_quiet(file_path)
             raise DurationLimitError(
                 f"video is {float(actual_duration):.1f}s, longer than --max-duration {limit}s; "
-                "removed the downloaded file"
+                f"removed the downloaded file. {_duration_limit_guidance(limit, actual_duration)}"
             )
     _remove_new_files(target_dir, before_files, keep={file_path.name})
 
@@ -1792,13 +2345,26 @@ def download_via_ytdlp(
     duration = probe.get("duration") or info.get("duration")
     _warn_if_not_editor_ready(file_path, probe)
     page_url = info.get("webpage_url") or info.get("original_url") or source_url or url
+    origin = origin_page if _is_http_url(str(origin_page or "")) else None
+    raw_channel = info.get("channel") or info.get("uploader")
+    resolved_publisher = (
+        _normalize_publisher(raw_channel, origin or page_url)
+        or _normalize_publisher(publisher, origin or page_url)
+        or _readable_publisher(origin or page_url, url)
+    )
+    resolved_creator = (
+        _one_line(info.get("uploader") or info.get("channel"))
+        or _normalize_publisher(creator, origin or page_url)
+        or resolved_publisher
+    )
+    resolved_title = _one_line(info.get("title")) or _readable_media_title(title, page_url, fallback=file_path.stem)
     entry = {
         "file": file_path.name,
         "source_url": page_url,
         "direct_url": None,
-        "title": _one_line(info.get("title")) or file_path.stem,
-        "publisher": _one_line(info.get("channel") or info.get("uploader")) or (urllib.parse.urlsplit(url).hostname or ""),
-        "creator": _one_line(info.get("uploader") or info.get("channel")),
+        "title": resolved_title,
+        "publisher": resolved_publisher,
+        "creator": resolved_creator,
         "license": license_signal,
         "license_url": license_url,
         "rights_note": RIGHTS_NOTE,
@@ -1811,7 +2377,13 @@ def download_via_ytdlp(
         "id": info.get("id"),
         "extractor": info.get("extractor_key") or info.get("extractor"),
         "webpage_url": page_url,
+        "angle": angle,
+        "shot": shot,
     }
+    if origin:
+        entry["origin_page"] = origin
+    if page_title:
+        entry["page_title"] = _one_line(page_title, 200)
     entry.update(_media_manifest_fields(probe))
     entry.update(transcode_fields)
     entry.update(licensing.entry_fields(signal))
@@ -1858,13 +2430,59 @@ def _atomic_write_text(path: Path, text: str) -> None:
                 pass
 
 
-def write_manifest(out_dir: Any, entries: list[dict]) -> tuple[Path, Path]:
+def _merge_manifest_assets(assets: list[dict], entries: list[dict]) -> list[dict]:
+    """Append entries, updating any existing entry for the same file instead of duplicating it.
+
+    Re-writing an entry for a file that is already recorded merges fields (new non-null
+    values win) so incremental writes, retries and re-downloads keep one entry per file
+    while preserving hand-added fields such as shot/beat/attribution.
+    """
+    merged: list[dict] = list(assets)
+    by_file: dict[str, int] = {}
+    for index, asset in enumerate(merged):
+        if isinstance(asset, dict):
+            name = asset.get("file")
+            if isinstance(name, str) and name:
+                by_file.setdefault(name, index)
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("file")
+        if isinstance(name, str) and name and name in by_file:
+            index = by_file[name]
+            existing = merged[index] if isinstance(merged[index], dict) else {}
+            updated = dict(existing)
+            for key, value in entry.items():
+                if value is None and updated.get(key) not in (None, ""):
+                    continue
+                updated[key] = value
+            merged[index] = updated
+        else:
+            if isinstance(name, str) and name:
+                by_file[name] = len(merged)
+            merged.append(entry)
+    return merged
+
+
+def write_manifest(
+    out_dir: Any,
+    entries: list[dict],
+    *,
+    project: Optional[str] = None,
+    replace_project: bool = False,
+) -> tuple[Path, Path]:
     """Append entries to <out>/sources.json and regenerate CREDITS.md.
 
-    Existing top-level fields are preserved. A valid manifest that does not
+    Existing top-level fields are preserved. Entries for a file that is already in
+    the manifest update that entry rather than duplicating it, so the manifest can be
+    (and is) written after every successful download. A valid manifest that does not
     match the expected shape (a dict with an ``assets`` list, or a list) is
     copied to ``sources.json.bak`` before a fresh manifest is written. Writes
     are atomic.
+
+    ``project`` sets the top-level project name when the manifest has none (or when
+    ``replace_project=True``, e.g. an explicit --project-name); otherwise the output
+    folder name is used as a backward-compatible fallback.
     """
     target_dir = Path(out_dir).expanduser().resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -1894,7 +2512,10 @@ def write_manifest(out_dir: Any, entries: list[dict]) -> tuple[Path, Path]:
             except OSError:
                 pass
 
-    assets.extend(entries)
+    assets = _merge_manifest_assets(assets, entries)
+    clean_project = _one_line(project, 120)
+    if clean_project and (replace_project or not _one_line(manifest.get("project"))):
+        manifest["project"] = clean_project
     manifest.setdefault("project", target_dir.name)
     manifest["updated"] = utc_now()
     manifest["disclaimer"] = MANIFEST_DISCLAIMER
@@ -1913,9 +2534,26 @@ def write_manifest(out_dir: Any, entries: list[dict]) -> tuple[Path, Path]:
     if not assets:
         lines.append("_No downloaded assets recorded._")
     for number, asset in enumerate(assets, 1):
-        title = _one_line(asset.get("title")) or "Unknown"
-        publisher = _one_line(asset.get("publisher")) or "Unknown"
+        research = asset.get("research") if isinstance(asset.get("research"), dict) else {}
+        origin_page = asset.get("origin_page") or research.get("found_on")
+        raw_title = _one_line(asset.get("title"))
+        if raw_title and not _looks_like_filename_or_url(raw_title):
+            title = raw_title
+        else:
+            title = _readable_media_title(
+                raw_title or asset.get("page_title"),
+                asset.get("origin_page") or asset.get("source_url") or asset.get("direct_url"),
+                fallback=raw_title or "Unknown",
+            )
+        raw_publisher = _one_line(asset.get("publisher"))
+        publisher = (
+            _normalize_publisher(raw_publisher, origin_page)
+            if raw_publisher
+            else (_readable_publisher(origin_page, asset.get("source_url")) if origin_page else "")
+        ) or "Unknown"
         creator = _one_line(asset.get("creator"))
+        if creator and " " not in creator and "." in creator and re.fullmatch(r"[A-Za-z0-9.-]+", creator):
+            creator = _normalize_publisher(creator, origin_page)
         people = publisher if not creator or creator == publisher else f"{publisher} / {creator}"
         structured = any(
             asset.get(key) not in (None, "")
@@ -1965,14 +2603,41 @@ def write_manifest(out_dir: Any, entries: list[dict]) -> tuple[Path, Path]:
                 licence = f"{licence} — {asset['license_url']}"
             lines.append(f"- **Licence signal:** {licence}")
         lines.append(f"- **Source:** {asset.get('source_url') or 'Unknown'}")
+        if origin_page and origin_page != asset.get("source_url"):
+            lines.append(f"- **Found on page:** {origin_page}")
         if asset.get("direct_url") and asset.get("direct_url") != asset.get("source_url"):
             lines.append(f"- **File URL:** {asset['direct_url']}")
         if asset.get("embedded_url"):
             lines.append(f"- **Embedded player URL:** {asset['embedded_url']}")
         if asset.get("embedded_on") and asset.get("embedded_on") != asset.get("source_url"):
             lines.append(f"- **Embedded on page:** {asset['embedded_on']}")
+        if asset.get("page_title") and _one_line(asset.get("page_title")) != title:
+            lines.append(f"- **Page title:** {_one_line(asset['page_title'])}")
+        if research:
+            research_bits: list[str] = []
+            if research.get("subject"):
+                research_bits.append(f"subject: {_one_line(research['subject'], 80)}")
+            if research.get("entity") and research.get("entity") != research.get("subject"):
+                research_bits.append(f"entity: {_one_line(research['entity'], 80)}")
+            kind = research.get("kind")
+            category = research.get("category")
+            if kind or category:
+                research_bits.append(" / ".join(str(part) for part in (kind, category) if part))
+            if research.get("official") is True:
+                research_bits.append("official-site candidate")
+            if research.get("confidence") is not None:
+                research_bits.append(f"confidence {research.get('confidence')}")
+            if research.get("reason"):
+                research_bits.append(_one_line(research["reason"], 160))
+            if research_bits:
+                lines.append(f"- **Research provenance:** {'; '.join(research_bits)}")
+            research_origin = research.get("found_on")
+            if research_origin and not origin_page and research_origin != asset.get("source_url"):
+                lines.append(f"- **Found on page:** {research_origin}")
         if asset.get("angle"):
             lines.append(f"- **Shot type:** {asset['angle']}")
+        if asset.get("shot"):
+            lines.append(f"- **Shot label:** {_one_line(asset['shot'], 120)}")
         if asset.get("section"):
             lines.append(f"- **Section:** {asset['section']}")
         detail = f"- **Downloaded:** {asset.get('downloaded_at', 'Unknown')} via {asset.get('method', 'Unknown')}"
@@ -1995,14 +2660,21 @@ def download_embedded_page(
     *,
     limit: int = 1,
     section: Optional[str] = None,
-    max_height: int = 1080,
-    max_mb: int = 0,
+    max_height: int = DEFAULT_MAX_HEIGHT,
+    max_mb: int = DEFAULT_MAX_MB,
     max_duration: int = 0,
     allow_install: bool = True,
     timeout: int = 900,
     transcode: Optional[str] = None,
     render: bool = False,
     render_backend: Optional[str] = None,
+    title: Optional[str] = None,
+    publisher: Optional[str] = None,
+    creator: Optional[str] = None,
+    origin_page: Optional[str] = None,
+    page_title: Optional[str] = None,
+    angle: Optional[str] = None,
+    shot: Optional[str] = None,
 ) -> list[dict]:
     """Fetch (or optionally render) a page, extract embedded media, and download up to `limit`."""
     render_hint = (
@@ -2031,8 +2703,29 @@ def download_embedded_page(
             "no direct media, stream or player iframe found in the page HTML "
             f"(the player may need JavaScript; {render_hint}, or try a direct URL or another source)"
         )
-    playable = [candidate for candidate in candidates if candidate.get("kind") != "render"]
+    playable: list[dict] = []
+    skipped_login: list[str] = []
+    for candidate in candidates:
+        if candidate.get("kind") == "render":
+            continue
+        candidate_url = str(candidate.get("url") or "")
+        if _is_login_or_challenge_url(candidate_url):
+            skipped_login.append(candidate_url)
+            continue
+        playable.append(candidate)
+    if skipped_login:
+        eprint(
+            "[sa] skipped login/challenge candidate URL(s) (not followed): "
+            + ", ".join(_one_line(url, 120) for url in skipped_login[:3])
+            + (f" (+{len(skipped_login) - 3} more)" if len(skipped_login) > 3 else "")
+        )
     if not playable:
+        if skipped_login:
+            raise RuntimeError(
+                "only login/challenge media URL(s) were found and skipped "
+                "(Source Anything does not follow logins or challenges): "
+                + ", ".join(_one_line(url, 120) for url in skipped_login[:3])
+            )
         reasons = "; ".join(extracted.get("render_reasons") or []) or "blob:/MediaSource player"
         if render:
             raise RuntimeError(
@@ -2040,13 +2733,26 @@ def download_embedded_page(
                 "the player may be DRM-protected or MSE-only — Source Anything does not bypass DRM"
             )
         raise RuntimeError(f"the page player needs a JavaScript render ({reasons}); " + render_hint)
-    page_title = extracted.get("title") or urllib.parse.urlsplit(final_page).hostname or "embedded-media"
+    origin = origin_page if _is_http_url(str(origin_page or "")) else None
+    extracted_title = _one_line(extracted.get("title"))
+    provided_title = _one_line(title or page_title)
+    path_title = _humanize_slug(Path(urllib.parse.unquote(urllib.parse.urlsplit(final_page).path or "")).name)
+    resolved_page_title = (
+        extracted_title
+        or provided_title
+        or path_title
+        or f"Media on {_readable_publisher(origin or final_page)}"
+    )
     page_signal = extracted.get("license") if isinstance(extracted.get("license"), dict) else None
     page_signals = licensing.merge_signals(extracted.get("license_signals"), page_signal)
     license_url = extracted.get("license_url")
     legacy_license_str = DETECTED_LICENSE if (license_url and not page_signal) else None
     target_dir = Path(out_dir).expanduser().resolve()
-    host = urllib.parse.urlsplit(final_page).hostname or ""
+    page_publisher = _normalize_publisher(publisher, origin or final_page) or _readable_publisher(
+        origin or final_page
+    )
+    page_creator = _normalize_publisher(creator, origin or final_page) or page_publisher
+    origin_value = origin or final_page
     limit = max(1, int(limit or 1))
     records: list[dict] = []
     failures: list[str] = []
@@ -2066,7 +2772,7 @@ def download_embedded_page(
                 extra = {
                     "embedded_source": source_label,
                     "embedded_on": final_page,
-                    "page_title": page_title,
+                    "page_title": resolved_page_title,
                 }
                 if render:
                     extra["rendered"] = True
@@ -2075,9 +2781,13 @@ def download_embedded_page(
                     target_dir,
                     referer=final_page,
                     source_page=final_page,
-                    title=page_title,
-                    publisher=host,
-                    creator=host,
+                    origin_page=origin_value,
+                    page_title=resolved_page_title,
+                    title=resolved_page_title,
+                    publisher=page_publisher,
+                    creator=page_creator,
+                    angle=angle,
+                    shot=shot,
                     license_str=legacy_license_str,
                     license_url=license_url,
                     license_signal=page_signal,
@@ -2108,13 +2818,20 @@ def download_embedded_page(
                     source_url=final_page,
                     timeout=timeout,
                     transcode=transcode,
+                    title=resolved_page_title,
+                    publisher=page_publisher,
+                    creator=page_creator,
+                    origin_page=origin_value,
+                    page_title=resolved_page_title,
+                    angle=angle,
+                    shot=shot,
                 )
                 entry = record["entry"]
                 entry["method"] = "embedded-ytdlp"
                 entry["embedded_source"] = source_label
                 entry["embedded_on"] = final_page
                 entry["embedded_url"] = candidate_url
-                entry["page_title"] = page_title
+                entry["page_title"] = resolved_page_title
                 if page_signals:
                     is_external_player = kind == "iframe" or embed.is_known_player(candidate_url)
                     candidate_page_signals = page_signals
@@ -2159,9 +2876,16 @@ def download_embedded_page(
                     entry["rendered"] = True
             records.append(record)
         except Exception as exc:  # noqa: BLE001
-            failures.append(f"{source_label} ({kind}) {str(candidate_url)[:100]}: {str(exc)[:160]}")
+            failures.append(
+                f"{source_label} ({kind}) {_one_line(candidate_url, 100)}: {_summarize_exception(exc, 280)}"
+            )
 
     if not records:
+        if skipped_login:
+            failures.append(
+                "skipped login/challenge URL(s): "
+                + ", ".join(_one_line(url, 100) for url in skipped_login[:3])
+            )
         raise RuntimeError("embedded candidates failed: " + " | ".join(failures[:4]))
     return records
 
@@ -2247,8 +2971,8 @@ def download_any(
     *,
     embedded: bool = False,
     section: Optional[str] = None,
-    max_height: int = 1080,
-    max_mb: int = 0,
+    max_height: int = DEFAULT_MAX_HEIGHT,
+    max_mb: int = DEFAULT_MAX_MB,
     max_duration: int = 0,
     limit: int = 1,
     allow_install: bool = True,
@@ -2256,13 +2980,34 @@ def download_any(
     transcode: Optional[str] = None,
     render: bool = False,
     render_backend: Optional[str] = None,
+    title: Optional[str] = None,
+    publisher: Optional[str] = None,
+    creator: Optional[str] = None,
+    origin_page: Optional[str] = None,
+    page_title: Optional[str] = None,
+    angle: Optional[str] = None,
+    shot: Optional[str] = None,
 ) -> list[dict]:
     """Download from a direct URL, a yt-dlp-supported site, or embedded page media."""
     url = _encode_url(url)
     parts = urllib.parse.urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.netloc:
         raise ValueError("URL must start with http:// or https://")
+    if _is_login_or_challenge_url(url):
+        raise RuntimeError(
+            "URL looks like a login, sign-in, account or challenge page; skipped "
+            "(Source Anything does not follow logins or bypass challenges)"
+        )
     section = normalize_section(section)
+    attribution: dict[str, Any] = {
+        "title": title,
+        "publisher": publisher,
+        "creator": creator,
+        "origin_page": origin_page,
+        "page_title": page_title,
+        "angle": angle,
+        "shot": shot,
+    }
 
     if render and not _looks_media(url):
         # Explicit --render: go straight to the optional browser renderer for
@@ -2274,10 +3019,13 @@ def download_any(
             section=section,
             max_height=max_height,
             max_mb=max_mb,
+            max_duration=max_duration,
             allow_install=allow_install,
             timeout=timeout,
+            transcode=transcode,
             render=True,
             render_backend=render_backend,
+            **attribution,
         )
 
     if embedded and not _looks_media(url):
@@ -2295,6 +3043,7 @@ def download_any(
                 allow_install=allow_install,
                 timeout=timeout,
                 transcode=transcode,
+                **attribution,
             )
         except embed.NotHtmlError as exc:
             if _is_probable_media_type(exc.content_type):
@@ -2308,11 +3057,13 @@ def download_any(
                         method="direct",
                         require_extension=False,
                         transcode=transcode,
+                        **attribution,
                     )
                     return [record]
                 except Exception as direct_exc:  # noqa: BLE001
                     raise RuntimeError(
-                        f"URL returned {exc.content_type}, but direct download failed: {direct_exc}"
+                        f"URL returned {exc.content_type}, but direct download failed: "
+                        f"{_summarize_exception(direct_exc)}"
                     ) from direct_exc
             raise RuntimeError(
                 f"URL is not an HTML page ({exc.content_type or 'unknown content type'}); "
@@ -2330,6 +3081,7 @@ def download_any(
                     max_duration=max_duration,
                     method="direct",
                     transcode=transcode,
+                    **attribution,
                 )
             ]
         except DirectDownloadError as direct_exc:
@@ -2350,13 +3102,15 @@ def download_any(
                             source_url=url,
                             timeout=timeout,
                             transcode=transcode,
+                            **attribution,
                         )
                     ]
                 except (DownloadLimitError, DurationLimitError) as ytdlp_exc:
                     raise RuntimeError(f"download stopped: {ytdlp_exc}") from ytdlp_exc
                 except Exception as ytdlp_exc:  # noqa: BLE001
                     raise RuntimeError(
-                        f"direct download failed ({direct_exc}); yt-dlp fallback failed ({ytdlp_exc})"
+                        f"direct download failed ({_summarize_exception(direct_exc)}); "
+                        f"yt-dlp fallback failed ({_summarize_exception(ytdlp_exc)})"
                     ) from ytdlp_exc
             raise RuntimeError(f"direct download failed: {direct_exc}") from direct_exc
 
@@ -2376,16 +3130,23 @@ def download_any(
                 source_url=url,
                 timeout=timeout,
                 transcode=transcode,
+                **attribution,
             )
             _enrich_page_license(record["entry"], url)
             return [record]
         except (DownloadLimitError, DurationLimitError):
             raise
         except Exception as exc:  # noqa: BLE001
-            ytdlp_error = str(exc)
+            ytdlp_error = _summarize_exception(exc, 300)
+            _verbose_log("yt-dlp error", str(exc))
             if _looks_stream(url) or section:
+                if ytdlp_error.lower().startswith("yt-dlp failed:"):
+                    raise RuntimeError(ytdlp_error) from exc
                 raise RuntimeError(f"yt-dlp failed: {ytdlp_error}") from exc
-            eprint(f"[sa] yt-dlp could not handle this URL ({ytdlp_error[:160]}); trying embedded HTML extraction ...")
+            eprint(
+                f"[sa] yt-dlp could not handle this URL ({_one_line(ytdlp_error, 160)}); "
+                "trying embedded HTML extraction ..."
+            )
 
     if _looks_stream(url) or section:
         raise RuntimeError(ytdlp_error or "yt-dlp/ffmpeg is needed for stream URLs and section downloads")
@@ -2404,6 +3165,7 @@ def download_any(
             transcode=transcode,
             render=render,
             render_backend=render_backend,
+            **attribution,
         )
     except embed.NotHtmlError:
         # The URL was actually a direct media endpoint without a media extension.
@@ -2418,14 +3180,17 @@ def download_any(
                     method="direct",
                     require_extension=False,
                     transcode=transcode,
+                    **attribution,
                 )
             ]
         except Exception as direct_exc:  # noqa: BLE001
-            raise RuntimeError(f"URL returned non-HTML content and direct download failed: {direct_exc}") from direct_exc
+            raise RuntimeError(
+                f"URL returned non-HTML content and direct download failed: {_summarize_exception(direct_exc)}"
+            ) from direct_exc
     except Exception as embedded_exc:  # noqa: BLE001
-        message = f"download failed: {embedded_exc}"
+        message = f"download failed: {_summarize_exception(embedded_exc, 280)}"
         if ytdlp_error:
-            message += f" (yt-dlp: {ytdlp_error[:220]})"
+            message += f"; yt-dlp: {_one_line(ytdlp_error, 200)}"
         raise RuntimeError(message) from embedded_exc
 
 
@@ -2597,6 +3362,128 @@ def _filter_open_results(results: list[dict], subject: str) -> list[dict]:
     return scout.rank_open_results(results, subject, min_coverage=0.6)
 
 
+_URL_PREFIX_RE = re.compile(r"^(https?://\S+?):\s+(.+)$")
+
+
+def _url_lookup_key(url: Any) -> str:
+    try:
+        parts = urllib.parse.urlsplit(str(url or "").strip())
+    except ValueError:
+        return str(url or "")
+    return urllib.parse.urlunsplit(
+        (parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip("/"), parts.query, "")
+    )
+
+
+def _group_research_errors(items: list[dict]) -> list[dict]:
+    """Merge identical research errors (and repeated install guidance) into one entry.
+
+    Research inspection errors are stored as ``<url>: <detail>``; pages that fail for the
+    same reason are grouped so the full render/install hint is printed once, with the
+    affected URLs counted/examples listed.
+    """
+    grouped: list[dict] = []
+    index: dict[tuple[str, str], dict] = {}
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        source = "research:" + str(item.get("source") or "error")
+        raw = _one_line(item.get("message") or "", 400)
+        if not raw:
+            continue
+        url = None
+        detail = raw
+        match = _URL_PREFIX_RE.match(raw)
+        if match:
+            url, detail = match.group(1), match.group(2)
+        key = (source, detail.lower())
+        existing = index.get(key)
+        if existing is None:
+            entry = {"source": source, "message": raw, "_detail": detail, "_count": 1}
+            if url:
+                entry["_urls"] = [url]
+            index[key] = entry
+            grouped.append(entry)
+        else:
+            existing["_count"] = int(existing.get("_count") or 1) + 1
+            urls = existing.setdefault("_urls", [])
+            if url and url not in urls:
+                urls.append(url)
+    for entry in grouped:
+        detail = entry.pop("_detail", entry.get("message", ""))
+        count = int(entry.pop("_count", 1) or 1)
+        urls = entry.pop("_urls", None)
+        if urls and len(urls) > 1:
+            examples = ", ".join(urls[:3]) + (f" (+{len(urls) - 3} more)" if len(urls) > 3 else "")
+            entry["message"] = _one_line(
+                f"{detail} (same error for {max(count, len(urls))} URLs: {examples})", 500
+            )
+            entry["count"] = max(count, len(urls))
+            entry["urls"] = urls[:20]
+        elif count > 1:
+            entry["message"] = _one_line(f"{detail} (repeated {count} times)", 500)
+            entry["count"] = count
+    return grouped
+
+
+def _duration_skip_error(
+    *,
+    source: str,
+    angle: Optional[str],
+    url: Optional[str],
+    title: Optional[str],
+    duration: Any,
+    max_duration: int,
+    extra: Optional[dict] = None,
+) -> dict:
+    clean_title = _one_line(title, 120) or "(untitled)"
+    seconds = float(duration)
+    message = (
+        f"skipped \"{clean_title}\" ({human_duration(duration)}, {seconds:.0f}s): longer than "
+        f"--max-duration {max_duration}s. {_duration_limit_guidance(max_duration, seconds)}"
+        + (f" URL: {url}" if url else "")
+    )
+    entry: dict = {
+        "source": source,
+        "angle": angle,
+        "url": url,
+        "title": clean_title,
+        "duration": duration,
+        "limit": max_duration,
+        "limit_type": "max_duration",
+        "reason": "duration_limit",
+        "suggested_max_duration": int(seconds) + 1,
+        "message": message,
+    }
+    if extra:
+        entry.update(extra)
+    return entry
+
+
+def _limit_error_fields(exc: BaseException, max_duration: int, max_mb: int) -> Optional[dict]:
+    """Structured limit reason for download errors (None when not a cap rejection)."""
+    message = _summarize_exception(exc, 400)
+    if isinstance(exc, DurationLimitError) or re.search(
+        r"(?:longer than|exceeds) --max-duration \d+", message
+    ):
+        return {
+            "limit": max_duration,
+            "limit_type": "max_duration",
+            "reason": "duration_limit",
+            "message": message,
+        }
+    if isinstance(exc, DownloadLimitError) or re.search(
+        r"(?:larger than|exceeds|within) --max-mb \d+", message
+    ):
+        return {
+            "limit": max_mb,
+            "limit_type": "max_mb",
+            "reason": "size_limit",
+            "message": message,
+        }
+    return None
+
+
 def run_find(
     subject_arg: str,
     *,
@@ -2609,10 +3496,10 @@ def run_find(
     open_limit: int = 5,
     download_n: int = 0,
     download_open_n: int = 0,
-    max_duration: int = 1800,
+    max_duration: int = FIND_DEFAULT_MAX_DURATION,
     out_dir: Optional[str] = None,
-    max_height: int = 1080,
-    max_mb: int = 0,
+    max_height: int = DEFAULT_MAX_HEIGHT,
+    max_mb: int = DEFAULT_MAX_MB,
     allow_install: bool = True,
     timeout: int = 900,
     transcode: Optional[str] = None,
@@ -2621,6 +3508,7 @@ def run_find(
     user_words: Optional[str] = None,
     research_enabled: bool = False,
     research_limit: int = 12,
+    project_name: Optional[str] = None,
 ) -> dict:
     subject, auto_shots = split_best_shots_subject(subject_arg)
     if auto_shots and not pack and not angles_arg and not shots:
@@ -2675,7 +3563,7 @@ def run_find(
                     {
                         "source": "youtube",
                         "angle": angle or "general",
-                        "message": str(exc)[:300],
+                        "message": _summarize_exception(exc, 300),
                     }
                 )
                 raw_by_angle[angle] = []
@@ -2689,13 +3577,13 @@ def run_find(
                         label += "/" + str(item["kind"])
                     errors.append({"source": label, "message": str(item.get("message") or "")[:300]})
             except Exception as exc:  # noqa: BLE001
-                open_error = str(exc)[:300]
+                open_error = _summarize_exception(exc, 300)
                 errors.append({"source": "open", "message": open_error})
         if research_future is not None:
             try:
                 research_payload = research_future.result()
             except Exception as exc:  # noqa: BLE001
-                message = str(exc)[:300]
+                message = _summarize_exception(exc, 300)
                 research_payload = {
                     "subject": subject,
                     "entity": {"subject": subject, "name": subject, "resolved": False},
@@ -2752,13 +3640,7 @@ def run_find(
         payload["open_error"] = open_error
     if research_payload is not None:
         payload["research"] = research_payload
-        for item in research_payload.get("errors") or []:
-            errors.append(
-                {
-                    "source": "research:" + str(item.get("source") or "error"),
-                    "message": str(item.get("message") or "")[:300],
-                }
-            )
+        errors.extend(_group_research_errors(research_payload.get("errors") or []))
 
     if download_n <= 0 and download_open_n <= 0:
         return payload
@@ -2771,6 +3653,34 @@ def run_find(
     manifest_entries: list[dict] = []
     download_log: list[dict] = []
     download_errors: list[dict] = []
+    limit_skips: list[dict] = []
+    clean_project = _one_line(project_name, 120)
+    find_project = clean_project or subject
+    replace_project = bool(clean_project)
+    manifest_error_recorded = False
+
+    def persist_entry(entry: dict) -> None:
+        """Write/append the manifest and regenerate CREDITS after every successful download."""
+        nonlocal manifest_error_recorded
+        manifest_entries.append(entry)
+        try:
+            manifest_path, credits_path = write_manifest(
+                target_dir, [entry], project=find_project, replace_project=replace_project
+            )
+        except Exception as exc:  # noqa: BLE001
+            if not manifest_error_recorded:
+                manifest_error_recorded = True
+                download_errors.append(
+                    {
+                        "source": "manifest",
+                        "message": (
+                            f"files were downloaded to {target_dir}, but writing sources.json/CREDITS.md failed: {exc}"
+                        ),
+                    }
+                )
+        else:
+            payload["manifest"] = str(manifest_path)
+            payload["credits"] = str(credits_path)
 
     if download_n > 0:
         if not do_youtube:
@@ -2785,13 +3695,27 @@ def run_find(
                         {"source": "youtube", "angle": angle_obj["name"], "message": "no candidates to download"}
                     )
                     continue
-                skipped_long = 0
                 for candidate in angle_obj["candidates"]:
                     if obtained >= download_n:
                         break
                     duration = candidate.get("duration")
                     if max_duration and isinstance(duration, (int, float)) and duration > max_duration:
-                        skipped_long += 1
+                        skip = _duration_skip_error(
+                            source="youtube",
+                            angle=angle_obj["name"],
+                            url=candidate.get("url"),
+                            title=candidate.get("title"),
+                            duration=duration,
+                            max_duration=max_duration,
+                        )
+                        candidate["download_skipped"] = {
+                            "reason": "duration_limit",
+                            "limit": max_duration,
+                            "duration": duration,
+                            "message": skip["message"],
+                        }
+                        limit_skips.append(skip)
+                        download_errors.append(skip)
                         continue
                     try:
                         record = download_via_ytdlp(
@@ -2805,28 +3729,34 @@ def run_find(
                             source_url=candidate["url"],
                             timeout=timeout,
                             transcode=transcode,
+                            title=candidate.get("title"),
+                            page_title=candidate.get("title"),
+                            angle=angle_obj["name"],
                         )
                         record["entry"]["angle"] = angle_obj["name"]
-                        manifest_entries.append(record["entry"])
+                        persist_entry(record["entry"])
                         download_log.append({"angle": angle_obj["name"], **record})
                         obtained += 1
                     except Exception as exc:  # noqa: BLE001
-                        download_errors.append(
-                            {
-                                "source": "youtube",
-                                "angle": angle_obj["name"],
-                                "url": candidate.get("url"),
-                                "message": str(exc)[:300],
-                            }
-                        )
-                if skipped_long:
-                    download_errors.append(
-                        {
+                        error = {
                             "source": "youtube",
                             "angle": angle_obj["name"],
-                            "message": f"skipped {skipped_long} candidate(s) longer than --max-duration {max_duration}s",
+                            "url": candidate.get("url"),
+                            "title": _one_line(candidate.get("title"), 120),
+                            "message": _summarize_exception(exc, 380),
                         }
-                    )
+                        limit_error = _limit_error_fields(exc, max_duration, max_mb)
+                        if limit_error:
+                            error.update(limit_error)
+                            error["duration"] = candidate.get("duration")
+                            limit_skips.append(dict(error))
+                            candidate["download_skipped"] = {
+                                "reason": error["reason"],
+                                "limit": error["limit"],
+                                "duration": candidate.get("duration"),
+                                "message": error["message"],
+                            }
+                        download_errors.append(error)
 
     if download_open_n > 0 and not open_payload:
         download_errors.append({"source": "open", "message": "download skipped: no open sources selected"})
@@ -2839,28 +3769,47 @@ def run_find(
         for result in results:
             if obtained >= download_open_n:
                 break
+            result_duration = result.get("duration")
+            if max_duration and isinstance(result_duration, (int, float)) and result_duration > max_duration:
+                skip = _duration_skip_error(
+                    source=result.get("source") or "open",
+                    angle=f"open:{result.get('source')}",
+                    url=result.get("page_url") or result.get("media_url"),
+                    title=result.get("title"),
+                    duration=result_duration,
+                    max_duration=max_duration,
+                )
+                limit_skips.append(skip)
+                download_errors.append(skip)
+                continue
             try:
                 record = download_open_result(
                     result,
                     target_dir,
                     max_mb=max_mb,
+                    max_duration=max_duration,
                     max_height=max_height,
                     timeout=timeout,
                     allow_install=allow_install,
                     transcode=transcode,
                 )
                 record["entry"]["angle"] = f"open:{result.get('source')}"
-                manifest_entries.append(record["entry"])
+                persist_entry(record["entry"])
                 download_log.append({"angle": f"open:{result.get('source')}", **record})
                 obtained += 1
             except Exception as exc:  # noqa: BLE001
-                download_errors.append(
-                    {
-                        "source": result.get("source") or "open",
-                        "url": result.get("page_url"),
-                        "message": str(exc)[:300],
-                    }
-                )
+                error = {
+                    "source": result.get("source") or "open",
+                    "angle": f"open:{result.get('source')}",
+                    "url": result.get("page_url"),
+                    "title": _one_line(result.get("title"), 120),
+                    "message": _summarize_exception(exc, 380),
+                }
+                limit_error = _limit_error_fields(exc, max_duration, max_mb)
+                if limit_error:
+                    error.update(limit_error)
+                    limit_skips.append(dict(error))
+                download_errors.append(error)
 
     if research_enabled and download_n > 0:
         research_section = payload.get("research") or {}
@@ -2871,11 +3820,34 @@ def run_find(
         ]
         if not research_candidates:
             download_errors.append({"source": "research", "message": "no research candidates to download"})
+        entity_name = (research_section.get("entity") or {}).get("name") or subject
+        page_titles: dict[str, str] = {}
+        for site in research_section.get("sites") or []:
+            site_title = _one_line(site.get("title"), 200)
+            if site_title:
+                for key in (site.get("url"), site.get("final_url")):
+                    if key:
+                        page_titles[_url_lookup_key(key)] = site_title
+            for page in site.get("pages_inspected") or []:
+                inspected_title = _one_line(page.get("title"), 200)
+                if inspected_title:
+                    for key in (page.get("url"), page.get("final_url")):
+                        if key:
+                            page_titles[_url_lookup_key(key)] = inspected_title
         obtained = 0
         for candidate in research_candidates:
             if obtained >= download_n:
                 break
             mode = candidate.get("download_mode") or "auto"
+            found_on_value = candidate.get("found_on")
+            origin_page = found_on_value if _is_http_url(str(found_on_value or "")) else None
+            origin_title = (
+                page_titles.get(_url_lookup_key(origin_page))
+                if origin_page
+                else None
+            ) or _one_line(candidate.get("page_title") or candidate.get("origin_title"), 200) or None
+            readable_title = _resolve_research_title(candidate, origin_title, entity_name)
+            candidate_publisher = _readable_publisher(origin_page, candidate.get("url"))
             try:
                 records = download_any(
                     candidate["url"],
@@ -2883,34 +3855,53 @@ def run_find(
                     embedded=(mode == "embedded"),
                     max_height=max_height,
                     max_mb=max_mb,
+                    max_duration=max_duration,
                     limit=1,
                     allow_install=allow_install,
                     timeout=timeout,
+                    transcode=transcode,
+                    title=readable_title,
+                    publisher=candidate_publisher,
+                    origin_page=origin_page,
+                    page_title=origin_title,
+                    angle="research",
                 )
             except Exception as exc:  # noqa: BLE001
-                download_errors.append(
-                    {
-                        "source": "research",
-                        "kind": candidate.get("kind"),
-                        "url": candidate.get("url"),
-                        "message": str(exc)[:300],
-                    }
-                )
+                error = {
+                    "source": "research",
+                    "kind": candidate.get("kind"),
+                    "url": candidate.get("url"),
+                    "message": _summarize_exception(exc, 380),
+                }
+                limit_error = _limit_error_fields(exc, max_duration, max_mb)
+                if limit_error:
+                    error.update(limit_error)
+                    error["title"] = readable_title
+                    error["duration"] = candidate.get("duration")
+                    limit_skips.append(dict(error))
+                download_errors.append(error)
                 continue
             for record in records:
                 entry = record["entry"]
                 entry["angle"] = "research"
+                entry.setdefault("shot", None)
+                if origin_page:
+                    entry.setdefault("origin_page", origin_page)
+                if origin_title:
+                    entry.setdefault("page_title", origin_title)
                 entry["research"] = {
                     "subject": subject,
-                    "entity": (research_section.get("entity") or {}).get("name") or subject,
+                    "entity": entity_name,
                     "kind": candidate.get("kind"),
                     "category": candidate.get("category"),
                     "confidence": candidate.get("confidence"),
                     "reason": candidate.get("reason"),
                     "found_on": candidate.get("found_on"),
+                    "origin_page": origin_page,
+                    "discovered_title": candidate.get("title"),
                     "official": candidate.get("official"),
                 }
-                manifest_entries.append(entry)
+                persist_entry(entry)
                 download_log.append(
                     {
                         "angle": "research",
@@ -2926,19 +3917,8 @@ def run_find(
 
     payload["downloads"] = download_log
     payload["download_errors"] = download_errors
-    if manifest_entries:
-        try:
-            manifest_path, credits_path = write_manifest(target_dir, manifest_entries)
-        except Exception as exc:  # noqa: BLE001
-            download_errors.append(
-                {
-                    "source": "manifest",
-                    "message": f"files were downloaded to {target_dir}, but writing sources.json/CREDITS.md failed: {exc}",
-                }
-            )
-        else:
-            payload["manifest"] = str(manifest_path)
-            payload["credits"] = str(credits_path)
+    if limit_skips:
+        payload["limit_skips"] = limit_skips
     return payload
 
 
@@ -2961,8 +3941,7 @@ def ytdlp_probe(ytdlp: str, url: str, timeout: int = 45) -> dict:
             except ValueError:
                 continue
     if proc.returncode != 0 or not info:
-        lines = [line.strip() for line in (proc.stderr or "").splitlines() if line.strip()]
-        return {"error": (lines[-1] if lines else f"exit code {proc.returncode}")[:240]}
+        return {"error": _summarize_ytdlp_error(proc.stderr or "", proc.stdout or "", proc.returncode)[:240]}
     return {
         "title": info.get("title"),
         "uploader": info.get("uploader") or info.get("channel"),
@@ -3000,6 +3979,13 @@ def inspect_urls(
             report["error"] = "URL must start with http:// or https://"
             reports.append(report)
             continue
+        if _is_login_or_challenge_url(url):
+            report["error"] = (
+                "URL looks like a login, sign-in, account or challenge page; skipped "
+                "(Source Anything does not follow logins or bypass challenges)"
+            )
+            reports.append(report)
+            continue
         if _looks_direct(url):
             report["title"] = Path(parts.path).name
             report["final_url"] = url
@@ -3021,18 +4007,31 @@ def inspect_urls(
                 report["candidates"] = rendered.get("candidates") or []
                 report["rendered"] = True
                 report["render_backend"] = rendered.get("render_backend")
+                candidates, skipped_login = _filter_login_candidates(report["candidates"])
+                report["candidates"] = candidates
+                if skipped_login:
+                    report["skipped_candidates"] = [
+                        {"url": value, "reason": "login/challenge URL skipped"} for value in skipped_login
+                    ]
                 if not report["candidates"]:
-                    report["note"] = (
-                        "Rendered page exposed no direct media, stream or player iframe "
-                        "(the player may be DRM-protected or MSE-only); Source Anything does not bypass DRM."
-                    )
+                    if skipped_login:
+                        report["note"] = (
+                            "Skipped login/challenge URL(s) (not followed): "
+                            + ", ".join(skipped_login[:3])
+                        )
+                    else:
+                        report["note"] = (
+                            "Rendered page exposed no direct media, stream or player iframe "
+                            "(the player may be DRM-protected or MSE-only); Source Anything does not bypass DRM."
+                        )
                 elif rendered.get("needs_render"):
                     report["note"] = (
                         "Rendered page still only exposes blob:/MediaSource playback "
                         "(possibly DRM-protected); Source Anything does not bypass DRM."
                     )
             except Exception as exc:  # noqa: BLE001
-                report["error"] = str(exc)[:600]
+                _verbose_log("inspect render error", str(exc))
+                report["error"] = _summarize_exception(exc, 400)
         else:
             try:
                 final_url, html_text = embed.fetch_html(url)
@@ -3042,12 +4041,22 @@ def inspect_urls(
                 report["license_url"] = extracted.get("license_url")
                 report["license"] = extracted.get("license")
                 report["license_signals"] = extracted.get("license_signals") or []
-                report["candidates"] = extracted.get("candidates") or []
+                candidates, skipped_login = _filter_login_candidates(extracted.get("candidates") or [])
+                report["candidates"] = candidates
+                if skipped_login:
+                    report["skipped_candidates"] = [
+                        {"url": value, "reason": "login/challenge URL skipped"} for value in skipped_login
+                    ]
                 kinds = {item.get("kind") for item in report["candidates"]}
                 if extracted.get("needs_render"):
                     report["needs_render"] = True
                 if not report["candidates"]:
-                    if extracted.get("needs_render"):
+                    if skipped_login:
+                        report["note"] = (
+                            "Skipped login/challenge URL(s) (not followed): "
+                            + ", ".join(skipped_login[:3])
+                        )
+                    elif extracted.get("needs_render"):
                         report["note"] = (
                             "Player uses blob:/MediaSource (JavaScript-only); re-run with --render "
                             "(optional Playwright/Obscura) to capture media URLs."
@@ -3066,7 +4075,8 @@ def inspect_urls(
                 report["final_url"] = exc.final_url or url
                 report["note"] = f"URL returned {exc.content_type or 'non-HTML'} content; treat it as a direct media URL."
             except Exception as exc:  # noqa: BLE001
-                report["error"] = str(exc)[:300]
+                _verbose_log("inspect error", str(exc))
+                report["error"] = _summarize_exception(exc, 300)
         if ytdlp:
             report["yt_dlp"] = ytdlp_probe(ytdlp, url)
         reports.append(report)
@@ -3142,6 +4152,13 @@ def render_inspect_markdown(reports: list[dict]) -> str:
             lines.append(f"- Note: {report['note']}")
         if report.get("error"):
             lines.append(f"- Error: {report['error']}")
+        skipped_candidates = report.get("skipped_candidates") or []
+        if skipped_candidates:
+            skipped_urls = [str(item.get("url") or "") for item in skipped_candidates if isinstance(item, dict)]
+            lines.append(
+                f"- Skipped login/challenge candidate(s): {len(skipped_urls)}"
+                + (f" ({', '.join(skipped_urls[:3])})" if skipped_urls else "")
+            )
         candidates = report.get("candidates") or []
         if candidates:
             lines.append(f"- Media candidates ({len(candidates)}):")
@@ -3296,6 +4313,11 @@ def render_find_markdown(payload: dict) -> str:
                 if signal_line:
                     lines.append(f"   signals: {signal_line}")
                 lines.append(f"   {candidate.get('url')}")
+                skipped_for_download = candidate.get("download_skipped")
+                if isinstance(skipped_for_download, dict):
+                    lines.append(
+                        f"   download skipped: {skipped_for_download.get('message') or skipped_for_download.get('reason')}"
+                    )
                 moment_line = _format_deep_moments(candidate.get("deep") or {})
                 if moment_line:
                     lines.append(f"   moments: {moment_line}")
@@ -3380,12 +4402,14 @@ def cmd_find(args: argparse.Namespace) -> int:
             user_words=getattr(args, "words", None),
             research_enabled=bool(getattr(args, "research", False)),
             research_limit=getattr(args, "research_limit", 12),
+            project_name=getattr(args, "project_name", None),
         )
     except ValueError as exc:
-        eprint(f"[sa] {exc}")
+        eprint(f"[sa] {_summarize_exception(exc, 400)}")
         return 2
     except Exception as exc:  # noqa: BLE001
-        eprint(f"[sa] find failed: {exc}")
+        _verbose_log("find traceback", traceback.format_exc())
+        eprint(f"[sa] find failed: {_summarize_exception(exc, 400)}")
         return 1
     if args.json:
         print_json(payload)
@@ -3402,10 +4426,11 @@ def cmd_research(args: argparse.Namespace) -> int:
     try:
         payload = research.research(subject, limit=args.limit)
     except ValueError as exc:
-        eprint(f"[sa] {exc}")
+        eprint(f"[sa] {_summarize_exception(exc, 400)}")
         return 2
     except Exception as exc:  # noqa: BLE001
-        eprint(f"[sa] research failed: {exc}")
+        _verbose_log("research traceback", traceback.format_exc())
+        eprint(f"[sa] research failed: {_summarize_exception(exc, 400)}")
         return 1
     if args.json:
         print_json(payload)
@@ -3420,6 +4445,19 @@ def cmd_download(args: argparse.Namespace) -> int:
     target_dir = Path(args.out).expanduser().resolve()
     all_records: list[dict] = []
     errors: list[dict] = []
+    payload: dict = {
+        "downloads": all_records,
+        "errors": errors,
+        "out_dir": str(target_dir),
+    }
+    angle_label = getattr(args, "angle", None)
+    shot_label = getattr(args, "shot", None)
+    explicit_project = _one_line(getattr(args, "project_name", None), 120)
+    project_value: Optional[str] = explicit_project or None
+    replace_project = bool(explicit_project)
+    max_duration = getattr(args, "max_duration", DOWNLOAD_DEFAULT_MAX_DURATION)
+    manifest_failed = False
+    manifest_error_recorded = False
     for url in args.urls:
         eprint(f"[sa] downloading {url} ...")
         try:
@@ -3430,40 +4468,53 @@ def cmd_download(args: argparse.Namespace) -> int:
                 section=args.section,
                 max_height=args.max_height,
                 max_mb=args.max_mb,
-                max_duration=getattr(args, "max_duration", 0),
+                max_duration=max_duration,
                 limit=args.limit,
                 allow_install=not args.no_install,
                 transcode=getattr(args, "transcode", None),
                 render=bool(getattr(args, "render", False)),
                 render_backend=getattr(args, "render_backend", None),
+                angle=angle_label,
+                shot=shot_label,
             )
-            all_records.extend(records)
-            for record in records:
-                eprint(f"[sa] saved {record['path']}")
         except Exception as exc:  # noqa: BLE001
-            errors.append({"url": url, "message": str(exc)[:600]})
-            eprint(f"[sa] failed: {exc}")
-    payload: dict = {
-        "downloads": all_records,
-        "errors": errors,
-        "out_dir": str(target_dir),
-    }
-    manifest_failed = False
-    if all_records:
-        try:
-            manifest_path, credits_path = write_manifest(target_dir, [record["entry"] for record in all_records])
-        except Exception as exc:  # noqa: BLE001
-            manifest_failed = True
-            errors.append(
-                {
-                    "url": "",
-                    "message": f"files were downloaded to {target_dir}, but writing sources.json/CREDITS.md failed: {exc}",
-                }
-            )
-        else:
-            payload["manifest"] = str(manifest_path)
-            payload["credits"] = str(credits_path)
-            payload["out_dir"] = str(manifest_path.parent)
+            message = _summarize_exception(exc, 500)
+            errors.append({"url": url, "message": message})
+            eprint(f"[sa] failed: {message}")
+            _verbose_log("download error", str(exc))
+            continue
+        for record in records:
+            entry = record.get("entry")
+            if not isinstance(entry, dict):
+                entry = {}
+                record["entry"] = entry
+            entry.setdefault("angle", angle_label)
+            entry.setdefault("shot", shot_label)
+            all_records.append(record)
+            eprint(f"[sa] saved {record['path']}")
+            if project_value is None:
+                project_value = _default_project_name(entry)
+            try:
+                manifest_path, credits_path = write_manifest(
+                    target_dir, [entry], project=project_value, replace_project=replace_project
+                )
+            except Exception as exc:  # noqa: BLE001
+                manifest_failed = True
+                if not manifest_error_recorded:
+                    manifest_error_recorded = True
+                    errors.append(
+                        {
+                            "url": url,
+                            "message": (
+                                f"files were downloaded to {target_dir}, but writing sources.json/CREDITS.md failed: "
+                                f"{_summarize_exception(exc, 300)}"
+                            ),
+                        }
+                    )
+            else:
+                payload["manifest"] = str(manifest_path)
+                payload["credits"] = str(credits_path)
+                payload["out_dir"] = str(manifest_path.parent)
     if args.json:
         print_json(payload)
     else:
@@ -3564,10 +4615,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_find.add_argument("--open-limit", type=int, default=5, metavar="N", help="candidates returned per open source (default: 5)")
     p_find.add_argument("--download", type=int, default=0, metavar="N", help="download up to N YouTube candidates per shot angle")
     p_find.add_argument("--download-open", type=int, default=0, metavar="N", help="download up to N open-source results")
-    p_find.add_argument("--max-duration", type=int, default=1800, metavar="SECONDS", help="skip YouTube candidates longer than this when downloading; 0 = no limit (default: 1800)")
+    p_find.add_argument("--max-duration", type=int, default=FIND_DEFAULT_MAX_DURATION, metavar="SECONDS", help="skip candidates longer than this when downloading; 0 = no limit (find default: 1800 auto-download guardrail; download defaults to 0 for explicit URLs)")
     p_find.add_argument("--out", help="output directory (default for downloads: footage/<subject>)")
-    p_find.add_argument("--max-height", type=int, default=1080, metavar="P", help="max video height for yt-dlp downloads (default: 1080)")
-    p_find.add_argument("--max-mb", type=int, default=0, metavar="N", help="max file size in MB for downloads (direct and yt-dlp); 0 = unlimited (default: 0)")
+    p_find.add_argument("--project-name", metavar="TEXT", default=None, help="top-level project name in sources.json (default: derived from the subject; an existing manifest project is kept)")
+    p_find.add_argument("--max-height", type=int, default=DEFAULT_MAX_HEIGHT, metavar="P", help="max video height for yt-dlp downloads (default: 1080; same for download)")
+    p_find.add_argument("--max-mb", type=int, default=DEFAULT_MAX_MB, metavar="N", help="max file size in MB for downloads (direct and yt-dlp); 0 = unlimited (default: 0; same for download)")
     p_find.add_argument("--transcode", choices=("h264",), default=None, help="transcode downloads that are not H.264/AAC MP4 with ffmpeg (off by default; needs ffmpeg and ffprobe)")
     p_find.add_argument("--no-install", action="store_true", help="do not auto-install yt-dlp if missing")
     p_find.add_argument("--deep", action="store_true", help="deep-verify finalists: inspect chapters and captions with yt-dlp (metadata only) for matching moments; slower")
@@ -3606,9 +4658,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_download.add_argument("--render", action="store_true", help="render the page with an optional browser backend (Playwright or Obscura) before extracting media; never required for normal use")
     p_download.add_argument("--render-backend", choices=browser_fetch.BACKENDS, default=None, metavar="NAME", help=render_backend_help)
     p_download.add_argument("--section", metavar="START-END", help="download only this time range (needs ffmpeg), e.g. 00:04:25-00:04:43")
-    p_download.add_argument("--max-height", type=int, default=1080, metavar="P", help="max video height for yt-dlp downloads (default: 1080)")
-    p_download.add_argument("--max-mb", type=int, default=0, metavar="N", help="max file size in MB for downloads (direct and yt-dlp); 0 = unlimited (default: 0)")
-    p_download.add_argument("--max-duration", type=int, default=0, metavar="SECONDS", help="reject downloads longer than this and remove the file; with --section the clip length is checked; 0 = no limit (default: 0)")
+    p_download.add_argument("--angle", metavar="TEXT", default=None, help="optional shot-type label recorded on each downloaded entry (e.g. research, onboard)")
+    p_download.add_argument("--shot", metavar="TEXT", default=None, help="optional free-form shot label recorded on each downloaded entry")
+    p_download.add_argument("--project-name", metavar="TEXT", default=None, help="top-level project name in sources.json (default: derived from the first downloaded item; an existing manifest project is kept unless set here)")
+    p_download.add_argument("--max-height", type=int, default=DEFAULT_MAX_HEIGHT, metavar="P", help="max video height for yt-dlp downloads (default: 1080; same for find)")
+    p_download.add_argument("--max-mb", type=int, default=DEFAULT_MAX_MB, metavar="N", help="max file size in MB for downloads (direct and yt-dlp); 0 = unlimited (default: 0; same for find)")
+    p_download.add_argument("--max-duration", type=int, default=DOWNLOAD_DEFAULT_MAX_DURATION, metavar="SECONDS", help="reject downloads longer than this and remove the file; with --section the clip length is checked; 0 = no limit (download default: 0 for explicit URLs; find defaults to 1800 for auto-downloads)")
     p_download.add_argument("--transcode", choices=("h264",), default=None, help="transcode downloads that are not H.264/AAC MP4 with ffmpeg (off by default; needs ffmpeg and ffprobe)")
     p_download.add_argument("--limit", type=int, default=1, metavar="N", help="with --embedded or --render, download up to N embedded candidates (default: 1)")
     p_download.add_argument("--no-install", action="store_true", help="do not auto-install yt-dlp if missing")

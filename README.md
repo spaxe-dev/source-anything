@@ -130,7 +130,7 @@ Search results vary by day, region and upstream rate limits. When a source is do
 
 ## Provenance is automatic
 
-Every successful download appends to `<out>/sources.json` and regenerates `<out>/CREDITS.md`. Real entry from a merged v0.3.0 run (long evidence text shortened here):
+Every successful download is persisted immediately: `sa.py` appends (or updates the existing entry for that file) in `<out>/sources.json` and regenerates `<out>/CREDITS.md` with atomic writes after each completed file, so an interrupted run keeps provenance for everything that already landed. `project` defaults to the subject for `find` (or `--project-name`) and to the first downloaded item's readable title for `download`; an existing manifest `project` is kept unless `--project-name` is passed. Real entry from a merged v0.3.0 run (long evidence text shortened here):
 
 ```json
 {
@@ -161,7 +161,7 @@ Every successful download appends to `<out>/sources.json` and regenerates `<out>
 - **Downloaded:** … via yt-dlp (500865 bytes)
 ```
 
-`license` and `rights_note` record signals, not clearance. Other fields appear as relevant: `angle`, `embedded_source` / `embedded_on` / `embedded_url` / `page_title`, `embedded_url`, `rendered`, `license_checked_on`, `research`, `extractor` / `webpage_url` / `source_duration`, `resumed_from_bytes`, `transcode` / `transcode_source` / `transcode_failed`. Add your own `shot`, `beat`, `attribution` and `changes` before hand-off. Schema: [rights.md](skills/source-anything/references/rights.md) and [download-reliability.md](skills/source-anything/references/download-reliability.md).
+`license` and `rights_note` record signals, not clearance. Other fields appear as relevant: `angle` / `shot` (labels; `download` accepts `--angle` and `--shot`), `origin_page` / `page_title` (origin page context for direct/CDN/research media), `embedded_source` / `embedded_on` / `embedded_url` / `page_title`, `rendered`, `license_checked_on`, `research` (with `found_on`, surfaced in `CREDITS.md` as "Found on page" / "Research provenance"), `extractor` / `webpage_url` / `source_duration`, `resumed_from_bytes`, `transcode` / `transcode_source` / `transcode_failed`. Add your own `beat`, `attribution` and `changes` before hand-off. Schema: [rights.md](skills/source-anything/references/rights.md) and [download-reliability.md](skills/source-anything/references/download-reliability.md).
 
 ## Commands at a glance
 
@@ -187,8 +187,9 @@ Searches YouTube (yt-dlp flat search) and the keyless open sources (Wikimedia Co
 | `--sources LIST` | `all` | Comma list from `youtube,wikimedia,openverse,archive,nasa`, or `all`. Aliases: `yt`, `commons`, `ia`, `internetarchive`. |
 | `--per-angle N` / `--open-limit N` | `3` / `5` | YouTube candidates per angle / candidates per open source. |
 | `--download N` / `--download-open N` | off | Download up to N top candidates per angle / up to N open-source results. |
-| `--max-duration SECONDS` | `1800` | Skip YouTube candidates longer than this when downloading; `0` = no limit. |
-| `--max-height N` / `--max-mb N` | `1080` / `0` | Height cap for yt-dlp / file-size cap in MB across download paths (`0` = unlimited). |
+| `--max-duration SECONDS` | `1800` | Skip candidates longer than this when downloading; `0` = no limit. This auto-download guardrail differs on purpose from `download`'s `0` default for explicit URLs; skipped candidates report their duration and suggest raising the cap or using `--section START-END` on the chosen URL. |
+| `--max-height N` / `--max-mb N` | `1080` / `0` | Height cap for yt-dlp / file-size cap in MB across download paths (`0` = unlimited); same defaults as `download`. |
+| `--project-name TEXT` | subject | Top-level `project` in `sources.json`; an existing manifest project is kept unless set here. |
 | `--transcode h264` | off | Re-encode non-H.264/AAC downloads with ffmpeg + ffprobe. |
 | `--out DIR` | `footage/<subject-slug>` when downloading | Output folder. |
 | `--no-install` | off | Do not auto-install `yt-dlp`. |
@@ -201,9 +202,11 @@ Searches YouTube (yt-dlp flat search) and the keyless open sources (Wikimedia Co
 | `--embedded` | off | Skip page-level yt-dlp; parse page HTML for embedded media. |
 | `--render` / `--render-backend NAME` | off / `auto` | Optional browser render for JS-only public pages; backend `auto`, `playwright` or `obscura` (user-installed; never auto-installed; no stealth/bypass). |
 | `--section START-END` | — | Download a range, e.g. `00:04:25-00:04:43` or `265-283`; requires ffmpeg. |
-| `--max-height N` | `1080` | Height cap for yt-dlp. |
-| `--max-mb N` | `0` (unlimited) | File-size cap across direct and yt-dlp paths; partial/oversized files are removed. |
-| `--max-duration SECONDS` | `0` (off) | Reject longer videos and remove the file; with `--section` the clip length is checked. |
+| `--angle TEXT` / `--shot TEXT` | — | Optional labels recorded on each downloaded entry (`angle` = shot type, `shot` = free-form label) and shown in `CREDITS.md`. |
+| `--project-name TEXT` | first item's title | Top-level `project` in `sources.json`; an existing manifest project is kept unless set here. |
+| `--max-height N` | `1080` | Height cap for yt-dlp (same default as `find`). |
+| `--max-mb N` | `0` (unlimited) | File-size cap across direct and yt-dlp paths; partial/oversized files are removed (same default as `find`). |
+| `--max-duration SECONDS` | `0` (off) | Reject longer videos and remove the file; with `--section` the clip length is checked. Explicit URLs default to `0` (no limit) while `find` auto-downloads default to `1800`; pass `0` or a value to either command to align them. |
 | `--transcode h264` | off | Re-encode non-editor-ready video after download (needs ffmpeg + ffprobe). |
 | `--limit N` | `1` | Embedded/render candidates to pull (`--embedded` or `--render`). |
 | `--no-install` | off | Do not auto-install `yt-dlp`. |
@@ -221,7 +224,7 @@ Searches YouTube (yt-dlp flat search) and the keyless open sources (Wikimedia Co
 - **Research first.** `research.py` resolves the entity via Wikipedia/Wikidata (aliases, official website P856, YouTube channel, social handles), then probes official sites for press/media pages, sitemaps and feeds. It respects robots.txt, caps requests/pages/bytes, reports every failure, and never bypasses blocks. The directory in `sources.md` remains a seed list for sources that are hard to discover automatically.
 - **Search wide.** `find` queries YouTube, Wikimedia Commons, Openverse, Internet Archive, NASA and (with `--research`) discovered official pages. Open queries support variants, multilingual stopwords, langlink expansion and title-first Archive search; failures are reported, not hidden.
 - **Verify evidence.** `verify.py` parses intent (subject aliases, years/seasons, model numbers, matchups, exclusions, sport code, angle, duration expectations) and scores each candidate with confidence + human-readable signals. Wrong-entity/season/sport/gender mismatches cap confidence at 0.60; candidates are never hidden. `--deep` reads chapters/public captions (metadata/subtitles only) for finalists. No vision model — check frames.
-- **Download reliably.** Static HTML extraction handles Open Graph/Twitter, JSON-LD, `<video>/<source>`, JWPlayer, video.js, Brightcove, lazy attributes and inline configs. `--render` is optional. Direct downloads use pure Python with Range resume/retries; yt-dlp prefers H.264/AAC with ffmpeg and records actual codecs; all paths enforce size caps and clean partials.
+- **Download reliably.** Static HTML extraction handles Open Graph/Twitter, JSON-LD, `<video>/<source>`, JWPlayer, video.js, Brightcove, lazy attributes and inline configs. `--render` is optional. Direct downloads use pure Python with Range resume/retries; yt-dlp prefers H.264/AAC with ffmpeg and records actual codecs; all paths enforce size caps and clean partials. Transient yt-dlp 403/5xx/network failures get one bounded retry before falling through. Generated filenames normalize fullwidth/awkward punctuation (`：`, `｜`, etc.) and avoid overwriting existing files. Errors are concise one-line summaries by default (set `SOURCE_ANYTHING_VERBOSE=1` for raw diagnostics); login/sign-in/challenge URLs are skipped and reported, never followed, and repeated research page errors are grouped so install guidance appears once.
 - **Record carefully.** Structured licence signals record SPDX-like IDs where unambiguous, plus scope (media-level/page-level/platform-metadata/unknown), confidence, source and reason. Page-level links never become primary evidence for an embedded player video. Signals are not clearance; the user decides.
 
 The agent-facing workflow is in [SKILL.md](skills/source-anything/SKILL.md), backed by [research-playbook.md](skills/source-anything/references/research-playbook.md), [verification.md](skills/source-anything/references/verification.md), [open-search.md](skills/source-anything/references/open-search.md), [sources.md](skills/source-anything/references/sources.md), [sports.md](skills/source-anything/references/sports.md), [search-playbooks.md](skills/source-anything/references/search-playbooks.md), [download-reliability.md](skills/source-anything/references/download-reliability.md), [optional-browser.md](skills/source-anything/references/optional-browser.md) and [rights.md](skills/source-anything/references/rights.md).
