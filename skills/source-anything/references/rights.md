@@ -2,22 +2,24 @@
 
 Not legal advice. Source Anything records licence signals and ownership facts so nothing gets mislabelled and every file has a receipt. It does not gatekeep, refuse or enforce: the tool fetches what the user asks for, writes down what the source page says, and the user decides whether to use, credit, license, embed or replace an asset. The user is solely responsible for clearance and compliance. Full statement: [DISCLAIMER.md](../DISCLAIMER.md).
 
+Licence signals can be incomplete, stale or wrong, and **scope matters**: a Creative Commons link in a page footer is not proof that the YouTube video embedded on that page is CC-licensed. Source Anything therefore records structured signals — normalized identifier, scope, confidence, source, reason, URL and raw text — instead of a bare string. These remain recorded signals, never legal clearance or permission.
+
 ## 1. Three signal tiers
 
 | Signal | Meaning | Typical licences | What to record and tell the user |
 |---|---|---|---|
 | **A — Open** | Can be used and modified, including commercially, with at most a credit line | CC0, Public Domain Mark, public domain, Pexels/Pixabay/Unsplash licences, Mixkit Free, Coverr Free, NASA/US-government works (with exclusions) | Source, licence name/URL and any credit line. |
 | **B — Conditional** | Usable only if conditions match the output | CC BY (credit), CC BY-SA (share-alike), editorial-use-only, official press-kit terms, platform embeds, stock with no-endorsement/no-resale rules | Credit line, licence URL and the condition that may affect the user's intended use. |
-| **C — Flagged** | No usable licence found, or explicitly restricted; clearance likely needed | © all rights reserved, league/broadcaster match footage, film/TV/game clips, music, fan scene packs, "no copyright" claims without proof, unknown licence | Owner/publisher, source URL, why it is flagged, and the likely licensed route if the user wants a cleared copy. |
+| **C — Flagged** | No usable licence found, or explicitly restricted; clearance likely needed | © all rights reserved, league/broadcaster match footage, film/TV/game clips, music, fan scene packs, "no copyright" claims without proof, standard YouTube licence, unknown licence | Owner/publisher, source URL, why it is flagged, and the likely licensed route if the user wants a cleared copy. |
 
-**Unknown licence = flagged as C.** "Found on Google", "free download site" and "credit to owner" are not licences. Being flagged as C is information for the user, not a prohibition: the toolkit still finds, downloads and credits the asset, and the user makes the final call.
+**Unknown licence = flagged as C.** "Found on Google", "free download site", "credit to owner" and "no copyright" are not licences. Being flagged as C is information for the user, not a prohibition: the toolkit still finds, downloads and credits the asset, and the user makes the final call. Tiers are hand-off shorthand; the structured fields below are the receipt.
 
 ### Quick decisions
 
 | Term you see | Commercial edit? | Modify/crop? | Credit? | Signal and note for the user |
 |---|---|---|---|---|
 | CC0 / Public Domain Mark | Yes | Yes | Not required | A |
-| Public domain (author dead 70+ years, US federal work) | Usually | Usually | Not required | A, after checking edge cases |
+| Public domain (author dead 70+ years, US federal work) | Usually | Usually | Not required | A, after checking edge cases. A bare "public domain" claim is not the Public Domain Mark identifier. |
 | CC BY 4.0 | Yes | Yes | Required, plus link and indication of changes | B |
 | CC BY-SA 4.0 | Yes, but derivatives must be shared under the same licence | Yes, with share-alike | Required | B — share-alike can attach to the edit; flag for client work |
 | CC BY-NC / NC variants | **No** (non-commercial only) | Yes | Required | Flagged for ads, sponsored or monetised promotional work; fine for non-commercial use |
@@ -25,25 +27,95 @@ Not legal advice. Source Anything records licence signals and ownership facts so
 | CC BY-NC-ND | No | No | Required | Flagged for any edited or commercial output |
 | Editorial use only | News/commentary/education only | Sometimes | Required | B for editorial output; not a fit for ads or brand films |
 | "Free for personal use" | No | Varies | Varies | Flagged for client or brand work |
+| Standard YouTube licence / no licence field | Platform terms only; not a reuse licence | Platform terms | Not a reuse licence | C — record as `standard YouTube licence / not detected`; embed/link or clear it |
 | No licence statement | Unknown | Unknown | Unknown | Flagged as C until the user verifies with the rights holder |
 
-## 2. Category notes
+## 2. Structured licence signals
+
+`skills/source-anything/scripts/licensing.py` builds the signal layer used by `embed.py` and `sa.py`. It reads three kinds of evidence:
+
+- **HTML** (embedded pages and `sa.py inspect`):
+  - explicit `<link rel="license">`, `<a rel="license">` and `<meta name="license">` (also `property="license"` / `itemprop="license"`);
+  - JSON-LD `license` — `media-level` when attached to a `VideoObject`/`MediaObject` node, `page-level` on `WebPage`/`CreativeWork` and other page nodes;
+  - a low-confidence fallback for Creative Commons URLs in visible page text or plain `<a href>` links without `rel="license"` (flagged as footer text when it sits in `<footer>` or `role="contentinfo"`).
+  - Scripts, styles, `<noscript>`, `<template>`, comments, image/iframe/tracker URLs and Open Graph image attributes are ignored by the fallback. JSON-LD is parsed structurally only from `application/ld+json` scripts.
+- **yt-dlp metadata**: the extractor's `license` and `license_url` fields.
+- **Open-source metadata**: Wikimedia Commons, Openverse, Internet Archive and NASA fields returned by `scout.py`.
+
+### Scope — what the signal actually covers
+
+| `license_scope` | Meaning | Typical evidence | What it says about the downloaded file |
+|---|---|---|---|
+| `media-level` | Licence metadata attached to the item/work itself | JSON-LD `license` on a `VideoObject`/`MediaObject`; Wikimedia/Openverse item licence metadata | Best available signal, but still only item metadata. Verify at the source. |
+| `page-level` | Signal belongs to the page, its template/footer or a plain link | `<link rel="license">`, `<a rel="license">`, `<meta name="license">`, page JSON-LD, footer text, plain CC link | Describes the page, **not proof** that media embedded or streamed on it carries that licence. |
+| `platform-metadata` | Platform/extractor metadata or generic provider guidance | yt-dlp `license` field, standard YouTube licence, NASA usage guidelines | Describes a platform record or usage page, not verified ownership or a reuse licence. |
+| `unknown` | No licence signal, or evidence with unclear scope | no signal detected; JSON-LD `license` on an untyped node | Nothing established. |
+
+Rules that follow from scope:
+
+- **Page-level and footer signals stay page-level.** They are recorded with the caution in `license_reason` and are never upgraded to `media-level`.
+- **Embedded players never inherit the page's licence.** On a page with an external player iframe (YouTube, Vimeo and other known players), the page-level signal is kept as a secondary entry in `license_signals`; it does not replace or outweigh the embedded player's own yt-dlp/platform metadata or "not detected". A CC BY 4.0 link on a page that embeds a YouTube video does **not** make that YouTube video CC BY 4.0. The same rule applies when `sa.py` enriches a yt-dlp download from the page HTML.
+- **Standard YouTube text is not a reuse licence.** `Standard YouTube License` — and YouTube items whose yt-dlp metadata has no licence field, which means the platform default — are recorded as `standard YouTube licence / not detected` with `license_spdx: null`.
+- **Unambiguous identifiers only.** `license_spdx` is set only when the evidence maps to a known Creative Commons / public-domain identifier. Unknown, custom or conflicting terms keep `license_spdx: null`, preserve the raw text/URL and stay low confidence.
+
+### Confidence — strength of the evidence, not permission
+
+| `license_confidence` | Meaning |
+|---|---|
+| `high` | Explicit structured metadata attached to the item itself: JSON-LD `license` on a `VideoObject`/`MediaObject`, or a recognized item-level licence from Wikimedia/Openverse API metadata. Still a recorded signal, not clearance. |
+| `medium` | Explicit page-level markup (`link`/`a` `rel="license"`, `meta name="license"`, page JSON-LD); yt-dlp platform metadata (uploader-declared or platform default); item-level free-text rights fields such as Internet Archive metadata; explicit non-CC licence links. |
+| `low` | Page-text or plain-link footer fallback; untyped JSON-LD; unrecognized, conflicting or custom licence text; bare public-domain claims; generic usage guidelines; no signal detected. |
+
+Confidence describes how direct and structured the evidence is — **not** whether the asset is safe or permitted to use. A `high` confidence CC BY-SA signal still carries conditions, and a media-level label can still be wrong (for example a reuploader mislabels footage). Read scope and confidence together, then verify at the source.
+
+### Normalization mapping
+
+| Evidence found | `license_spdx` | `license_display` | `license_scope` | `license_confidence` | `license_source` |
+|---|---|---|---|---|---|
+| JSON-LD `license` on `VideoObject`/`MediaObject` pointing to `creativecommons.org/licenses/by-sa/4.0/` | `CC-BY-SA-4.0` | `CC-BY-SA-4.0` | `media-level` | `high` | `json-ld:video` |
+| `<link rel="license" href=".../licenses/by/4.0/">` | `CC-BY-4.0` | `CC-BY-4.0` | `page-level` | `medium` | `link:rel=license` |
+| `<a rel="license" href=".../licenses/by/4.0/">CC BY 4.0</a>` | `CC-BY-4.0` | `CC-BY-4.0` | `page-level` | `medium` | `a:rel=license` |
+| `<meta name="license" content="CC BY 4.0">` | `CC-BY-4.0` | `CC-BY-4.0` | `page-level` | `medium` | `meta:name=license` |
+| JSON-LD `license` on `WebPage` / `CreativeWork` | `CC-BY-4.0` (if recognized) | `CC-BY-4.0` | `page-level` | `medium` | `json-ld:page` |
+| Visible footer/page text or plain `<a href>` to `creativecommons.org/licenses/by/4.0/` (no `rel="license"`) | `CC-BY-4.0` | `CC-BY-4.0` | `page-level` | `low` | `page-text` / `page-link` |
+| Mention only in `<script>`, `<style>`, `<noscript>`, `<template>`, comment or non-link attribute | `null` (ignored) | — | `unknown` | `low` | `none` |
+| Embedded YouTube/Vimeo iframe on a CC BY 4.0 page | `null` for standard YouTube; yt-dlp CC string if declared | `standard YouTube licence / not detected` | `platform-metadata` | `medium` | `yt-dlp` (page CC BY 4.0 kept as secondary `page-level` signal) |
+| yt-dlp `Creative Commons Attribution license (reuse allowed)` | `CC-BY` | `CC-BY (version unspecified)` | `platform-metadata` | `medium` | `yt-dlp` |
+| yt-dlp / text `Creative Commons Attribution-NonCommercial-ShareAlike 4.0` or `CC BY-NC-SA 4.0` | `CC-BY-NC-SA-4.0` | `CC-BY-NC-SA-4.0` | as context | as context | `yt-dlp` / `page-text` / etc. |
+| yt-dlp `Standard YouTube License` or YouTube with no licence field | `null` | `standard YouTube licence / not detected` | `platform-metadata` | `medium` | `yt-dlp` |
+| CC URL/text without a version, e.g. `creativecommons.org/licenses/by/` or `CC BY` | `CC-BY` | `CC-BY (version unspecified)` | as context | as context | as context |
+| `creativecommons.org/publicdomain/zero/1.0/` / `CC0 1.0` | `CC0-1.0` | `CC0-1.0` | as context | as context | as context |
+| `creativecommons.org/publicdomain/mark/1.0/` / `Public Domain Mark 1.0` | `PDM-1.0` | `PDM-1.0` | as context | as context | as context |
+| Wikimedia/Openverse item licence `CC BY-SA 4.0` | `CC-BY-SA-4.0` | `CC-BY-SA-4.0` | `media-level` | `high` | `open-source:wikimedia` / `open-source:openverse` |
+| Internet Archive `rights` / `licenseurl` | normalized if unambiguous, else `null` | identifier or raw label | `media-level` | `medium` | `open-source:archive` |
+| Internet Archive or other source says only "Public domain" | `null` (declared claim, not PDM-1.0) | `Public domain (declared in source metadata; verify)` | `media-level` | `low` | `open-source:archive` |
+| NASA usage guidelines | `null` | `NASA media usage guidelines` | `platform-metadata` | `low` | `open-source:nasa` |
+| `All rights reserved`, custom terms, unrecognized yt-dlp string | `null` | raw text (or `null` when no text) | as context | `low` | `yt-dlp` / page source |
+| Nothing found | `null` | `null` | `unknown` | `low` | `none` |
+
+Currently only Creative Commons licences, CC0 and the Public Domain Mark (plus standard YouTube / NASA labels as non-reuse signals) are normalized to identifiers. Stock, editorial, press-kit and custom licences stay as raw text plus URL; read the linked terms and let the user decide. Supported CC variants are `by`, `by-sa`, `by-nc`, `by-nd`, `by-nc-sa` and `by-nc-nd`; known versions are 1.0, 2.0, 2.1, 2.5, 3.0 and 4.0. An unrecognized version keeps the base identifier, is marked version unspecified and gets a note in the reason. Whenever `license_spdx` is set, the original evidence remains in `raw` on the signal, in `license_signals`, and in the legacy `license` string.
+
+### No gatekeeping
+
+Recording a low-confidence, page-level, unknown or "not detected" signal never blocks a search or download. `sa.py` fetches what the user asked for, records every signal it saw (primary and secondary), and leaves the decision to the user. Signals are receipts, not permissions.
+
+## 3. Category notes
 
 ### Creative Commons
 
-- Identify the **version** too; older CC licences lack some protections and wording varies by port.
+- Identify the **version** too; older CC licences lack some protections and wording varies by port. "CC BY" without a version is recorded as `CC-BY` / `CC-BY (version unspecified)`, not assumed to be 4.0.
 - CC BY requires: title (if supplied), author, source link, licence name/link, and an indication that changes were made (e.g. "clipped, cropped to 9:16, colour graded").
 - NC is judged by the use, not the user. A brand-sponsored video or a monetised ad is commercial even if a creator personally edits it.
 - ND forbids sharing adaptations. Overlaying text, dubbing, cutting to music or remixing can create an adaptation. Using ND clips in an edited video needs permission.
 - SA can require the whole derivative work to carry the same licence. Record it so the user can decide whether that fits their project.
-- "CC" in a YouTube description or thumbnail is not proof; find the licence link and check the creator actually owns the footage (official channels sometimes mark reuploaded broadcast clips CC by mistake).
+- "CC" in a YouTube description or thumbnail is not proof; find the licence link and check the creator actually owns the footage (official channels sometimes mark reuploaded broadcast clips CC by mistake). A CC link on the page that embeds a video is a page-level signal, not a licence for the embedded video.
 
 ### Stock and public-domain libraries
 
 - Each stock site has its own licence, not a universal "free stock" rule. Read the item page: Pexels, Pixabay, Unsplash, Mixkit and Coverr all have exclusions (no reselling unmodified copies, no competing library, no implied endorsement, editorial-only items).
 - People, logos, trademarks and private property in a photo or clip are not automatically licensed by the copyright licence. Commercial use can need a model or property release.
-- Government works are usually public domain in their home country, but: NASA excludes its insignia and third-party material; other agencies may host contractor or donated footage; other countries' governments often assert copyright. Check the item.
-- Museums and archives: "open access" usually means the image of a public-domain work is CC0, but the object's underlying rights or cultural sensitivities can add restrictions (especially living artists, indigenous cultural material and some national collections).
+- Government works are usually public domain in their home country, but: NASA excludes its insignia and third-party material; other agencies may host contractor or donated footage; other countries' governments often assert copyright. Check the item. NASA's generic usage guidelines are recorded as `platform-metadata` with `low` confidence and `license_spdx: null`, not as a per-item CC/PD licence.
+- Museums and archives: "open access" usually means the image of a public-domain work is CC0, but the object's underlying rights or cultural sensitivities can add restrictions (especially living artists, indigenous cultural material and some national collections). A bare "Public domain" statement in archive metadata is a declared claim, not the Public Domain Mark 1.0 identifier.
 
 ### Official press kits and brand assets
 
@@ -69,6 +141,7 @@ Not legal advice. Source Anything records licence signals and ownership facts so
 ### Platform terms
 
 - YouTube, Vimeo, TikTok, Instagram and X grant their own platform licences and ban unauthorized downloading under their terms. A download tool does not grant copyright permission or override platform terms.
+- yt-dlp's `license` field is platform metadata. YouTube's `Creative Commons Attribution license (reuse allowed)` becomes `CC-BY` / `CC-BY (version unspecified)` at `platform-metadata` scope and `medium` confidence (uploader-declared, not verified ownership). `Standard YouTube License`, or a YouTube item with no licence field, becomes `standard YouTube licence / not detected` with `license_spdx: null` — not a reuse licence.
 - Source Anything downloads what the user asks for through `sa.py`; the user is responsible for complying with platform terms and applicable law when using the downloaded file.
 - Stop at login walls, paywalls, geo-blocks and DRM. Do not use cookie extraction, modified clients or third-party downloaders to bypass access controls.
 
@@ -87,7 +160,7 @@ Not legal advice. Source Anything records licence signals and ownership facts so
 | Monetised YouTube channel | Mixed | Ads/sponsorships around the video lean commercial; editorial commentary may still be defensible, but stock/CC/owned assets are the safe base. |
 | Internal moodboard or draft | Reference | Unpublished reference use; flag anything the user plans to publish or export to clients. |
 
-## 3. Provenance record
+## 4. Provenance record
 
 `sa.py` writes provenance automatically. Every successful `sa.py find ... --download` or `sa.py download` appends an asset entry to `<out>/sources.json` and regenerates `<out>/CREDITS.md`. Never reconstruct sources from memory at the end; keep the generated files with the footage and add the project fields the tool cannot know.
 
@@ -103,44 +176,89 @@ Not legal advice. Source Anything records licence signals and ownership facts so
 | `title` | Page or media title. |
 | `publisher` | Site, channel or archive that published it. |
 | `creator` | Uploader, author or creator when known. |
-| `license` | Recorded licence signal, e.g. the yt-dlp/CC signal or `"Not detected — verify on source page; user responsible for clearance"`. |
-| `license_url` | Licence or terms URL when detected. |
+| `license` | Legacy human-readable record: normalized signal plus raw text and caution where available, e.g. `Creative Commons Attribution license (reuse allowed) → CC-BY (version unspecified) (yt-dlp metadata; verify on source page)`, `standard YouTube licence / not detected (...)`, or `"Not detected — verify on source page; user responsible for clearance"` for no signal. |
+| `license_url` | Licence or terms URL when detected. Page-level/footer URLs are only set when they are the primary signal; a page-level link never replaces an embedded player's own signal. |
+| `license_spdx` | SPDX-like normalized identifier when unambiguous (`CC-BY-4.0`, `CC-BY-SA-4.0`, `CC-BY-NC-4.0`, `CC-BY-ND-4.0`, `CC-BY-NC-SA-4.0`, `CC-BY-NC-ND-4.0`, versionless `CC-BY`, `CC0-1.0`, `PDM-1.0`), else `null`. |
+| `license_label` | Human-readable normalized name, or raw/standard label when not normalized (for example `standard YouTube licence / not detected`, `Public domain (declared in source metadata; verify)`), or `null`. |
+| `license_display` | Normalized display form, for example `CC-BY-4.0` or `CC-BY (version unspecified)`. |
+| `license_scope` | `media-level`, `page-level`, `platform-metadata` or `unknown`. |
+| `license_confidence` | `high`, `medium` or `low` — evidence quality, not permission. |
+| `license_source` | Where the evidence came from: `json-ld:video`, `json-ld:page`, `link:rel=license`, `a:rel=license`, `meta:name=license`, `page-link`, `page-text`, `yt-dlp`, `open-source:wikimedia`/`openverse`/`archive`/`nasa`, `caller`, or `none`. |
+| `license_reason` | Short explanation and caution (page-level not proof for embedded media, unverified platform metadata, unrecognized text, etc.). |
+| `license_signals` | All recorded signals for the asset, primary first, then secondary ones such as a page-level link beside an embedded player's own metadata. Each signal has `spdx`, `label`, `version`, `display`, `scope`, `confidence`, `source`, `reason`, `url` and `raw`. Empty list when nothing was detected. |
 | `rights_note` | Records the signal, not clearance; states that the user is responsible. |
 | `section` | Clipped range when `--section` was used. |
-| `method` | How it was fetched: `yt-dlp`, `embedded-direct`, `embedded-yt-dlp`, `open-direct`, or `direct` for a plain direct-URL download. |
+| `method` | How it was fetched: `yt-dlp`, `embedded-direct`, `embedded-ytdlp`, `open-direct`, or `direct` for a plain direct-URL download. |
 | `downloaded_at` | Download timestamp. |
 | `bytes` | File size. |
 | `duration` | Real duration of the downloaded file when `ffprobe` is available, else the extractor's value. |
 | `id` | Extractor or source identifier when available. |
 
-`sa.py` may also add context fields: `angle` for `find` downloads; `extractor`, `webpage_url` and `source_duration` for yt-dlp downloads; `embedded_source`, `embedded_on`, `embedded_url` (the iframe/stream player URL), and `page_title` for embedded pages; `license_checked_on` when the source page was scanned for a licence link after yt-dlp handled a page; and `open_source` and `open_kind` for open-source results.
+`sa.py` may also add context fields: `angle` for `find` downloads; `extractor`, `webpage_url` and `source_duration` for yt-dlp downloads; `embedded_source`, `embedded_on`, `embedded_url` (the iframe/stream player URL), and `page_title` for embedded pages; `license_checked_on` when the source page was scanned for licence evidence after yt-dlp handled a page directly; and `open_source` and `open_kind` for open-source results.
 
-You can add project-level fields and extra per-asset fields yourself. A fuller entry might look like this:
+Every entry produced by `sa.py` carries the structured licence fields (`license_spdx`, `license_scope`, `license_confidence`, `license_source`, `license_reason`, `license_signals`), including entries with no detected licence (`license_spdx: null`, `license_scope: "unknown"`, `license_confidence: "low"`, `license_source: "none"`). Older entries that only have `license` and `license_url` still load and render; `write_manifest` does not rewrite them.
+
+You can add project-level fields and extra per-asset fields yourself. A fuller entry for an embedded YouTube clip on a page that carries a CC BY 4.0 footer link might look like this — note that the page link is **secondary** and does not make the video CC BY:
 
 ```json
 {
   "assets": [
     {
-      "id": "7QJ-N-AQJYc",
-      "file": "03_hamilton_onboard.mp4",
+      "id": "abc123",
+      "file": "03_launch_clip.mp4",
       "source_url": "https://www.youtube.com/watch?v=VIDEO_ID",
       "direct_url": null,
-      "title": "Race Highlights | 2021 Abu Dhabi Grand Prix",
-      "publisher": "Formula 1",
-      "creator": "Formula 1",
-      "license": "Standard YouTube licence (© Formula 1)",
-      "license_url": "https://www.youtube.com/static?template=terms",
-      "rights_note": "Recorded signal, not clearance; user responsible for verifying licence and permitted use.",
+      "title": "Product keynote clip",
+      "publisher": "Example Channel",
+      "creator": "Example Channel",
+      "license": "standard YouTube licence / not detected (yt-dlp metadata: 'Standard YouTube License'; platform default is not a reuse licence; verify on source page)",
+      "license_url": null,
+      "license_spdx": null,
+      "license_label": "standard YouTube licence / not detected",
+      "license_display": "standard YouTube licence / not detected",
+      "license_scope": "platform-metadata",
+      "license_confidence": "medium",
+      "license_source": "yt-dlp",
+      "license_reason": "yt-dlp reports a Standard YouTube licence — the platform default, not a reuse licence. No Creative Commons or other reuse licence was detected; the user is responsible for verifying permitted use.",
+      "license_signals": [
+        {
+          "spdx": null,
+          "label": "standard YouTube licence / not detected",
+          "version": null,
+          "display": "standard YouTube licence / not detected",
+          "scope": "platform-metadata",
+          "confidence": "medium",
+          "source": "yt-dlp",
+          "reason": "yt-dlp reports a Standard YouTube licence — the platform default, not a reuse licence. No Creative Commons or other reuse licence was detected; the user is responsible for verifying permitted use.",
+          "url": null,
+          "raw": "Standard YouTube License"
+        },
+        {
+          "spdx": "CC-BY-4.0",
+          "label": "CC BY 4.0",
+          "version": "4.0",
+          "display": "CC-BY-4.0",
+          "scope": "page-level",
+          "confidence": "medium",
+          "source": "link:rel=license",
+          "reason": "Explicit <link rel=\"license\"> markup on the page. Normalized to CC-BY-4.0 from the licence URL. Page-level signal only: it describes the page and is not proof that media embedded in it carries that licence. This page embeds an external player (e.g. YouTube/Vimeo); do not treat the page signal as the embedded video's licence.",
+          "url": "https://creativecommons.org/licenses/by/4.0/",
+          "raw": "https://creativecommons.org/licenses/by/4.0/"
+        }
+      ],
+      "rights_note": "Licence signal recorded only; Source Anything grants no licence. The user is responsible for verifying rights, obtaining any needed permissions, and complying with applicable terms and law.",
       "section": "00:04:25-00:04:43",
-      "method": "yt-dlp",
+      "method": "embedded-ytdlp",
+      "embedded_on": "https://example.com/launch",
+      "embedded_url": "https://www.youtube.com/embed/abc123",
       "downloaded_at": "2026-12-21T10:15:00Z",
       "bytes": 18432112,
       "duration": 18.0,
       "shot": "03",
-      "beat": "Final-lap overtake",
-      "attribution": "Formula 1, 2021 Abu Dhabi Grand Prix race highlights, 00:04:25–00:04:43",
+      "beat": "Keynote reveal",
+      "attribution": "Example Channel, product keynote clip, 00:04:25–00:04:43",
       "changes": "trimmed, cropped to 9:16, graded",
-      "notes": "Official F1 channel; no reuse licence found; user makes the licensing call."
+      "notes": "Page footer carries CC BY 4.0 for the page; the embedded YouTube video is standard YouTube licence, not CC BY. User makes the licensing call."
     }
   ]
 }
@@ -150,20 +268,36 @@ Suggested fields to add by hand before delivery: `shot`, `beat`, intended use if
 
 ### Automatic `CREDITS.md`
 
-`CREDITS.md` is regenerated from `sources.json` after each download. Its header states that it records licence signals, not legal clearance, and that the user is responsible for verification. A fuller hand-written version for a project can follow this shape:
+`CREDITS.md` is regenerated from `sources.json` after each download. Its header states that it records licence signals, not legal clearance or permission, and that the user is responsible for verification. For entries with structured fields it shows the normalized signal, scope, confidence, evidence and source, URL, raw recorded text where it adds detail, and any secondary signals:
+
+```markdown
+## 1. `launch-clip.mp4`
+
+- **Title:** Product keynote clip
+- **Publisher / creator:** Example Channel
+- **Licence signal:** standard YouTube licence / not detected — scope: platform-metadata; confidence: medium
+- **Licence evidence:** yt-dlp reports a Standard YouTube licence — the platform default, not a reuse licence. ... (source: yt-dlp)
+- **Recorded licence text:** standard YouTube licence / not detected (yt-dlp metadata: 'Standard YouTube License'; platform default is not a reuse licence; verify on source page)
+- **Also recorded (secondary signal):** CC-BY-4.0 (CC BY 4.0) — scope: page-level; confidence: medium; source: link:rel=license; https://creativecommons.org/licenses/by/4.0/; Explicit <link rel="license"> markup on the page. ... page-level only ... not proof ... embedded player ...
+- **Source:** https://www.youtube.com/watch?v=VIDEO_ID
+```
+
+For an embedded page with a direct video file and an explicit CC link, the primary line reads like `CC-BY-4.0 (CC BY 4.0) — scope: page-level; confidence: medium`, with the evidence explaining that the page-level link is not proof for embedded media. A footer-text fallback reads `scope: page-level; confidence: low`. An entry with no signal reads `not detected — scope: unknown; confidence: low`. Entries that predate the structured fields (or are written by hand with only `license` and `license_url`) render in the earlier one-line form: `- **Licence signal:** CC BY 4.0 — https://creativecommons.org/licenses/by/4.0/`.
+
+A fuller hand-written version for a project can follow this shape:
 
 ```markdown
 # Credits and licence signals
 
-> This file records licence signals and provenance, not legal clearance. Verify each licence at the source. The user is responsible for permissions and compliance.
+> This file records licence signals and provenance, not legal clearance. Scope and confidence describe the evidence, not permission. Verify each licence at the source. The user is responsible for permissions and compliance.
 
 ## Open / licensed assets
-- Shot 01 — "Factory floor, 1962" — Author Name — CC BY 4.0 — Source URL — clipped and colour graded.
+- Shot 01 — "Factory floor, 1962" — Author Name — CC BY 4.0 (`CC-BY-4.0`, media-level, high) — Source URL — clipped and colour graded.
   Licence: https://creativecommons.org/licenses/by/4.0/
 
 ## Third-party editorial footage (signal: flagged, clearance likely needed)
 - Shot 03 — "2021 Abu Dhabi Grand Prix race highlights" — © Formula 1 — Source URL — 00:04:25–00:04:43.
-  Recorded as flagged (C). Not licensed for reuse; embed/link or obtain a licence before paid or commercial use.
+  Recorded as flagged (C); standard YouTube licence / not detected (`platform-metadata`, medium), not a reuse licence. Embed/link or obtain a licence before paid or commercial use.
 
 ## Generated or recreated elements
 - Shot 07 — animated lap-time chart built from official timing data (recreated, not broadcast footage).
@@ -172,12 +306,15 @@ Suggested fields to add by hand before delivery: `shot`, `beat`, intended use if
 - Track — Artist — Licence — Source URL.
 ```
 
-## 4. Final checks before delivery
+## 5. Final checks before delivery
 
 These check the record, not the user's permissions:
 
 - [ ] Every downloaded or used file has a `sources.json` entry and a matching credit line (or a recorded "credit not required" licence note).
 - [ ] No flagged asset is described as "free", "licensed", "CC" or "public domain" unless the evidence says so.
+- [ ] `license_scope` is respected: a page-level, footer or plain-link signal is never presented as the licence of an embedded/iframe video; secondary signals in `license_signals` are reported as secondary.
+- [ ] `license_confidence` is read as evidence quality, not permission; `low`/`medium` signals and any `high` signal that matters to the user are verified at the source before being relied on.
+- [ ] `standard YouTube licence / not detected` and `license_spdx: null` are not described as reuse licences.
 - [ ] NC/ND/SA conditions and editorial-only terms are recorded so the user can judge them against their intended use.
 - [ ] People, logos, trademarks and locations in the frame are noted where relevant so the user can check endorsement, publicity or privacy issues.
 - [ ] Official/press assets have their stated purpose recorded (usually editorial coverage, not advertising).

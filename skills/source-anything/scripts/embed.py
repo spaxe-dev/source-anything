@@ -26,6 +26,8 @@ import urllib.request
 from html.parser import HTMLParser
 from typing import Any, Optional
 
+import licensing  # local module next to this script
+
 BROWSER_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
@@ -80,10 +82,6 @@ _REL_MEDIA_RE = re.compile(
     r"""["'(](\.{0,2}/[^\s"'<>()\\]+?\.(?:mp4|webm|m4v|mov|ogv|m3u8|mpd)
         (?:\?[^\s"'<>()\\]*)?)["')]""",
     re.IGNORECASE | re.VERBOSE,
-)
-_CC_URL_RE = re.compile(
-    r"https?://(?:www\.)?creativecommons\.org/(?:licenses|publicdomain)/[^\s\"'<>)]+",
-    re.IGNORECASE,
 )
 _NON_MEDIA_STEMS = {
     "favicon",
@@ -306,30 +304,15 @@ def _walk_jsonld(node: Any, out: list[tuple[str, str, int]]) -> None:
             _walk_jsonld(value, out)
 
 
-def _detect_license_url(parser: _PageParser, html_text: str, base_url: str) -> Optional[str]:
-    for href in parser.license_links:
-        resolved = _resolve_url(href, base_url)
-        if resolved:
-            return resolved
-    # Fallback for pages that show a licence badge/URL without rel="license".
-    # Scripts and styles are stripped so bundled code or trackers do not count.
-    stripped = re.sub(
-        r"(?is)<(?:script|style)\b[^>]*>.*?</(?:script|style)\s*>",
-        " ",
-        html_text or "",
-    )
-    match = _CC_URL_RE.search(html.unescape(stripped))
-    if match:
-        return match.group(0).rstrip(".,;\"'")
-    return None
-
-
 def extract_embedded(html_text: str, base_url: str) -> dict:
-    """Extract prioritized media candidates from an HTML page.
+    """Extract prioritized media candidates and licence signals from an HTML page.
 
-    Returns ``{"title": str | None, "license_url": str | None, "candidates": [...]}``.
-    Each candidate is ``{"url", "kind", "source", "priority", "extension"}`` with
-    ``kind`` one of ``direct``, ``stream`` or ``iframe``.
+    Returns ``{"title": str | None, "license_url": str | None, "license": dict | None,
+    "license_signals": [...], "candidates": [...]}``. Each candidate is
+    ``{"url", "kind", "source", "priority", "extension"}`` with ``kind`` one of
+    ``direct``, ``stream`` or ``iframe``. ``license`` is the optional primary
+    structured signal (see ``licensing.py``); ``license_url`` is kept for
+    backward compatibility.
     """
     parser = _PageParser()
     try:
@@ -431,9 +414,17 @@ def extract_embedded(html_text: str, base_url: str) -> dict:
     title = re.sub(r"\s+", " ", title_source).strip()
     if len(title) > 180:
         title = title[:179].rstrip() + "…"
+    has_external_player = any(
+        item["kind"] == "iframe" and is_known_player(item["url"]) for item in candidates
+    )
+    license_info = licensing.analyze_html(
+        html_text or "", base, embedded_player=has_external_player
+    )
     return {
         "title": title or None,
-        "license_url": _detect_license_url(parser, html_text or "", base),
+        "license_url": license_info["license_url"],
+        "license": license_info["license"],
+        "license_signals": license_info["signals"],
         "candidates": candidates,
     }
 
