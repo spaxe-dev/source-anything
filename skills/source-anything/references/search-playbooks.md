@@ -13,10 +13,14 @@ How to find, inspect and download the exact asset without wasting tokens, time o
 | `SOURCE_ANYTHING_CACHE` | Override the cache directory (default `~/.cache/source-anything`). |
 | `YT_DLP=/path/to/yt-dlp` | Use a specific yt-dlp binary. |
 | `SOURCE_ANYTHING_NO_INSTALL=1` or `--no-install` | Disable yt-dlp auto-install. |
+| `SOURCE_ANYTHING_UA` | Override the descriptive User-Agent for API/page requests. |
+| `SOURCE_ANYTHING_WEB_UA` | Override the User-Agent for direct media downloads (no browser spoofing by default). |
+| `SOURCE_ANYTHING_CONTACT` | Contact (email/URL) appended to the default User-Agent; recommended for Wikimedia/heavy API use. |
+| `PEXELS_API_KEY`, `PIXABAY_API_KEY`, `UNSPLASH_ACCESS_KEY` | Optional stock-lane keys; keyless mode works without them. |
 
 ### `sa.py find SUBJECT`
 
-Proactive shot finder. Runs YouTube search (yt-dlp flat search, no API key) and the keyless open sources (Wikimedia Commons, Openverse, Internet Archive, NASA via `scout.py`) at the same time, then groups candidates by shot angle.
+Proactive shot finder. Runs YouTube search (yt-dlp flat search, no API key) and the keyless open sources (Wikimedia Commons, Openverse, Internet Archive, NASA via `scout.py`) at the same time, adds configured optional stock providers, then groups candidates by shot angle. Open results are enriched with licence tier, resolution/duration/size evidence and a `rank_reason`; `--download-open` prefers known open licences and better quality, skips candidates with no usable media, and records a `pick_reason`.
 
 ```bash
 # Plain subject search: top results
@@ -31,6 +35,9 @@ python3 skills/source-anything/scripts/sa.py find "India vs Australia 2023 World
 
 # Generic shot angles, NASA and Internet Archive only, machine-readable
 python3 skills/source-anything/scripts/sa.py find "Artemis" --shots --sources nasa,archive --kind all --json
+
+# Optional stock lane (official APIs; keyless runs still print a ready stock-search prompt)
+PEXELS_API_KEY=... python3 skills/source-anything/scripts/sa.py find "rainy city street" --sources stock --kind video
 ```
 
 | Flag | Default | Notes |
@@ -39,11 +46,11 @@ python3 skills/source-anything/scripts/sa.py find "Artemis" --shots --sources na
 | `--angles "a,b,c"` | — | Custom shot angles/types, overriding the pack, e.g. `"onboard,overtakes,podium,helmet,interview"`. |
 | `--shots` | — | Use the `generic` pack when neither `--pack` nor `--angles` is given. Without any of the three, `find` does a plain subject search — except that a subject ending in `best`/`top` + `shots`/`moments`/`clips`/`highlights` is trimmed and treated as the chosen pack (or `--shots`). |
 | `--kind video\|image\|all` | `all` | Media kind for open sources. |
-| `--sources LIST` | `all` | Comma list from `youtube,wikimedia,openverse,archive,nasa`, or `all`. |
+| `--sources LIST` | `all` keyless | Comma list from `youtube,wikimedia,openverse,archive,nasa`, optional `stock`/`pexels`/`pixabay`/`unsplash`, or `all`. Default `all` automatically adds stock providers whose env keys are set; unconfigured requested stock is reported at top level with the needed env var. |
 | `--per-angle N` | `3` | YouTube candidates returned per shot angle. |
 | `--open-limit N` | `5` | Candidates per open source. |
 | `--download N` | off | Download up to the top N YouTube candidates per angle, falling through to the next candidate if one fails. |
-| `--download-open N` | off | Download up to the top N open-source results (direct media from Wikimedia/Openverse, NASA asset manifests, Internet Archive video files). |
+| `--download-open N` | off | Download up to the top N open-source results with usable media (direct Wikimedia/Openverse/stock media, NASA asset manifests, archived video with a resolved derivative), preferring known open licences and higher resolution/duration. The pick reason appears in Markdown/JSON and `sources.json`. Explicit downloads remain allowed for any licence signal. |
 | `--max-duration SECONDS` | `1800` | When downloading, skip YouTube candidates longer than this and move to the next candidate; `0` disables the limit. |
 | `--out DIR` | `footage/<subject-slug>` when downloading | Output folder. |
 | `--max-height N` | `1080` | Maximum video height for yt-dlp downloads. |
@@ -287,32 +294,35 @@ What each source covers:
 
 | Source | Kinds | How the query is used | Key fields returned |
 |---|---|---|---|
-| Wikimedia Commons | image, video | Appends `filetype:video` or `filetype:bitmap` to CirrusSearch | `page_url`, direct `media_url`, licence, author |
-| Openverse | image | Plain keywords; anonymous API | `page_url` (original), direct `media_url`, CC licence code |
-| Internet Archive | image, video | Plain text requires all significant words (stopwords and `vs` dropped, up to 10) in the **title**; Lucene syntax (`title:`, `subject:`, `description:`, `collection:`, `AND`, `OR`) passes through; `mediatype` is added automatically | `page_url`, thumbnail, `license_url`, author |
+| Wikimedia Commons | image, video | Appends `filetype:video` or `filetype:bitmap` to CirrusSearch | `page_url`, direct `media_url`, licence, author, `width`/`height`/`duration`/`size_bytes`, `license_tier` |
+| Openverse | image | Plain keywords; anonymous API | `page_url` (original), direct `media_url`, CC licence code/tier, dimensions |
+| Internet Archive | image, video | Plain text requires all significant words (stopwords and `vs` dropped, up to 10) in the **title**; Lucene syntax (`title:`, `subject:`, `description:`, `collection:`, `AND`, `OR`) passes through; `mediatype` is added automatically | `page_url`, thumbnail, `license_url`, author, identifier, resolved video `media_url`/dimensions when available |
 | NASA | image, video | Keyword search on the NASA Image and Video Library | `page_url`, thumbnail, `assets_url` for renditions |
+| Pexels / Pixabay (optional keys) | video, image | Official APIs; queries in visual terms | `page_url`, direct `media_url`, author, dimensions/duration, license/tier |
+| Unsplash (optional key) | image | Official photo API | `page_url`, direct `media_url`, author, dimensions, license/tier |
 
 Notes:
 
-- Results are **candidates**. `scout.py` and `sa.py` surface licence metadata but cannot verify it; open the page.
-- `sa.py find` filters open-source hits to titles that mention most of the subject and ranks them by title relevance; standalone `scout.py` returns the raw API results. `find` also downloads the top open result first when `--download-open` is used, so subject names matter: use `"Apollo 11"`, not `"moon stuff"`.
-- Open-source failures are reported, not hidden: `sa.py find` copies `scout` errors into its top-level `errors` (prefixed `open:<source>/<kind>`) and shows them in Markdown under "Notes and errors". One media kind can fail while the other still returns results.
-- Wikimedia search occasionally returns `cirrussearch-too-busy-error`; the script retries, then reports it under `errors`. Retry later or use category pages.
-- Internet Archive plain queries target the title only, because its full-text and subject indexes are much noisier. If an item looks right but is missing, pass explicit Lucene syntax such as `title:(...)` or `description:(...)`.
+- Results are **candidates**. `scout.py` and `sa.py` surface licence metadata and a `license_tier` but cannot verify it; open the page.
+- `sa.py find` filters open-source hits to titles that mention most of the subject (60% coverage, 0.5 proximity for full-coverage titles), ranks known open licences and better resolution/duration first, and attaches `rank_reason`; standalone `scout.py` returns ranked API results. `find` downloads the top usable open result first when `--download-open` is used and prints why it was picked, so subject names matter: use `"Apollo 11"`, not `"moon stuff"`.
+- Open-source failures are reported, not hidden: `sa.py find` copies `scout` errors into its top-level `errors` (prefixed `open:<source>/<kind>`) and shows them in Markdown under "Notes and errors". One media kind can fail while the other still returns results. Requested stock keys that are missing appear as top-level `stock` errors with an actionable prompt.
+- Wikimedia search occasionally returns `cirrussearch-too-busy-error`; the script retries up to four attempts (1.5s/3s/6s), then reports the API code under `errors`. Retry later or use category pages.
+- Internet Archive plain queries target the title only, because its full-text and subject indexes are much noisier. If an item looks right but is missing, pass explicit Lucene syntax such as `title:(...)` or `description:(...)`. Video hits are enriched with a derivative URL and dimensions; items with no video derivative are not auto-downloaded.
 - NASA's search result does not include the final file. `sa.py find --download-open` resolves the asset manifest for you; by hand, fetch `curl -sS "https://images-api.nasa.gov/asset/<nasa_id>"` and pick the `~orig` / `~large` rendition.
-- Set a contactable User-Agent if you call these APIs heavily: `export SOURCE_ANYTHING_UA="your-project/1.0 (you@example.com)"`.
+- Stock lane: Pexels/Pixabay/Unsplash official APIs run only when their optional keys are set; Mixkit and Coverr have no public search API and rely on the printed lane-3 prompt/site search. Never bypass auth, keys or rate limits. Each stock clip still needs its item-page URL, creator, licence name/URL and restrictions verified and recorded.
+- Set a contactable User-Agent if you call these APIs heavily: `export SOURCE_ANYTHING_CONTACT="you@example.com"` (or override with `SOURCE_ANYTHING_UA="your-project/1.0 (you@example.com)"`). Direct media downloads use a descriptive non-browser User-Agent and honour bounded `Retry-After` waits; see [download-reliability.md](download-reliability.md).
 
 ### Wikimedia Commons by hand
 
 ```bash
-curl -sS -A "source-anything/0.2 (media research)" \
-  "https://commons.wikimedia.org/w/api.php?action=query&format=json&formatversion=2&generator=search&gsrsearch=cricket%20filetype:video&gsrnamespace=6&gsrlimit=5&prop=imageinfo&iiprop=url%7Cmime%7Cextmetadata&iiurlwidth=640"
+curl -sS -A "source-anything/0.3 (media research; you@example.com)" \
+  "https://commons.wikimedia.org/w/api.php?action=query&format=json&formatversion=2&generator=search&gsrsearch=cricket%20filetype:video&gsrnamespace=6&gsrlimit=5&prop=imageinfo&iiprop=url%7Cmime%7Csize%7Cextmetadata&iiurlwidth=640"
 ```
 
-- `gsrnamespace=6` is the File namespace. `iiprop=extmetadata` supplies licence, author and date.
+- `gsrnamespace=6` is the File namespace. `iiprop=extmetadata` supplies licence, author and date; `size` supplies width, height, size and (when available) duration.
 - Browse categories with the Commons search box: `incategory:"Videos of cricket"` or start at `Category:Videos of sports`.
 - Direct video URLs are frequently `.webm` or `.ogv`. Convert with `ffmpeg -i input.webm -c:v libx264 -crf 18 -c:a aac output.mp4` if the editor needs H.264.
-- Pace anonymous requests and use a descriptive User-Agent; Commons throttles generic agents.
+- Pace anonymous requests and use a descriptive User-Agent with contact; Commons throttles generic agents and spoofed browser strings. On HTTP 429 honour `Retry-After` and wait; `sa.py` caps retries and stops cleanly on long waits.
 
 ### Internet Archive by hand
 

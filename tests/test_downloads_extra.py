@@ -20,6 +20,8 @@ import tempfile
 import threading
 import unittest
 import urllib.parse
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -429,6 +431,121 @@ class RetryTests(DirectDownloadTestCase):
             record = sa.download_direct(url, self.out, backoff=0)
         self.assertEqual(len(server.requests), 2)
         self.assertEqual(Path(record["path"]).read_bytes(), body)
+
+
+class RateLimitAndUserAgentTests(DirectDownloadTestCase):
+    def test_429_honors_retry_after_with_jitter_and_policy_ua(self) -> None:
+        body = with_prefix(b"R" * 200)
+        state = {"count": 0}
+
+        def dispatch(handler, record):
+            state["count"] += 1
+            if state["count"] == 1:
+                send_bytes(handler, 429, b"slow down", "text/plain", headers={"Retry-After": "2"})
+            else:
+                send_bytes(handler, 200, body)
+
+        server = self.serve(dispatch)
+        url = server.base + "/wikimedia-like.webm"
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            sa.time, "sleep"
+        ) as sleeper, mock.patch.object(sa.random, "uniform", return_value=0.25) as rnd, contextlib.redirect_stderr(
+            io.StringIO()
+        ):
+            record = sa.download_direct(url, self.out, backoff=0.5)
+        self.assertEqual(len(server.requests), 2)
+        self.assertEqual(Path(record["path"]).read_bytes(), body)
+        rnd.assert_called_once_with(0.0, 0.4)
+        self.assertEqual([call.args[0] for call in sleeper.call_args_list], [2.25])
+        headers = {key.lower(): value for key, value in server.requests[0]["headers"].items()}
+        ua = headers.get("user-agent", "")
+        self.assertIn("source-anything/0.3.0", ua)
+        self.assertIn("github.com/spaxe-dev/source-anything", ua)
+        self.assertNotIn("Mozilla", ua)
+        self.assertNotIn("Chrome", ua)
+        self.assertNotIn("AppleWebKit", ua)
+
+    def test_429_long_retry_after_stops_immediately_and_reports_cleanly(self) -> None:
+        def dispatch(handler, record):
+            send_bytes(handler, 429, b"rate limited", "text/plain", headers={"Retry-After": "120"})
+
+        server = self.serve(dispatch)
+        url = server.base + "/pinned.webm"
+        with mock.patch.object(sa.time, "sleep") as sleeper, contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(sa.DirectDownloadError) as ctx:
+                sa.download_direct(url, self.out, backoff=0.5)
+        self.assertEqual(len(server.requests), 1)
+        sleeper.assert_not_called()
+        error = ctx.exception
+        self.assertFalse(error.fallback)
+        self.assertEqual(error.status, 429)
+        message = str(error)
+        self.assertIn("HTTP 429", message)
+        self.assertIn("rate limited", message)
+        self.assertIn("120", message)
+        self.assertIn("retry cap", message)
+        self.assertEqual(self.files(), [])
+
+    def test_download_any_rate_limit_error_is_not_duplicated(self) -> None:
+        def dispatch(handler, record):
+            send_bytes(handler, 429, b"rate limited", "text/plain", headers={"Retry-After": "120"})
+
+        server = self.serve(dispatch)
+        with mock.patch.object(sa.time, "sleep"), mock.patch.object(sa, "find_ytdlp") as finder, contextlib.redirect_stderr(
+            io.StringIO()
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                sa.download_any(server.base + "/pinned.webm", self.out, allow_install=False)
+            finder.assert_not_called()
+        message = str(ctx.exception)
+        self.assertIn("HTTP 429", message)
+        self.assertNotIn("direct download failed: direct download failed", message)
+        self.assertEqual(self.files(), [])
+
+    def test_429_without_retry_after_uses_bounded_jitter_backoff(self) -> None:
+        def dispatch(handler, record):
+            send_bytes(handler, 429, b"slow down", "text/plain")
+
+        server = self.serve(dispatch)
+        url = server.base + "/busy.mp4"
+        with mock.patch.object(sa.time, "sleep") as sleeper, mock.patch.object(
+            sa.random, "uniform", return_value=0.2
+        ) as rnd, contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(sa.DirectDownloadError) as ctx:
+                sa.download_direct(url, self.out, retries=1, backoff=0.5)
+        self.assertEqual(len(server.requests), 2)
+        rnd.assert_called_once_with(0.0, 0.25)
+        self.assertEqual([call.args[0] for call in sleeper.call_args_list], [0.7])
+        self.assertEqual(ctx.exception.status, 429)
+        self.assertIn("still rate limited after 2 attempt", str(ctx.exception))
+        self.assertEqual(self.files(), [])
+
+    def test_retry_after_parser_accepts_seconds_and_http_date(self) -> None:
+        self.assertEqual(sa._parse_retry_after_header("2.5"), 2.5)
+        self.assertIsNone(sa._parse_retry_after_header("not-a-date"))
+        self.assertIsNone(sa._parse_retry_after_header(None))
+        future = datetime.now(timezone.utc) + timedelta(seconds=5)
+        parsed = sa._parse_retry_after_header(format_datetime(future, usegmt=True))
+        self.assertIsNotNone(parsed)
+        self.assertGreater(parsed, 2.0)
+        self.assertLessEqual(parsed, 6.0)
+
+    def test_media_user_agent_contact_and_override_support(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            ua = sa._media_user_agent()
+            self.assertIn("source-anything/0.3.0", ua)
+            self.assertIn("github.com/spaxe-dev/source-anything", ua)
+            self.assertNotIn("Mozilla", ua)
+            self.assertNotIn("Chrome", ua)
+            self.assertEqual(sa._effective_media_ua(), ua)
+        with mock.patch.dict(os.environ, {"SOURCE_ANYTHING_CONTACT": "ops@example.org"}, clear=True):
+            ua = sa._media_user_agent()
+            self.assertIn("source-anything/0.3.0", ua)
+            self.assertIn("ops@example.org", ua)
+        with mock.patch.dict(os.environ, {"SOURCE_ANYTHING_WEB_UA": "curl/8.5.0"}, clear=True):
+            self.assertEqual(sa._media_user_agent(), "curl/8.5.0")
+        with mock.patch.dict(os.environ, {"SOURCE_ANYTHING_UA": "my-agent/1.0 (a@b)"}, clear=True):
+            self.assertEqual(sa._media_user_agent(), "my-agent/1.0 (a@b)")
 
 
 class DirectCapAndDurationTests(DirectDownloadTestCase):

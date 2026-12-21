@@ -33,6 +33,7 @@ import hashlib
 import http.client
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -44,6 +45,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Optional
 
@@ -60,7 +62,9 @@ import verify  # noqa: E402
 
 VERSION = "0.3.0"
 OPEN_SOURCES = ("wikimedia", "openverse", "archive", "nasa")
+STOCK_SOURCES = tuple(getattr(scout, "STOCK_SOURCES", ()))
 ALL_FIND_SOURCES = ("youtube",) + OPEN_SOURCES
+ALL_FIND_SOURCE_CHOICES = ALL_FIND_SOURCES + STOCK_SOURCES
 SOURCE_ALIASES = {
     "commons": "wikimedia",
     "ia": "archive",
@@ -132,11 +136,38 @@ RIGHTS_NOTE = (
 )
 NO_LICENSE = "Not detected — verify on source page; user responsible for clearance"
 DETECTED_LICENSE = "Licence link detected on page — verify and follow its terms"
-GENERIC_UA = os.environ.get("SOURCE_ANYTHING_UA", f"source-anything/{VERSION} (open-source sourcing tool)")
-MEDIA_UA = os.environ.get(
-    "SOURCE_ANYTHING_WEB_UA",
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
-)
+PROJECT_URL = "https://github.com/spaxe-dev/source-anything"
+
+
+def _contact_fragment() -> str:
+    contact = os.environ.get("SOURCE_ANYTHING_CONTACT", "").strip()
+    return f"contact: {contact}" if contact else f"+{PROJECT_URL}"
+
+
+def _generic_user_agent() -> str:
+    override = (os.environ.get("SOURCE_ANYTHING_UA") or "").strip()
+    if override:
+        return override
+    return f"source-anything/{VERSION} (open-source sourcing tool; {_contact_fragment()})"
+
+
+def _media_user_agent() -> str:
+    """Descriptive, policy-compliant media UA; never a spoofed browser string."""
+    override = (os.environ.get("SOURCE_ANYTHING_WEB_UA") or os.environ.get("SOURCE_ANYTHING_UA") or "").strip()
+    if override:
+        return override
+    return f"source-anything/{VERSION} (media sourcing CLI; {_contact_fragment()})"
+
+
+GENERIC_UA = _generic_user_agent()
+MEDIA_UA = _media_user_agent()
+_INITIAL_MEDIA_UA = MEDIA_UA
+
+
+def _effective_media_ua() -> str:
+    if MEDIA_UA != _INITIAL_MEDIA_UA:
+        return MEDIA_UA
+    return _media_user_agent()
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".tif", ".tiff", ".svg")
 DIRECT_DOWNLOAD_EXTS = embed.DIRECT_EXTS + IMAGE_EXTS
 CONTENT_TYPE_EXT = {
@@ -187,6 +218,7 @@ PLATFORM_EXTRACTORS = {
 DIRECT_RETRIES = 3
 DIRECT_BACKOFF = 0.5
 DIRECT_MAX_BACKOFF = 8.0
+DIRECT_MAX_RETRY_AFTER = 30.0
 _RETRYABLE_HTTP_STATUS = {408, 425, 429}
 
 
@@ -210,6 +242,15 @@ class DirectDownloadError(RuntimeError):
         super().__init__(message)
         self.fallback = fallback
         self.status = status
+
+
+def _direct_error_message(exc: Any) -> str:
+    text = str(exc).strip()
+    prefix = "direct download failed:"
+    if text.startswith(prefix):
+        remainder = text[len(prefix):].strip()
+        return f"{prefix} {remainder}".strip() if remainder else prefix.rstrip(":")
+    return f"{prefix} {text}" if text else prefix.rstrip(":")
 
 
 # --------------------------------------------------------------------------
@@ -1101,7 +1142,7 @@ def _validate_media_response(first: bytes, content_type: str) -> None:
 def _request_stream(
     url: str, referer: Optional[str], timeout: int, *, range_start: Optional[int] = None
 ) -> Any:
-    headers = {"User-Agent": MEDIA_UA, "Accept": "*/*", "Accept-Encoding": "identity"}
+    headers = {"User-Agent": _effective_media_ua(), "Accept": "*/*", "Accept-Encoding": "identity"}
     if referer:
         headers["Referer"] = _encode_url(referer)
     if range_start is not None and range_start > 0:
@@ -1110,9 +1151,15 @@ def _request_stream(
 
 
 class _RetryableDirect(Exception):
-    def __init__(self, message: str, status: Optional[int] = None):
+    def __init__(
+        self,
+        message: str,
+        status: Optional[int] = None,
+        retry_after: Optional[float] = None,
+    ):
         super().__init__(message)
         self.status = status
+        self.retry_after = retry_after
 
 
 class _RestartDirectFresh(Exception):
@@ -1127,6 +1174,43 @@ def _retry_delay(attempt_index: int, backoff: float) -> float:
     if backoff <= 0:
         return 0.0
     return min(DIRECT_MAX_BACKOFF, float(backoff) * (2 ** attempt_index))
+
+
+def _parse_retry_after_header(value: Any) -> Optional[float]:
+    """Parse Retry-After seconds or HTTP-date; malformed values are ignored."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(text)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+    except Exception:  # noqa: BLE001 - malformed Retry-After is ignored
+        return None
+
+
+def _direct_retry_delay(exc: _RetryableDirect, attempt_index: int, backoff: float) -> float:
+    """Bounded delay for a direct-download retry, respecting Retry-After + jitter."""
+    if exc.retry_after is not None:
+        base = min(DIRECT_MAX_RETRY_AFTER, max(0.0, float(exc.retry_after)))
+        if backoff <= 0:
+            return base
+        jitter = random.uniform(0.0, min(1.0, max(0.1, base * 0.2)))
+        return min(DIRECT_MAX_RETRY_AFTER, base + jitter)
+    if exc.status == 429:
+        base = _retry_delay(attempt_index, backoff)
+        if base <= 0:
+            return 0.0
+        jitter = random.uniform(0.0, min(1.0, base * 0.5))
+        return min(DIRECT_MAX_BACKOFF, base + jitter)
+    return _retry_delay(attempt_index, backoff)
 
 
 def _direct_name_base(media_url: str, title: Optional[str]) -> str:
@@ -1249,12 +1333,28 @@ def _direct_fetch_once(
                     "final_url": final_url,
                 }
             raise _RestartDirectFresh("server rejected the Range request (HTTP 416); restarting from scratch")
+        retry_after_raw = None
+        try:
+            headers = exc.headers
+            if headers is not None and hasattr(headers, "get"):
+                retry_after_raw = headers.get("Retry-After")
+                if retry_after_raw is None:
+                    retry_after_raw = headers.get("retry-after")
+        except Exception:  # noqa: BLE001
+            retry_after_raw = None
         try:
             exc.close()
         except Exception:  # noqa: BLE001
             pass
         if _is_retryable_status(status):
-            raise _RetryableDirect(f"direct download failed: HTTP {status}", status=status)
+            host = urllib.parse.urlsplit(media_url).netloc
+            message = f"direct download failed: HTTP {status} from {host}"
+            if status == 429:
+                message += " (rate limited)"
+            retry_after = _parse_retry_after_header(retry_after_raw)
+            if retry_after is not None:
+                message += f"; Retry-After {retry_after:g}s"
+            raise _RetryableDirect(message, status=status, retry_after=retry_after)
         fallback = status in (400, 401, 403, 406, 451)
         raise DirectDownloadError(f"direct download failed: HTTP {status}", fallback=fallback, status=status) from None
     except DirectDownloadError:
@@ -1472,9 +1572,25 @@ def download_direct(
             except _RetryableDirect as exc:
                 attempt += 1
                 last_error = DirectDownloadError(str(exc), fallback=False, status=exc.status)
+                if exc.retry_after is not None and exc.retry_after > DIRECT_MAX_RETRY_AFTER:
+                    raise DirectDownloadError(
+                        f"{exc} — server asked to wait {exc.retry_after:g}s, above the "
+                        f"{DIRECT_MAX_RETRY_AFTER:g}s retry cap; not retrying to respect rate limits. "
+                        "Wait and try again later, or set a contactable SOURCE_ANYTHING_CONTACT / "
+                        "SOURCE_ANYTHING_WEB_UA.",
+                        fallback=False,
+                        status=exc.status,
+                    ) from exc
                 if attempt >= attempts:
+                    if exc.status == 429:
+                        raise DirectDownloadError(
+                            f"{exc} — still rate limited after {attempts} attempt(s); giving up cleanly. "
+                            "Wait and try again later instead of retrying aggressively.",
+                            fallback=False,
+                            status=exc.status,
+                        ) from exc
                     raise last_error from exc
-                delay = _retry_delay(attempt - 1, backoff)
+                delay = _direct_retry_delay(exc, attempt - 1, backoff)
                 eprint(
                     f"[sa] direct download failed ({exc}); retry {attempt}/{attempts - 1} in {delay:g}s"
                 )
@@ -2334,7 +2450,7 @@ def download_any(
             ]
         except DirectDownloadError as direct_exc:
             if not direct_exc.fallback:
-                raise RuntimeError(f"direct download failed: {direct_exc}") from direct_exc
+                raise RuntimeError(_direct_error_message(direct_exc)) from direct_exc
             binary = find_ytdlp(allow_install=allow_install)
             if binary:
                 try:
@@ -2358,7 +2474,7 @@ def download_any(
                     raise RuntimeError(
                         f"direct download failed ({direct_exc}); yt-dlp fallback failed ({ytdlp_exc})"
                     ) from ytdlp_exc
-            raise RuntimeError(f"direct download failed: {direct_exc}") from direct_exc
+            raise RuntimeError(_direct_error_message(direct_exc)) from direct_exc
 
     ytdlp = find_ytdlp(allow_install=allow_install)
     ytdlp_error: Optional[str] = None
@@ -2451,10 +2567,17 @@ def _pick_nasa_file(assets_url: str, kind: str) -> str:
     return str(matches[0])
 
 
-def _pick_archive_video(identifier: str) -> str:
-    meta = scout.get_json("https://archive.org/metadata/" + urllib.parse.quote(identifier, safe=""), timeout=30)
+def _archive_metadata(identifier: str, timeout: int = 30, retries: int = 1) -> dict:
+    return scout.get_json(
+        "https://archive.org/metadata/" + urllib.parse.quote(identifier, safe=""),
+        timeout=timeout,
+        retries=retries,
+    )
+
+
+def _archive_video_candidates(meta: dict) -> list[tuple[int, str, dict]]:
     files = meta.get("files") or []
-    candidates: list[tuple[int, str]] = []
+    candidates: list[tuple[int, str, dict]] = []
     for item in files:
         if not isinstance(item, dict):
             continue
@@ -2475,12 +2598,51 @@ def _pick_archive_video(identifier: str) -> str:
                 score = 3
         elif lower.endswith(".webm"):
             score = 4
-        candidates.append((score, name))
+        candidates.append((score, name, item))
+    candidates.sort(key=lambda triple: (triple[0], len(triple[1])))
+    return candidates
+
+
+def _pick_archive_video_details(meta: dict) -> tuple[str, dict, list[tuple[int, str, dict]]]:
+    candidates = _archive_video_candidates(meta)
     if not candidates:
         raise RuntimeError("Internet Archive item has no downloadable video derivative")
-    candidates.sort(key=lambda pair: (pair[0], len(pair[1])))
-    name = candidates[0][1]
+    _score, name, item = candidates[0]
+    return name, item, candidates
+
+
+def _pick_archive_video(identifier: str) -> str:
+    meta = _archive_metadata(identifier, timeout=30)
+    name, _item, _candidates = _pick_archive_video_details(meta)
     return "https://archive.org/download/" + urllib.parse.quote(identifier, safe="") + "/" + urllib.parse.quote(name, safe="/")
+
+
+def _archive_identifier_from_result(result: dict) -> Optional[str]:
+    identifier = result.get("identifier")
+    if identifier:
+        return str(identifier).strip()
+    page = str(result.get("page_url") or "")
+    match = re.search(r"archive\.org/details/([^/?#]+)", page, re.IGNORECASE)
+    if match:
+        return urllib.parse.unquote(match.group(1)).strip()
+    return None
+
+
+def open_result_has_usable_media(result: dict) -> bool:
+    """True when auto-download can resolve this candidate to a direct media URL."""
+    if not isinstance(result, dict):
+        return False
+    if result.get("auto_downloadable") is False:
+        return False
+    media = str(result.get("media_url") or "").strip()
+    if media and _is_http_url(_encode_url(media)):
+        return True
+    source = str(result.get("source") or "").strip().lower()
+    if source == "nasa":
+        if result.get("assets_url"):
+            return True
+        return bool(re.search(r"/details/([^/?#]+)", str(result.get("page_url") or "")))
+    return False
 
 
 def _checked_media_url(url: str) -> str:
@@ -2510,11 +2672,9 @@ def resolve_open_media_url(result: dict) -> str:
     if source == "archive":
         if result.get("kind") != "video":
             raise RuntimeError("Internet Archive image results are not auto-resolved; pass the direct file URL")
-        page_url = str(result.get("page_url") or "")
-        match = re.search(r"/details/([^/?#]+)", page_url)
-        if not match:
+        identifier = _archive_identifier_from_result(result)
+        if not identifier:
             raise RuntimeError("Internet Archive result has no item identifier")
-        identifier = urllib.parse.unquote(match.group(1))
         return _checked_media_url(_pick_archive_video(identifier))
     raise RuntimeError("result has no direct media URL; open the source page")
 
@@ -2529,11 +2689,27 @@ def download_open_result(
     timeout: int = 900,
     allow_install: bool = True,
     transcode: Optional[str] = None,
+    pick_reason: Optional[str] = None,
 ) -> dict:
-    """Download one scout result (Wikimedia, Openverse, NASA, Internet Archive)."""
+    """Download one scout result (Wikimedia, Openverse, NASA, Archive, stock).
+
+    Explicit downloads are never refused because a licence signal is unknown or
+    unclear: the signal is recorded in the manifest for the user to evaluate.
+    """
     direct = resolve_open_media_url(result)
     source = str(result.get("source") or "open")
     signal = licensing.from_open_source(source, result.get("license"), result.get("license_url"))
+    extra: dict = {
+        "open_source": source,
+        "open_kind": result.get("kind"),
+    }
+    for key in ("license_tier", "width", "height", "duration", "identifier"):
+        if result.get(key) is not None:
+            extra[f"open_{key}"] = result.get(key)
+    if result.get("rank_reason"):
+        extra["open_rank_reason"] = result.get("rank_reason")
+    if pick_reason:
+        extra["open_pick_reason"] = pick_reason
     record = download_direct(
         direct,
         out_dir,
@@ -2550,10 +2726,7 @@ def download_open_result(
         method="open-direct",
         require_extension=False,
         transcode=transcode,
-        extra={
-            "open_source": source,
-            "open_kind": result.get("kind"),
-        },
+        extra=extra,
     )
     return record
 
@@ -2568,14 +2741,20 @@ def parse_find_sources(value: str) -> list[str]:
         return list(ALL_FIND_SOURCES)
     chosen: list[str] = []
     for raw in requested:
+        if raw == "stock":
+            targets = scout.configured_stock_sources() or list(STOCK_SOURCES)
+            for name in targets:
+                if name not in chosen:
+                    chosen.append(name)
+            continue
         name = SOURCE_ALIASES.get(raw, raw)
-        if name not in ALL_FIND_SOURCES:
+        if name not in ALL_FIND_SOURCE_CHOICES:
             raise argparse.ArgumentTypeError(
-                f"unknown source '{raw}' (choose from: {', '.join(ALL_FIND_SOURCES)}, all)"
+                f"unknown source '{raw}' (choose from: {', '.join(ALL_FIND_SOURCE_CHOICES)}, stock, all)"
             )
         if name not in chosen:
             chosen.append(name)
-    return [source for source in ALL_FIND_SOURCES if source in chosen]
+    return [source for source in ALL_FIND_SOURCE_CHOICES if source in chosen]
 
 
 def _angle_query(subject: str, angle: Optional[str]) -> str:
@@ -2588,13 +2767,44 @@ def _filter_open_results(results: list[dict], subject: str) -> list[dict]:
     Archive and NASA keyword search match descriptions, which produces noisy
     candidates (a turboprop model for "Lewis Hamilton"). Requiring significant
     subject tokens in the title keeps the list focused; ordering then comes from
-    ``scout.rank_open_results`` (source reliability plus title/metadata
-    relevance, best across alias/translation variants). Nothing is hidden or
+    ``scout.rank_open_results`` (open-licence tier first, then quality and
+    title/metadata relevance, best across alias/translation variants). Stock
+    API results (Pexels/Pixabay/Unsplash) are already provider-ranked for the
+    query and are not subject to the title-coverage gate. Nothing is hidden or
     blocked on licensing grounds; returned fields are unchanged.
     """
     if not scout.tokenize(subject):
         return results
-    return scout.rank_open_results(results, subject, min_coverage=0.6)
+    stock = [
+        item
+        for item in results
+        if isinstance(item, dict) and str(item.get("source") or "").lower() in STOCK_SOURCES
+    ]
+    regular = [
+        item
+        for item in results
+        if not (isinstance(item, dict) and str(item.get("source") or "").lower() in STOCK_SOURCES)
+    ]
+    ranked = scout.rank_open_results(regular, subject, min_coverage=0.6, min_proximity=0.5) if regular else []
+    if stock:
+        ranked.extend(scout.rank_open_results(stock, subject))
+    return ranked
+
+
+def _annotate_open_results(results: list[dict], subject: str) -> list[dict]:
+    """Attach ranking evidence, a human pick reason and download usability."""
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        evidence = scout.explain_open_result(item, subject)
+        if not item.get("license_tier"):
+            item["license_tier"] = evidence.get("license_tier")
+        if not item.get("license_spdx"):
+            item["license_spdx"] = evidence.get("license_spdx")
+        item["rank_score"] = evidence.get("score")
+        item["rank_reason"] = evidence.get("reason")
+        item["downloadable"] = open_result_has_usable_media(item)
+    return results
 
 
 def run_find(
@@ -2627,8 +2837,21 @@ def run_find(
         shots = True
     pack_name, angles = resolve_angles(pack, angles_arg, shots)
     angles_effective: list[Optional[str]] = list(angles) if angles else [None]
-    selected_sources = sources or list(ALL_FIND_SOURCES)
-    open_sources = [source for source in selected_sources if source in OPEN_SOURCES]
+    selected_sources = [str(source).strip().lower() for source in (sources or list(ALL_FIND_SOURCES)) if str(source).strip()]
+    if "stock" in selected_sources:
+        selected_sources = [source for source in selected_sources if source != "stock"]
+        for provider in scout.configured_stock_sources() or list(STOCK_SOURCES):
+            if provider not in selected_sources:
+                selected_sources.append(provider)
+    if sources is None or selected_sources == list(ALL_FIND_SOURCES):
+        # Default/all search: add optional stock providers only when their keys exist.
+        for provider in STOCK_SOURCES:
+            if provider not in selected_sources and scout.stock_configured(provider):
+                selected_sources.append(provider)
+    stock_requested = [source for source in selected_sources if source in STOCK_SOURCES]
+    active_stock = [source for source in stock_requested if scout.stock_configured(source)]
+    unconfigured_stock = [source for source in stock_requested if source not in active_stock]
+    open_sources = [source for source in selected_sources if source in OPEN_SOURCES] + active_stock
     do_youtube = "youtube" in selected_sources
     per_angle = max(1, min(10, int(per_angle)))
     open_limit = max(1, min(25, int(open_limit)))
@@ -2637,7 +2860,28 @@ def run_find(
     max_duration = max(0, int(max_duration or 0))
     research_limit = max(1, min(50, int(research_limit)))
 
+    stock_info = scout.stock_guidance(subject)
+    stock_info["requested"] = stock_requested
+    stock_info["active"] = active_stock
+    stock_info["unconfigured_requested"] = unconfigured_stock
+
     errors: list[dict] = []
+    if unconfigured_stock:
+        missing_labels = []
+        for provider in unconfigured_stock:
+            meta = scout.STOCK_PROVIDERS.get(provider) or {}
+            env_names = "/".join(meta.get("env") or ())
+            missing_labels.append(f"{provider} (set {env_names})" if env_names else provider)
+        errors.append(
+            {
+                "source": "stock",
+                "message": (
+                    "stock source(s) not configured: "
+                    + ", ".join(missing_labels)
+                    + "; keyless automated coverage is lanes 2 and 4. See stock.prompt for a ready stock-search prompt."
+                ),
+            }
+        )
     ytdlp: Optional[str] = None
     if do_youtube:
         ytdlp = find_ytdlp(allow_install=allow_install)
@@ -2682,7 +2926,13 @@ def run_find(
         if open_future is not None:
             try:
                 open_payload = open_future.result()
-                open_payload["results"] = _filter_open_results(open_payload.get("results") or [], subject)
+                raw_open_results = [
+                    dict(item)
+                    for item in (open_payload.get("results") or [])
+                    if isinstance(item, dict)
+                ]
+                filtered = _filter_open_results(raw_open_results, subject)
+                open_payload["results"] = _annotate_open_results(filtered, subject)
                 for item in open_payload.get("errors") or []:
                     label = "open:" + str(item.get("source") or "?")
                     if item.get("kind"):
@@ -2738,6 +2988,7 @@ def run_find(
         "open_searched": bool(open_sources),
         "angles": angle_payloads,
         "open": open_payload,
+        "stock": stock_info,
         "errors": errors,
         "downloads": [],
         "download_errors": [],
@@ -2834,12 +3085,29 @@ def run_find(
     if download_open_n > 0 and open_payload:
         obtained = 0
         results = open_payload.get("results") or []
+        usable = [item for item in results if open_result_has_usable_media(item)]
+        skipped_unusable = len(results) - len(usable)
+        if skipped_unusable:
+            open_payload["skipped_unusable"] = skipped_unusable
         if not results:
             download_errors.append({"source": "open", "message": "no open-source candidates to download"})
-        for result in results:
+        elif not usable:
+            download_errors.append(
+                {"source": "open", "message": "no open-source candidates with usable media to download"}
+            )
+        # Known/conditional licences are tried before unknown-licence fallbacks;
+        # explicit downloads through `sa.py download` remain unrestricted.
+        preferred = [
+            item for item in usable if str(item.get("license_tier") or "").lower() != "unknown"
+        ]
+        fallback = [item for item in usable if str(item.get("license_tier") or "").lower() == "unknown"]
+        for result in preferred + fallback:
             if obtained >= download_open_n:
                 break
             try:
+                pick_reason = result.get("rank_reason") or scout.explain_open_result(result, subject).get(
+                    "reason"
+                )
                 record = download_open_result(
                     result,
                     target_dir,
@@ -2848,10 +3116,13 @@ def run_find(
                     timeout=timeout,
                     allow_install=allow_install,
                     transcode=transcode,
+                    pick_reason=pick_reason,
                 )
                 record["entry"]["angle"] = f"open:{result.get('source')}"
                 manifest_entries.append(record["entry"])
-                download_log.append({"angle": f"open:{result.get('source')}", **record})
+                download_log.append(
+                    {"angle": f"open:{result.get('source')}", "pick_reason": pick_reason, **record}
+                )
                 obtained += 1
             except Exception as exc:  # noqa: BLE001
                 download_errors.append(
@@ -3313,28 +3584,55 @@ def render_find_markdown(payload: dict) -> str:
             "openverse": "Openverse",
             "archive": "Internet Archive",
             "nasa": "NASA Image and Video Library",
+            "pexels": "Pexels (stock, optional key)",
+            "pixabay": "Pixabay (stock, optional key)",
+            "unsplash": "Unsplash (stock, optional key)",
         }
-        for source in ("wikimedia", "openverse", "archive", "nasa"):
+        for source in ("wikimedia", "openverse", "archive", "nasa") + STOCK_SOURCES:
             group = [item for item in open_results if item.get("source") == source]
             if not group:
                 continue
             lines.append(f"**{source_names[source]}** ({len(group)})")
             for number, item in enumerate(group, 1):
                 meta = [item.get("kind") or "media", item.get("license") or "unknown"]
+                tier = item.get("license_tier")
+                if tier:
+                    meta.append(f"{tier} tier")
+                width, height = item.get("width"), item.get("height")
+                if isinstance(width, (int, float)) and isinstance(height, (int, float)) and width and height:
+                    meta.append(f"{int(width)}x{int(height)}")
+                elif isinstance(height, (int, float)) and height:
+                    meta.append(f"{int(height)}p")
+                if isinstance(item.get("duration"), (int, float)):
+                    meta.append(human_duration(item.get("duration")))
                 if item.get("author"):
                     meta.append(_one_line(item["author"], 60))
                 lines.append(f"{number}. {_one_line(item.get('title'))} — {' · '.join(meta)}")
                 lines.append(f"   {item.get('page_url')}")
+                if item.get("rank_reason"):
+                    lines.append(f"   rank: {_one_line(item.get('rank_reason'), 240)}")
+                if item.get("downloadable") is False:
+                    lines.append("   auto-download: skipped (no usable media; open the page or pass a direct file URL)")
             lines.append("")
+    stock = payload.get("stock")
+    if isinstance(stock, dict) and stock.get("prompt"):
+        lines.append("### Stock lane (lane 3)")
+        lines.append("")
+        lines.append(stock.get("note") or "")
+        lines.append("")
+        lines.append(f"Prompt: {stock['prompt']}")
+        lines.append("")
     downloads = payload.get("downloads") or []
     if downloads:
         lines.append(f"### Downloaded ({len(downloads)}) → {payload.get('out_dir')}")
         lines.append("")
         for item in downloads:
             entry = item.get("entry") or {}
+            pick_reason = item.get("pick_reason") or entry.get("open_pick_reason")
+            picked = f" — picked: {_one_line(pick_reason, 200)}" if pick_reason else ""
             lines.append(
                 f"- `{item.get('path')}` — [{item.get('angle')}] {_one_line(entry.get('title'))}"
-                f"{_render_codec_suffix(entry)}"
+                f"{_render_codec_suffix(entry)}{picked}"
             )
         if payload.get("manifest"):
             lines.append("")
@@ -3559,7 +3857,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_find.add_argument("--angles", help="comma-separated custom shot angles; overrides --pack")
     p_find.add_argument("--shots", action="store_true", help="use the generic shot pack when no pack/angles are given")
     p_find.add_argument("--kind", choices=("video", "image", "all"), default="all", help="media kind for open sources (default: all)")
-    p_find.add_argument("--sources", type=parse_find_sources, default=list(ALL_FIND_SOURCES), metavar="LIST", help="comma-separated: youtube,wikimedia,openverse,archive,nasa or all (default: all)")
+    p_find.add_argument("--sources", type=parse_find_sources, default=list(ALL_FIND_SOURCES), metavar="LIST", help="comma-separated: youtube,wikimedia,openverse,archive,nasa,stock,pexels,pixabay,unsplash or all (default: all keyless; configured stock keys are added automatically)")
     p_find.add_argument("--per-angle", type=int, default=3, metavar="N", help="YouTube candidates returned per shot angle (default: 3)")
     p_find.add_argument("--open-limit", type=int, default=5, metavar="N", help="candidates returned per open source (default: 5)")
     p_find.add_argument("--download", type=int, default=0, metavar="N", help="download up to N YouTube candidates per shot angle")

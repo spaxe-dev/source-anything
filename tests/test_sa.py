@@ -567,6 +567,23 @@ class LocalDownloadTests(unittest.TestCase):
         self.assertEqual(len(records), 1)
         self.assertTrue(Path(records[0]["path"]).exists())
 
+    def test_download_open_result_unknown_licence_is_not_refused(self) -> None:
+        result = {
+            "source": "wikimedia",
+            "kind": "video",
+            "title": "Unknown licence clip",
+            "page_url": self.base + "/",
+            "media_url": self.base + "/clip.mp4",
+            "license": "unknown — check the source page",
+            "license_url": None,
+            "provider": "Wikimedia Commons",
+        }
+        record = sa.download_open_result(result, self.out)
+        self.assertTrue(Path(record["path"]).exists())
+        self.assertEqual(record["entry"]["method"], "open-direct")
+        self.assertEqual(record["entry"]["open_source"], "wikimedia")
+        self.assertEqual(record["entry"]["license"], "unknown — check the source page")
+
     def test_run_find_merges_open_errors(self) -> None:
         fake_open = {
             "query": "Lewis Hamilton",
@@ -687,6 +704,336 @@ class YtdlpWrapperTests(unittest.TestCase):
         with self.assertRaises(sa.DownloadLimitError):
             self._download("big", max_mb=1)
         self.assertEqual(list(self.out.iterdir()), [])
+
+
+class OpenSelectionTests(unittest.TestCase):
+    def test_filter_prefers_known_open_licence_and_higher_quality(self) -> None:
+        archive_unknown = {
+            "source": "archive",
+            "kind": "video",
+            "title": "Apollo 11 lunar landing",
+            "page_url": "https://archive.org/details/unknown",
+            "media_url": "https://archive.org/download/unknown/u.mp4",
+            "license": "unknown — check the item page",
+            "width": 1920,
+            "height": 1080,
+        }
+        wikimedia_pd = {
+            "source": "wikimedia",
+            "kind": "video",
+            "title": "Apollo 11 lunar landing",
+            "page_url": "https://commons.wikimedia.org/wiki/File:Apollo.webm",
+            "media_url": "https://upload.wikimedia.org/apollo.webm",
+            "license": "Public domain",
+            "width": 640,
+            "height": 480,
+        }
+        cc_low = {
+            "source": "wikimedia",
+            "kind": "video",
+            "title": "Apollo 11 lunar landing",
+            "page_url": "https://commons.wikimedia.org/wiki/File:Low.webm",
+            "media_url": "https://upload.wikimedia.org/low.webm",
+            "license": "CC BY-SA 4.0",
+            "width": 640,
+            "height": 360,
+        }
+        cc_high = {
+            "source": "wikimedia",
+            "kind": "video",
+            "title": "Apollo 11 lunar landing",
+            "page_url": "https://commons.wikimedia.org/wiki/File:High.webm",
+            "media_url": "https://upload.wikimedia.org/high.webm",
+            "license": "CC BY-SA 4.0",
+            "width": 1920,
+            "height": 1080,
+        }
+        filtered = sa._filter_open_results(
+            [archive_unknown, cc_low, wikimedia_pd, cc_high], "Apollo 11 lunar landing"
+        )
+        self.assertEqual(filtered[-1]["page_url"], "https://archive.org/details/unknown")
+        urls = [item["page_url"] for item in filtered]
+        self.assertLess(urls.index(cc_high["page_url"]), urls.index(cc_low["page_url"]))
+
+    def test_filter_applies_proximity_noise_gate(self) -> None:
+        noisy = {
+            "source": "archive",
+            "kind": "video",
+            "title": "Apollo project history 11 old facts Apollo program moon archive clips landing",
+            "page_url": "https://archive.org/details/noisy",
+            "media_url": "https://archive.org/download/noisy/n.mp4",
+            "license": "unknown",
+        }
+        concise = {
+            "source": "wikimedia",
+            "kind": "video",
+            "title": "Apollo 11 moon landing anniversary",
+            "page_url": "https://commons.wikimedia.org/wiki/File:Concise.webm",
+            "media_url": "https://upload.wikimedia.org/concise.webm",
+            "license": "Public domain",
+        }
+        # Partial titles (missing a query token) still pass on coverage alone.
+        partial = {
+            "source": "wikimedia",
+            "kind": "video",
+            "title": "Apollo 11 moon",
+            "page_url": "https://commons.wikimedia.org/wiki/File:Partial.webm",
+            "media_url": "https://upload.wikimedia.org/partial.webm",
+            "license": "Public domain",
+        }
+        kept = sa._filter_open_results([noisy, partial, concise], "Apollo 11 moon landing")
+        self.assertIn(concise, kept)
+        self.assertIn(partial, kept)
+        self.assertNotIn(noisy, kept)
+
+    def test_filter_preserves_stock_results_without_title_gate(self) -> None:
+        stock = [
+            {
+                "source": "pexels",
+                "kind": "video",
+                "title": "Pexels video 12345",
+                "license": "Pexels License",
+                "license_tier": "open",
+                "media_url": "https://cdn.pexels.com/hd.mp4",
+                "width": 1920,
+                "height": 1080,
+            }
+        ]
+        self.assertEqual(sa._filter_open_results(stock, "rainy city street at night"), stock)
+
+    def test_annotate_open_results_marks_usability_and_reason(self) -> None:
+        items = [
+            {
+                "source": "wikimedia",
+                "kind": "video",
+                "title": "Apollo 11 launch",
+                "media_url": "https://upload.wikimedia.org/launch.webm",
+                "license": "Public domain",
+                "width": 1280,
+                "height": 720,
+            },
+            {
+                "source": "openverse",
+                "kind": "image",
+                "title": "Apollo 11 launch",
+                "media_url": None,
+                "license": "CC BY 4.0",
+            },
+            {
+                "source": "nasa",
+                "kind": "video",
+                "title": "Apollo 11 launch",
+                "page_url": "https://images.nasa.gov/details/apollo",
+                "assets_url": "https://images-api.nasa.gov/asset/apollo",
+                "license": "NASA media usage guidelines",
+            },
+        ]
+        annotated = sa._annotate_open_results(items, "Apollo 11 launch")
+        self.assertTrue(annotated[0]["downloadable"])
+        self.assertFalse(annotated[1]["downloadable"])
+        self.assertTrue(annotated[2]["downloadable"])
+        self.assertIn("open licence", annotated[0]["rank_reason"])
+        self.assertIn("1280x720", annotated[0]["rank_reason"])
+        self.assertIn("licence", annotated[1]["rank_reason"])
+
+    def test_run_find_download_open_prefers_open_licence_and_reports_pick_reason(self) -> None:
+        open_result = {
+            "query": "Apollo 11",
+            "kind": "video",
+            "results": [
+                {
+                    "source": "archive",
+                    "kind": "video",
+                    "title": "Apollo 11",
+                    "page_url": "https://archive.org/details/unknown",
+                    "media_url": "https://archive.org/download/unknown/u.mp4",
+                    "license": "unknown — check the item page",
+                    "width": 1920,
+                    "height": 1080,
+                },
+                {
+                    "source": "wikimedia",
+                    "kind": "video",
+                    "title": "Apollo 11 lunar landing",
+                    "page_url": "https://commons.wikimedia.org/wiki/File:Apollo.webm",
+                    "media_url": "https://upload.wikimedia.org/apollo.webm",
+                    "license": "Public domain",
+                    "width": 1280,
+                    "height": 720,
+                    "duration": 42,
+                },
+            ],
+            "errors": [],
+        }
+        calls = []
+
+        def fake_download_open(result, out_dir, **kwargs):
+            calls.append((result, kwargs))
+            target = Path(out_dir) / "apollo.webm"
+            entry = {
+                "file": target.name,
+                "source_url": result.get("page_url"),
+                "direct_url": result.get("media_url"),
+                "title": result.get("title"),
+                "publisher": result.get("provider") or result.get("source"),
+                "creator": result.get("author"),
+                "license": result.get("license"),
+                "license_url": result.get("license_url"),
+                "rights_note": sa.RIGHTS_NOTE,
+                "section": None,
+                "method": "open-direct",
+                "downloaded_at": "2026-12-21T00:00:00Z",
+                "bytes": 10,
+                "open_pick_reason": kwargs.get("pick_reason"),
+            }
+            return {"entry": entry, "path": str(target)}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(sa.scout, "scout", return_value=open_result), mock.patch.object(
+                sa, "download_open_result", side_effect=fake_download_open
+            ):
+                payload = sa.run_find(
+                    "Apollo 11",
+                    sources=["wikimedia", "archive"],
+                    kind="video",
+                    download_open_n=1,
+                    out_dir=str(Path(tmp) / "out"),
+                    allow_install=False,
+                )
+            self.assertEqual(len(calls), 1)
+            picked_result, picked_kwargs = calls[0]
+            self.assertEqual(picked_result["source"], "wikimedia")
+            self.assertIn("open licence", picked_kwargs["pick_reason"])
+            self.assertIn("1280x720", picked_kwargs["pick_reason"])
+            self.assertEqual(payload["open"]["results"][0]["source"], "wikimedia")
+            self.assertIn("rank_reason", payload["open"]["results"][0])
+            self.assertEqual(payload["downloads"][0]["pick_reason"], picked_kwargs["pick_reason"])
+            manifest = json.loads(Path(payload["manifest"]).read_text(encoding="utf-8"))
+            self.assertEqual(manifest["assets"][0]["open_pick_reason"], picked_kwargs["pick_reason"])
+            markdown = sa.render_find_markdown(payload)
+            self.assertIn("rank:", markdown)
+            self.assertIn("picked:", markdown)
+            self.assertIn("open licence", markdown)
+
+    def test_run_find_download_open_skips_items_without_usable_media(self) -> None:
+        open_result = {
+            "query": "rainy city",
+            "kind": "image",
+            "results": [
+                {
+                    "source": "openverse",
+                    "kind": "image",
+                    "title": "rainy city photo",
+                    "page_url": "https://example.org/no-media",
+                    "media_url": None,
+                    "license": "CC BY 4.0",
+                },
+                {
+                    "source": "archive",
+                    "kind": "image",
+                    "title": "rainy city scan",
+                    "page_url": "https://archive.org/details/no-media",
+                    "media_url": None,
+                    "license": "unknown",
+                },
+            ],
+            "errors": [],
+        }
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            sa.scout, "scout", return_value=open_result
+        ), mock.patch.object(sa, "download_open_result") as downloader:
+            payload = sa.run_find(
+                "rainy city",
+                sources=["wikimedia", "openverse"],
+                kind="image",
+                download_open_n=1,
+                out_dir=str(Path(tmp) / "out"),
+                allow_install=False,
+            )
+        downloader.assert_not_called()
+        self.assertEqual(payload["open"]["skipped_unusable"], 2)
+        self.assertTrue(all(item["downloadable"] is False for item in payload["open"]["results"]))
+        self.assertIn(
+            {"source": "open", "message": "no open-source candidates with usable media to download"},
+            payload["download_errors"],
+        )
+        markdown = sa.render_find_markdown(payload)
+        self.assertIn("auto-download: skipped (no usable media", markdown)
+
+
+class StockFindTests(unittest.TestCase):
+    def test_parse_find_sources_accepts_stock_providers_and_alias(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(sa.parse_find_sources("stock"), list(sa.STOCK_SOURCES))
+            self.assertEqual(sa.parse_find_sources("pexels,commons"), ["wikimedia", "pexels"])
+        with mock.patch.dict(os.environ, {"PEXELS_API_KEY": "k"}, clear=True):
+            self.assertEqual(sa.parse_find_sources("stock"), ["pexels"])
+        with self.assertRaises(argparse.ArgumentTypeError):
+            sa.parse_find_sources("bogus")
+
+    def test_run_find_unconfigured_stock_surfaces_error_and_prompt(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            payload = sa.run_find("rainy city street", sources=["stock"], allow_install=False)
+            markdown = sa.render_find_markdown(payload)
+        self.assertFalse(payload["open_searched"])
+        self.assertEqual(payload["stock"]["active"], [])
+        self.assertEqual(payload["stock"]["configured"], [])
+        self.assertTrue(any(error.get("source") == "stock" for error in payload["errors"]))
+        stock_error = [error for error in payload["errors"] if error.get("source") == "stock"][0]
+        self.assertIn("PEXELS_API_KEY", stock_error["message"])
+        self.assertIn("lanes 2 and 4", stock_error["message"])
+        self.assertIn("### Stock lane", markdown)
+        self.assertIn("lanes 2 and 4", markdown)
+        self.assertIn("cite the item page URL", markdown)
+
+    def test_run_find_with_stock_key_uses_provider_lane(self) -> None:
+        fake_open = {
+            "query": "rainy city street",
+            "kind": "video",
+            "results": [
+                {
+                    "source": "pexels",
+                    "kind": "video",
+                    "title": "rainy city street at night",
+                    "page_url": "https://www.pexels.com/video/rain-123/",
+                    "media_url": "https://cdn.pexels.com/hd.mp4",
+                    "license": "Pexels License",
+                    "license_url": "https://www.pexels.com/license/",
+                    "license_tier": "open",
+                    "width": 1920,
+                    "height": 1080,
+                }
+            ],
+            "errors": [],
+        }
+        with mock.patch.dict(os.environ, {"PEXELS_API_KEY": "k"}, clear=False), mock.patch.object(
+            sa.scout, "scout", return_value=fake_open
+        ) as mocked:
+            payload = sa.run_find(
+                "rainy city street", sources=["pexels"], kind="video", allow_install=False
+            )
+            markdown = sa.render_find_markdown(payload)
+        mocked.assert_called_once()
+        self.assertEqual(mocked.call_args.args[2], ["pexels"])
+        self.assertEqual(payload["sources"], ["pexels"])
+        self.assertTrue(payload["open_searched"])
+        self.assertEqual(payload["stock"]["active"], ["pexels"])
+        self.assertEqual(payload["open"]["results"][0]["source"], "pexels")
+        self.assertIn("**Pexels (stock, optional key)**", markdown)
+        self.assertIn("### Stock lane", markdown)
+
+    def test_run_find_default_all_adds_configured_stock_automatically(self) -> None:
+        fake_open = {"query": "rainy city", "kind": "video", "results": [], "errors": []}
+        with mock.patch.dict(os.environ, {"PEXELS_API_KEY": "k"}, clear=False), mock.patch.object(
+            sa, "find_ytdlp", return_value=None
+        ), mock.patch.object(sa.scout, "scout", return_value=fake_open) as mocked:
+            payload = sa.run_find(
+                "rainy city", sources=list(sa.ALL_FIND_SOURCES), kind="video", allow_install=False
+            )
+        mocked.assert_called_once()
+        self.assertEqual(mocked.call_args.args[2], ["wikimedia", "openverse", "archive", "nasa", "pexels"])
+        self.assertIn("pexels", payload["sources"])
+        self.assertEqual(payload["stock"]["active"], ["pexels"])
 
 
 if __name__ == "__main__":

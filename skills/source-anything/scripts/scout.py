@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import html
+import itertools
 import json
 import os
 import re
@@ -38,22 +39,88 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Optional
 
+import licensing
+
 __version__ = "0.3.0"
 
 SOURCES = ("wikimedia", "openverse", "archive", "nasa")
+STOCK_SOURCES = ("pexels", "pixabay", "unsplash")
+ALL_SOURCES = SOURCES + STOCK_SOURCES
 ALIASES = {"commons": "wikimedia", "ia": "archive", "internetarchive": "archive"}
+PROJECT_URL = "https://github.com/spaxe-dev/source-anything"
 DEFAULT_UA = "source-anything/0.3.0 (open-source agent skill; keyless media scout)"
 NASA_GUIDELINES = "https://www.nasa.gov/nasa-brand-center/images-and-media/"
-USER_AGENT = os.environ.get("SOURCE_ANYTHING_UA", DEFAULT_UA)
 MAX_RETRY_WAIT = 10.0
 OPENVERSE_LICENSE_TYPES = ("all", "all-cc", "commercial", "modification")
 MAX_EXPAND_LANGS = 4
+MAX_WIKIMEDIA_BUSY_ATTEMPTS = 4
 SOURCE_PRIOR = {
     "wikimedia": 0.5,
     "nasa": 0.4,
     "openverse": 0.35,
+    "pexels": 0.32,
+    "pixabay": 0.30,
+    "unsplash": 0.28,
     "archive": 0.25,
 }
+
+# Optional stock/creator lanes. Pexels, Pixabay and Unsplash expose official
+# JSON APIs but require a free key; keyless mode never calls them. Mixkit and
+# Coverr have no public search API, so the CLI points agents at their site
+# search with an explicit citation/licence prompt instead of scraping.
+STOCK_PROVIDERS = {
+    "pexels": {
+        "label": "Pexels",
+        "env": ("PEXELS_API_KEY",),
+        "kinds": ("video", "image"),
+        "license": "Pexels License",
+        "license_url": "https://www.pexels.com/license/",
+        "home": "https://www.pexels.com/",
+    },
+    "pixabay": {
+        "label": "Pixabay",
+        "env": ("PIXABAY_API_KEY",),
+        "kinds": ("video", "image"),
+        "license": "Pixabay Content License",
+        "license_url": "https://pixabay.com/service/license-summary/",
+        "home": "https://pixabay.com/",
+    },
+    "unsplash": {
+        "label": "Unsplash",
+        "env": ("UNSPLASH_ACCESS_KEY", "UNSPLASH_API_KEY"),
+        "kinds": ("image",),
+        "license": "Unsplash License",
+        "license_url": "https://unsplash.com/license",
+        "home": "https://unsplash.com/",
+    },
+}
+LICENSE_TIERS = ("open", "conditional", "unknown")
+LICENSE_TIER_RANK = {"open": 2, "conditional": 1, "unknown": 0}
+LICENSE_BONUS = {"open": 2.0, "conditional": 0.5, "unknown": 0.0}
+
+
+def _contact_fragment() -> str:
+    contact = os.environ.get("SOURCE_ANYTHING_CONTACT", "").strip()
+    return f"contact: {contact}" if contact else f"+{PROJECT_URL}"
+
+
+def current_user_agent() -> str:
+    """Return a descriptive, policy-compliant User-Agent (with contact support)."""
+    override = os.environ.get("SOURCE_ANYTHING_UA", "").strip()
+    if override:
+        return override
+    base = DEFAULT_UA[:-1] if DEFAULT_UA.endswith(")") else DEFAULT_UA
+    return f"{base}; {_contact_fragment()})"
+
+
+USER_AGENT = current_user_agent()
+_INITIAL_USER_AGENT = USER_AGENT
+
+
+def _effective_user_agent() -> str:
+    if USER_AGENT != _INITIAL_USER_AGENT:
+        return USER_AGENT
+    return current_user_agent()
 
 # English plus common French, Spanish, Portuguese, German, Italian and Dutch
 # function words. Tokens are accent-folded before this check, so accented forms
@@ -232,7 +299,7 @@ def _best_match(
 
 def _result_metadata_text(item: dict) -> str:
     parts: list[str] = []
-    for key in ("description", "subject", "keywords", "provider", "author"):
+    for key in ("description", "subject", "keywords", "provider", "author", "tags"):
         value = item.get(key)
         if isinstance(value, (list, tuple)):
             parts.extend(str(part) for part in value if part)
@@ -241,36 +308,291 @@ def _result_metadata_text(item: dict) -> str:
     return " ".join(parts)
 
 
+def _as_number(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number < 0:  # NaN or negative
+        return None
+    return number
+
+
+def _positive_int(value: Any) -> Optional[int]:
+    number = _as_number(value)
+    if number is None or number <= 0:
+        return None
+    return int(round(number))
+
+
+def license_profile(
+    license_text: Any = None,
+    license_url: Any = None,
+    source: Any = None,
+) -> dict:
+    """Classify a licence signal as open, conditional or unknown with evidence.
+
+    This is a ranking/selection signal, not a clearance decision. Public
+    domain/CC0/PDM, CC BY/BY-SA, NASA guidelines and the named stock licences
+    rank as ``open``; CC NC/ND variants and free-form rights statements rank
+    as ``conditional``; absent or 'unknown' declarations rank as ``unknown``.
+    """
+    text = str(license_text or "").strip()
+    url = str(license_url or "").strip()
+    source_name = str(source or "").strip().lower()
+    low = text.lower()
+    match = None
+    if url:
+        match = licensing.normalize_license_url(url)
+    if match is None and text:
+        match = licensing.normalize_license_text(text)
+    if match:
+        spdx = match.get("spdx")
+        code = str(spdx or "").upper()
+        tier = "conditional" if ("-NC" in code or "-ND" in code or "NC" in code.split("-") or "ND" in code.split("-")) else "open"
+        return {"tier": tier, "spdx": spdx, "label": match.get("label") or match.get("display")}
+    stock_names = ("pexels license", "pixabay content license", "unsplash license", "mixkit license", "coverr license")
+    if any(name in low for name in stock_names):
+        return {"tier": "open", "spdx": None, "label": text[:80]}
+    if ("nasa" in low and "guideline" in low) or (source_name == "nasa" and "nasa" in low):
+        return {"tier": "open", "spdx": None, "label": text[:80] or "NASA media usage guidelines"}
+    if licensing.is_public_domain_claim(text):
+        return {"tier": "open", "spdx": None, "label": text[:80] or "public domain"}
+    if not text and not url:
+        return {"tier": "unknown", "spdx": None, "label": None}
+    if low.startswith("unknown"):
+        if url:
+            return {"tier": "conditional", "spdx": None, "label": text[:80]}
+        return {"tier": "unknown", "spdx": None, "label": None}
+    # Free-form rights text or an unrecognized licence URL is recorded evidence,
+    # but not proof of an open licence.
+    return {"tier": "conditional", "spdx": None, "label": text[:80] or None}
+
+
+def _item_license_tier(item: dict) -> str:
+    explicit = str(item.get("license_tier") or "").strip().lower()
+    if explicit in LICENSE_TIERS:
+        return explicit
+    profile = license_profile(item.get("license"), item.get("license_url"), item.get("source"))
+    return profile["tier"]
+
+
+def _item_license_spdx(item: dict) -> Optional[str]:
+    explicit = item.get("license_spdx")
+    if explicit:
+        return str(explicit)
+    return license_profile(item.get("license"), item.get("license_url"), item.get("source")).get("spdx")
+
+
+def _resolution_score(width: Any, height: Any) -> float:
+    w = _as_number(width) or 0.0
+    h = _as_number(height) or 0.0
+    if h <= 0 and w <= 0:
+        return 0.0
+    effective_height = h if h > 0 else w * 9.0 / 16.0
+    if effective_height >= 2160:
+        return 0.45
+    if effective_height >= 1440:
+        return 0.40
+    if effective_height >= 1080:
+        return 0.35
+    if effective_height >= 720:
+        return 0.28
+    if effective_height >= 480:
+        return 0.18
+    if effective_height >= 360:
+        return 0.10
+    return 0.04
+
+
+def _duration_score(duration: Any) -> float:
+    value = _as_number(duration)
+    if value is None:
+        return 0.0
+    if value < 2:
+        return -0.10
+    if value >= 5:
+        return 0.05
+    return 0.0
+
+
+def _quality_score(item: dict) -> float:
+    width = item.get("width")
+    height = item.get("height")
+    resolution = max(
+        _resolution_score(width, height),
+        _resolution_score(item.get("thumbnail_width"), item.get("thumbnail_height")),
+    )
+    return round(resolution + _duration_score(item.get("duration")), 4)
+
+
+def _title_proximity(token_sets: list[list[str]], title_text: Any) -> float:
+    """Return 0..1 proximity of query tokens within the title (best variant)."""
+    title_tokens = tokenize(title_text)
+    if not title_tokens or not token_sets:
+        return 0.0
+    best = 0.0
+    for tokens in token_sets:
+        positions: list[list[int]] = []
+        for token in tokens:
+            indexes = [
+                index
+                for index, candidate in enumerate(title_tokens)
+                if candidate == token
+                or (any(ord(ch) > 127 for ch in token) and token in candidate)
+            ]
+            if not indexes:
+                positions = []
+                break
+            positions.append(indexes[:12])
+        if not positions:
+            continue
+        # Cap combinatorial exploration; query token counts are small in practice.
+        combos = itertools.product(*positions)
+        best_span = len(title_tokens) + 1
+        best_ordered = False
+        for combo in itertools.islice(combos, 4096):
+            span = max(combo) - min(combo) + 1
+            ordered = all(combo[i] <= combo[i + 1] for i in range(len(combo) - 1))
+            if span < best_span or (span == best_span and ordered and not best_ordered):
+                best_span = span
+                best_ordered = ordered
+        extra = max(0, best_span - len(tokens))
+        if extra == 0:
+            score = 1.0
+        elif extra <= 2:
+            score = 0.75
+        elif extra <= 4:
+            score = 0.5
+        elif extra <= 8:
+            score = 0.25
+        else:
+            score = 0.1
+        if best_ordered:
+            score = min(1.0, score + 0.1)
+        best = max(best, score)
+    return round(best, 4)
+
+
+def _score_open_entry(item: dict, token_sets: list[list[str]]) -> tuple[float, dict]:
+    relevance, coverage, hits, meta_cov = _best_match(
+        token_sets, item.get("title") or "", _result_metadata_text(item)
+    )
+    source_name = str(item.get("source") or "").strip().lower()
+    prior = SOURCE_PRIOR.get(source_name, 0.0)
+    tier = _item_license_tier(item)
+    spdx = _item_license_spdx(item)
+    quality = _quality_score(item)
+    proximity = _title_proximity(token_sets, item.get("title") or "")
+    score = relevance + prior + LICENSE_BONUS.get(tier, 0.0) + quality + 0.35 * proximity
+    title_tokens = tokenize(item.get("title") or "")
+    precision = hits / max(1, len(title_tokens)) if token_sets else 0.0
+    details = {
+        "score": round(score, 4),
+        "relevance": round(relevance, 4),
+        "coverage": round(coverage, 4),
+        "title_precision": round(precision, 4),
+        "proximity": proximity,
+        "source_prior": prior,
+        "license_tier": tier,
+        "license_spdx": spdx,
+        "quality_score": quality,
+        "resolution_score": max(
+            _resolution_score(item.get("width"), item.get("height")),
+            _resolution_score(item.get("thumbnail_width"), item.get("thumbnail_height")),
+        ),
+        "width": _positive_int(item.get("width")),
+        "height": _positive_int(item.get("height")),
+        "duration": _as_number(item.get("duration")),
+        "metadata_coverage": round(meta_cov, 4),
+    }
+    return score, details
+
+
+def _format_evidence_duration(seconds: Any) -> Optional[str]:
+    value = _as_number(seconds)
+    if value is None:
+        return None
+    total = int(round(value))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def explain_open_result(item: dict, query: Any) -> dict:
+    """Return ranking evidence plus a human-readable reason for one result."""
+    token_sets = _query_token_sets(query)
+    _score, details = _score_open_entry(item, token_sets)
+    license_text = str(item.get("license") or "").strip() or "unknown — check the source page"
+    if len(license_text) > 60:
+        license_text = license_text[:59].rstrip() + "…"
+    tier = details["license_tier"]
+    if tier == "open":
+        reason_part = f"open licence ({license_text})"
+    elif tier == "conditional":
+        reason_part = f"licence needs review ({license_text})"
+    else:
+        reason_part = "licence unknown (verify on source page)"
+    parts = [reason_part]
+    if details.get("width") and details.get("height"):
+        parts.append(f"{details['width']}x{details['height']}")
+    duration = _format_evidence_duration(details.get("duration"))
+    if duration:
+        parts.append(duration)
+    parts.append(f"relevance {details['relevance']:.2f}")
+    parts.append(f"quality {details['quality_score']:.2f}")
+    source_name = str(item.get("source") or "").strip().lower()
+    if source_name:
+        parts.append(source_name)
+    details["reason"] = "; ".join(parts)
+    return details
+
+
 def rank_open_results(
     results: list[dict],
     query: Any,
     *,
     min_coverage: float = 0.0,
+    min_proximity: float = 0.0,
     limit: Optional[int] = None,
 ) -> list[dict]:
-    """Rank open-source results by source reliability and title/metadata relevance.
+    """Rank open-source results by licence evidence, quality, source and relevance.
 
     ``query`` may be one string or a list/pipe-separated set of alias or
     translation variants; each result takes its best score across variants.
     ``min_coverage`` optionally drops items whose title contains less than that
-    fraction of a variant's significant tokens (0 keeps everything). Items are
-    returned as the same dicts, unmutated, with stable tie-breaking by input
-    order. No fields are added, so callers keep their output schema.
+    fraction of a variant's significant tokens (0 keeps everything).
+    ``min_proximity`` optionally drops full-coverage titles whose query tokens
+    are scattered far apart (partial titles are governed by ``min_coverage``).
+    Known open licences sort ahead of conditional/unrecognized ones; within a
+    tier, title relevance, proximity, source prior and resolution/duration
+    evidence decide. Items are returned as the same dicts, unmutated, with
+    stable tie-breaking by input order. No fields are added, so callers keep
+    their output schema.
     """
     token_sets = _query_token_sets(query)
-    scored: list[tuple[float, int, dict]] = []
+    scored: list[tuple[int, float, int, dict]] = []
     for position, item in enumerate(results or []):
         if not isinstance(item, dict):
             continue
-        relevance, coverage, _hits, _meta_cov = _best_match(
-            token_sets, item.get("title") or "", _result_metadata_text(item)
-        )
+        _score, details = _score_open_entry(item, token_sets)
+        coverage = details["coverage"]
         if min_coverage > 0 and coverage + 1e-9 < float(min_coverage):
             continue
-        prior = SOURCE_PRIOR.get(str(item.get("source") or "").strip().lower(), 0.0)
-        scored.append((relevance + prior, position, item))
-    scored.sort(key=lambda triple: (-triple[0], triple[1]))
-    ranked = [item for _score, _position, item in scored]
+        if (
+            min_proximity > 0
+            and coverage >= 1.0 - 1e-9
+            and details["proximity"] + 1e-9 < float(min_proximity)
+        ):
+            continue
+        tier_rank = LICENSE_TIER_RANK.get(details["license_tier"], 0)
+        scored.append((-tier_rank, -details["score"], position, item))
+    scored.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+    ranked = [item for _tier, _score, _position, item in scored]
     if limit is not None:
         ranked = ranked[: max(0, int(limit))]
     return ranked
@@ -290,32 +612,76 @@ def _canonical_url(value: Any) -> str:
     return urllib.parse.urlunsplit((parts.scheme.lower(), parts.netloc.lower(), path, parts.query, ""))
 
 
-def _result_key(item: dict) -> tuple:
+def _normalized_title(value: Any) -> str:
+    text = normalize_text(value)
+    return " ".join(re.findall(r"[^\W_]+", text, flags=re.UNICODE))
+
+
+_ARCHIVE_DETAILS_RE = re.compile(r"/details/([^/?#]+)", re.IGNORECASE)
+
+
+def _result_identifier(item: dict) -> Optional[str]:
+    identifier = item.get("identifier")
+    if identifier:
+        return str(identifier).strip()
+    page = str(item.get("page_url") or "")
+    if "archive.org" in page.lower():
+        match = _ARCHIVE_DETAILS_RE.search(page)
+        if match:
+            return urllib.parse.unquote(match.group(1)).strip()
+    return None
+
+
+def _result_keys(item: dict) -> list[tuple]:
+    """Return all identity keys for dedupe: media/identifier/URL/title."""
+    keys: list[tuple] = []
+    source = str(item.get("source") or "").strip().lower()
+    kind = str(item.get("kind") or "").strip().lower()
     media = _canonical_url(item.get("media_url")) if item.get("media_url") else ""
-    if media:
-        return ("media", media)
     page = _canonical_url(item.get("page_url")) if item.get("page_url") else ""
-    if page:
-        return ("page", page)
-    title = " ".join(tokenize(item.get("title") or ""))
-    return ("title", str(item.get("source") or ""), str(item.get("kind") or ""), title)
+    identifier = _result_identifier(item)
+    if media:
+        keys.append(("media", media))
+    if identifier:
+        keys.append(("identifier", source, identifier))
+    # A landing page shared by distinct media URLs (for example an Openverse
+    # gallery) must not collapse those distinct images; use page only without media.
+    if page and not media:
+        keys.append(("page", page))
+    title = _normalized_title(item.get("title"))
+    if title and source not in STOCK_SOURCES:
+        keys.append(("title", source, kind, title))
+    if not keys:
+        keys.append(("raw", source, kind, _normalized_title(item.get("title"))))
+    return keys
+
+
+def _result_key(item: dict) -> tuple:
+    """Primary identity key (kept for callers/tests that inspect it)."""
+    keys = _result_keys(item)
+    for wanted in ("media", "identifier", "page", "title", "raw"):
+        for key in keys:
+            if key and key[0] == wanted:
+                return key
+    return keys[0]
 
 
 def dedupe_results(results: list[dict]) -> list[dict]:
     """Drop duplicate merged hits, keeping the first occurrence.
 
-    Identity prefers the media URL, then the page URL, then source+kind+title.
-    Input dicts are returned unchanged.
+    Duplicate checks cover canonical media URL, Archive/archive-style
+    identifier, canonical page URL (when there is no media URL) and normalized
+    title within the same source+kind. Input dicts are returned unchanged.
     """
     seen: set[tuple] = set()
     unique: list[dict] = []
     for item in results or []:
         if not isinstance(item, dict):
             continue
-        key = _result_key(item)
-        if key in seen:
+        keys = _result_keys(item)
+        if any(key in seen for key in keys):
             continue
-        seen.add(key)
+        seen.update(keys)
         unique.append(item)
     return unique
 
@@ -376,21 +742,29 @@ def _http_error_detail(exc: urllib.error.HTTPError) -> str:
     return detail
 
 
-def get_json(url: str, timeout: int = 20, retries: int = 1, max_sleep: float = MAX_RETRY_WAIT) -> dict:
+def get_json(
+    url: str,
+    timeout: int = 20,
+    retries: int = 1,
+    max_sleep: float = MAX_RETRY_WAIT,
+    headers: Optional[dict] = None,
+) -> dict:
     """GET a JSON document with a polite User-Agent and bounded retry.
 
     Retries 429/5xx and transient network errors. A numeric or HTTP-date
     ``Retry-After`` is honoured when the wait is at most ``max_sleep``; a longer
     server-requested wait stops immediately and is reported in the error instead
-    of sleeping or working around the limit.
+    of sleeping or working around the limit. Extra ``headers`` (for example an
+    optional stock API key) are merged over the default request headers and
+    never logged.
     """
     last_error = "request failed"
     attempts = max(0, int(retries)) + 1
     for attempt in range(attempts):
-        request = urllib.request.Request(
-            url,
-            headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
-        )
+        request_headers = {"User-Agent": _effective_user_agent(), "Accept": "application/json"}
+        if headers:
+            request_headers.update({str(key): str(value) for key, value in headers.items() if value})
+        request = urllib.request.Request(url, headers=request_headers)
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 raw = response.read()
@@ -448,7 +822,7 @@ def clean_text(value, limit: Optional[int] = None) -> Optional[str]:
 
 
 def result(**fields) -> dict:
-    """Build a normalized result with stable keys."""
+    """Build a normalized result with stable keys and licence/quality evidence."""
     item = {
         "source": None,
         "kind": None,
@@ -461,8 +835,30 @@ def result(**fields) -> dict:
         "license_url": None,
         "provider": None,
         "date": None,
+        "identifier": None,
+        "width": None,
+        "height": None,
+        "duration": None,
+        "size_bytes": None,
+        "license_tier": None,
+        "license_spdx": None,
     }
     item.update(fields)
+    if item.get("width") is not None:
+        item["width"] = _positive_int(item.get("width"))
+    if item.get("height") is not None:
+        item["height"] = _positive_int(item.get("height"))
+    if item.get("duration") is not None:
+        item["duration"] = _as_number(item.get("duration"))
+    if item.get("size_bytes") is not None:
+        item["size_bytes"] = _positive_int(item.get("size_bytes"))
+    profile = license_profile(item.get("license"), item.get("license_url"), item.get("source"))
+    if not item.get("license_tier"):
+        item["license_tier"] = profile["tier"]
+    else:
+        item["license_tier"] = str(item["license_tier"]).strip().lower()
+    if not item.get("license_spdx"):
+        item["license_spdx"] = profile.get("spdx")
     return item
 
 
@@ -518,19 +914,28 @@ def _wikimedia(kind: str, query: str, limit: int, timeout: int, retries: int = 1
     url = "https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(params)
 
     payload: dict = {}
-    attempts = 3 if retries > 0 else 1
+    attempts = MAX_WIKIMEDIA_BUSY_ATTEMPTS if retries > 0 else 1
+    last_code = "cirrussearch-too-busy-error"
     for attempt in range(attempts):
         payload = get_json(url, timeout=timeout, retries=retries)
         error = payload.get("error") or {}
         if not error:
             break
-        code = str(error.get("code", ""))
+        code = str(error.get("code", "")) or "unknown"
+        last_code = code
         if ("busy" in code or "rate" in code or code == "maxlag") and attempt < attempts - 1:
-            time.sleep(1.5 * (attempt + 1))
+            delay = min(MAX_RETRY_WAIT, 1.5 * (2 ** attempt))
+            time.sleep(delay)
             continue
-        raise RuntimeError(f"Wikimedia API error: {code or 'unknown'}")
-    else:
-        raise RuntimeError("Wikimedia search stayed busy after repeated attempts")
+        if "busy" in code or "rate" in code or code == "maxlag":
+            continue
+        raise RuntimeError(f"Wikimedia API error: {code}")
+    error = payload.get("error") or {}
+    if error:
+        code = str(error.get("code", "")) or last_code
+        raise RuntimeError(
+            f"Wikimedia API error: {code} (search stayed busy after {attempts} attempts)"
+        )
 
     pages = (payload.get("query") or {}).get("pages") or []
     if isinstance(pages, dict):  # formatversion=1 fallback
@@ -555,6 +960,9 @@ def _wikimedia(kind: str, query: str, limit: int, timeout: int, retries: int = 1
             or clean_text((meta.get("UsageTerms") or {}).get("value"), 120)
             or "unknown — check the file page"
         )
+        duration = info.get("duration")
+        if duration is None:
+            duration = (meta.get("Duration") or {}).get("value")
         items.append(
             result(
                 source="wikimedia",
@@ -568,6 +976,10 @@ def _wikimedia(kind: str, query: str, limit: int, timeout: int, retries: int = 1
                 license_url=clean_text((meta.get("LicenseUrl") or {}).get("value")),
                 provider="Wikimedia Commons",
                 date=clean_text((meta.get("DateTimeOriginal") or {}).get("value"), 60),
+                width=info.get("width"),
+                height=info.get("height"),
+                duration=duration,
+                size_bytes=info.get("size"),
             )
         )
     return items
@@ -638,6 +1050,9 @@ def search_openverse(
                 license=_openverse_licence(row),
                 license_url=row.get("license_url"),
                 provider=clean_text(row.get("source") or row.get("provider")),
+                width=row.get("width"),
+                height=row.get("height"),
+                size_bytes=row.get("filesize"),
             )
         )
     return items
@@ -734,6 +1149,105 @@ def _archive_fetch(search_query: str, media: str, limit: int, timeout: int, retr
     return ((payload.get("response") or {}).get("docs")) or []
 
 
+def _archive_video_choice(meta: dict) -> tuple[str, dict, list[dict]]:
+    """Pick an Archive video derivative; returns (name, chosen entry, all video files)."""
+    files = meta.get("files") or []
+    candidates: list[tuple[int, str, dict]] = []
+    for item in files:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "")
+        lower = name.lower()
+        fmt = str(item.get("format") or "").lower()
+        if not lower.endswith((".mp4", ".webm", ".ogv", ".mov")):
+            continue
+        score = 5
+        if lower.endswith(".mp4"):
+            if "512kb" in fmt or "512kb" in lower:
+                score = 0
+            elif "mpeg4" in fmt:
+                score = 1
+            elif "h.264" in fmt or "h264" in fmt or "avc" in fmt:
+                score = 2
+            else:
+                score = 3
+        elif lower.endswith(".webm"):
+            score = 4
+        candidates.append((score, name, item))
+    if not candidates:
+        raise RuntimeError("Internet Archive item has no downloadable video derivative")
+    candidates.sort(key=lambda triple: (triple[0], len(triple[1])))
+    return candidates[0][1], candidates[0][2], [entry for _score, _name, entry in candidates]
+
+
+def _archive_video_evidence(chosen: dict, files: list[dict]) -> dict:
+    width = _positive_int(chosen.get("width"))
+    height = _positive_int(chosen.get("height"))
+    duration = _as_number(chosen.get("length")) or _as_number(chosen.get("duration"))
+    size = _positive_int(chosen.get("size"))
+    for item in files:
+        if width is None:
+            width = _positive_int(item.get("width"))
+        if height is None:
+            height = _positive_int(item.get("height"))
+        if duration is None:
+            duration = _as_number(item.get("length")) or _as_number(item.get("duration"))
+        if width is not None and height is not None and duration is not None:
+            break
+    return {
+        "width": width,
+        "height": height,
+        "duration": round(duration, 3) if duration is not None else None,
+        "size_bytes": size,
+    }
+
+
+def _enrich_archive_items(items: list[dict], timeout: int) -> list[dict]:
+    targets = [
+        item
+        for item in items
+        if item.get("kind") == "video" and item.get("identifier") and not item.get("media_url")
+    ]
+    if not targets:
+        return items
+
+    def enrich(item: dict) -> None:
+        identifier = str(item["identifier"])
+        try:
+            meta = get_json(
+                "https://archive.org/metadata/" + urllib.parse.quote(identifier, safe=""),
+                timeout=timeout,
+                retries=0,
+            )
+        except Exception as exc:  # noqa: BLE001 - metadata enrichment is best-effort
+            item["media_error"] = f"archive metadata unavailable: {str(exc)[:120]}"
+            return
+        try:
+            name, chosen, files = _archive_video_choice(meta)
+        except Exception as exc:  # noqa: BLE001
+            item["auto_downloadable"] = False
+            item["media_error"] = str(exc)[:160]
+            return
+        item["media_url"] = (
+            "https://archive.org/download/"
+            + urllib.parse.quote(identifier, safe="")
+            + "/"
+            + urllib.parse.quote(name, safe="/")
+        )
+        for key, value in _archive_video_evidence(chosen, files).items():
+            if value is not None and item.get(key) is None:
+                item[key] = value
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+        futures = [pool.submit(enrich, item) for item in targets]
+        for future in futures:
+            try:
+                future.result()
+            except Exception:  # noqa: BLE001
+                continue
+    return items
+
+
 def _archive(media: str, query: str, limit: int, timeout: int, retries: int = 1) -> list[dict]:
     docs: list[dict] = []
     for search_query in [_archive_query(query, media)] + _archive_fallbacks(query, media):
@@ -766,9 +1280,14 @@ def _archive(media: str, query: str, limit: int, timeout: int, retries: int = 1)
                 license_url=licence_url,
                 provider="Internet Archive",
                 date=clean_text(doc.get("date"), 20),
+                identifier=identifier,
+                width=doc.get("width"),
+                height=doc.get("height"),
+                duration=doc.get("duration") or doc.get("length"),
+                size_bytes=doc.get("item_size") or doc.get("size"),
             )
         )
-    return items
+    return _enrich_archive_items(items, timeout=timeout)
 
 
 def search_archive(query: str, kind: str, limit: int, timeout: int, retries: int = 1) -> list[dict]:
@@ -881,6 +1400,339 @@ def search_nasa(query: str, kind: str, limit: int, timeout: int, retries: int = 
 
 
 # --------------------------------------------------------------------------
+# Optional stock/creator lane (official APIs, optional env keys)
+# --------------------------------------------------------------------------
+
+def stock_api_key(provider: str, env: Optional[dict] = None) -> Optional[str]:
+    """Return the configured API key for a stock provider, or None."""
+    meta = STOCK_PROVIDERS.get(str(provider or "").strip().lower())
+    if not meta:
+        return None
+    environ = os.environ if env is None else env
+    for name in meta["env"]:
+        value = str(environ.get(name) or "").strip()
+        if value:
+            return value
+    return None
+
+
+def stock_configured(provider: str, env: Optional[dict] = None) -> bool:
+    return bool(stock_api_key(provider, env))
+
+
+def configured_stock_sources(env: Optional[dict] = None) -> list[str]:
+    return [provider for provider in STOCK_SOURCES if stock_configured(provider, env)]
+
+
+def _stock_missing_message(provider: str) -> str:
+    meta = STOCK_PROVIDERS.get(provider) or {"label": provider, "env": ()}
+    env_names = " or ".join(meta.get("env") or ())
+    return (
+        f"{meta.get('label', provider)} API key not configured: set {env_names} to enable the optional "
+        f"{provider} stock source (keyless automated coverage is lanes 2 and 4; see the stock prompt)"
+    )
+
+
+def _stock_page_slug(row: dict, kind: str, prefix: str) -> str:
+    links = row.get("links") if isinstance(row.get("links"), dict) else {}
+    page = str(row.get("url") or row.get("pageURL") or links.get("html") or "")
+    path = urllib.parse.urlsplit(page).path.strip("/")
+    slug = path.rsplit("/", 1)[-1] if path else ""
+    slug = re.sub(r"-\d+$", "", slug).replace("-", " ").strip()
+    if re.fullmatch(r"\d+", slug):
+        slug = ""
+    identifier = row.get("id") or "item"
+    return slug or f"{prefix} {kind} {identifier}"
+
+
+def _stock_search_urls(provider: str, query: str) -> Optional[dict]:
+    text = str(query or "").strip()
+    if not text:
+        return None
+    quoted = urllib.parse.quote(text)
+    slug = urllib.parse.quote(text.lower().replace(" ", "-"))
+    if provider == "pexels":
+        return {
+            "video": f"https://www.pexels.com/search/videos/{quoted}/",
+            "image": f"https://www.pexels.com/search/{quoted}/",
+        }
+    if provider == "pixabay":
+        return {
+            "video": f"https://pixabay.com/videos/search/{quoted}/",
+            "image": f"https://pixabay.com/images/search/{quoted}/",
+        }
+    if provider == "unsplash":
+        return {"image": f"https://unsplash.com/s/photos/{slug}"}
+    return None
+
+
+def stock_guidance(query: Any = None, env: Optional[dict] = None) -> dict:
+    """Describe the optional stock lane and give an actionable search prompt.
+
+    ``scout.render_markdown`` and ``sa.py find`` embed this block so keyless
+    callers see that automated coverage is lanes 2/4 and agents get a concrete
+    stock-search prompt with citation and licence caveats.
+    """
+    environ = os.environ if env is None else env
+    configured = configured_stock_sources(environ)
+    unconfigured = [provider for provider in STOCK_SOURCES if provider not in configured]
+    providers: dict = {}
+    for provider, meta in STOCK_PROVIDERS.items():
+        entry = {
+            "configured": provider in configured,
+            "env": list(meta["env"]),
+            "kinds": list(meta["kinds"]),
+            "license": meta["license"],
+            "license_url": meta["license_url"],
+            "home": meta["home"],
+        }
+        urls = _stock_search_urls(provider, str(query or ""))
+        if urls:
+            entry["search_urls"] = urls
+        providers[provider] = entry
+    query_text = str(query or "your subject").strip() or "your subject"
+    links: list[str] = []
+    for label, url in (
+        ("Pexels", f"https://www.pexels.com/search/videos/{urllib.parse.quote(query_text)}/"),
+        ("Pixabay", f"https://pixabay.com/videos/search/{urllib.parse.quote(query_text)}/"),
+        ("Unsplash", f"https://unsplash.com/s/photos/{urllib.parse.quote(query_text.lower().replace(' ', '-'))}"),
+        ("Mixkit", "https://mixkit.co/free-stock-video/"),
+        ("Coverr", "https://coverr.co/"),
+    ):
+        links.append(f"{label}: {url}")
+    prompt = (
+        f'Find stock/creator b-roll for "{query_text}" in visual terms: subject + setting + shot type + light/mood. '
+        "Automated keyless coverage is lanes 2 and 4; this is a lane 3 stock lead. "
+        f"Suggested site searches — {'; '.join(links)}. "
+        "Optional API-backed CLI sources: Pexels and Pixabay (video + images) when PEXELS_API_KEY / PIXABAY_API_KEY are set, "
+        "and Unsplash (images only) when UNSPLASH_ACCESS_KEY is set. Mixkit and Coverr have no public search API: search their sites directly. "
+        "For every chosen clip, cite the item page URL, creator/photographer, licence name and licence URL "
+        "(Pexels License, Pixabay Content License, Mixkit License, Coverr License, Unsplash License), and note restrictions "
+        "(attribution, no resale, identifiable people/brands). Verify the licence on the item page before use and record the signal "
+        "in sources.json; Source Anything records signals, not clearance."
+    )
+    note = (
+        "Automated keyless coverage is lanes 2 and 4: open/archive sources (Wikimedia Commons, Openverse, Internet Archive, NASA) "
+        "and platform/community search (YouTube via sa.py find). Lane 3 stock libraries are optional: Pexels, Pixabay and Unsplash "
+        "run only when their free API keys are set; Mixkit and Coverr remain agent/site-search leads. "
+        "No keys, auth or rate limits are bypassed."
+    )
+    return {
+        "configured": configured,
+        "unconfigured": unconfigured,
+        "providers": providers,
+        "keyless_automated_lanes": ["lane 2: open & archive", "lane 4: platforms & community"],
+        "note": note,
+        "prompt": prompt,
+    }
+
+
+def search_pexels(query: str, kind: str, limit: int, timeout: int, retries: int = 1) -> list[dict]:
+    key = stock_api_key("pexels")
+    if not key:
+        raise RuntimeError(_stock_missing_message("pexels"))
+    meta = STOCK_PROVIDERS["pexels"]
+    headers = {"Authorization": key}
+    kinds = ["video", "image"] if kind == "all" else [kind]
+    groups: list[list[dict]] = []
+    for one_kind in kinds:
+        items: list[dict] = []
+        if one_kind == "video":
+            params = {"query": query, "per_page": str(max(1, min(80, int(limit)))), "page": "1"}
+            url = "https://api.pexels.com/videos/search?" + urllib.parse.urlencode(params)
+            payload = get_json(url, timeout=timeout, retries=retries, headers=headers)
+            for row in (payload.get("videos") or [])[:limit]:
+                if not isinstance(row, dict):
+                    continue
+                files = [
+                    item
+                    for item in (row.get("video_files") or [])
+                    if isinstance(item, dict) and item.get("link")
+                ]
+                mp4s = [
+                    item
+                    for item in files
+                    if str(item.get("file_type") or "").lower() == "video/mp4"
+                    or str(item.get("link") or "").lower().split("?")[0].endswith(".mp4")
+                ]
+                candidates = mp4s or files
+                candidates.sort(
+                    key=lambda item: (
+                        _as_number(item.get("height")) or 0.0,
+                        _as_number(item.get("width")) or 0.0,
+                        _as_number(item.get("size")) or 0.0,
+                    ),
+                    reverse=True,
+                )
+                chosen = candidates[0] if candidates else {}
+                user = row.get("user") if isinstance(row.get("user"), dict) else {}
+                items.append(
+                    result(
+                        source="pexels",
+                        kind="video",
+                        title=clean_text(row.get("alt")) or clean_text(_stock_page_slug(row, "video", "Pexels")),
+                        page_url=row.get("url"),
+                        media_url=chosen.get("link"),
+                        thumbnail_url=row.get("image"),
+                        author=clean_text(user.get("name"), 160),
+                        license=meta["license"],
+                        license_url=meta["license_url"],
+                        provider=meta["label"],
+                        width=chosen.get("width") or row.get("width"),
+                        height=chosen.get("height") or row.get("height"),
+                        duration=row.get("duration"),
+                        size_bytes=chosen.get("size"),
+                        license_tier="open",
+                    )
+                )
+        else:
+            params = {"query": query, "per_page": str(max(1, min(80, int(limit)))), "page": "1"}
+            url = "https://api.pexels.com/v1/search?" + urllib.parse.urlencode(params)
+            payload = get_json(url, timeout=timeout, retries=retries, headers=headers)
+            for row in (payload.get("photos") or [])[:limit]:
+                if not isinstance(row, dict):
+                    continue
+                src = row.get("src") if isinstance(row.get("src"), dict) else {}
+                items.append(
+                    result(
+                        source="pexels",
+                        kind="image",
+                        title=clean_text(row.get("alt")) or clean_text(_stock_page_slug(row, "image", "Pexels")),
+                        page_url=row.get("url"),
+                        media_url=src.get("original") or src.get("large2x") or src.get("large"),
+                        thumbnail_url=src.get("medium") or src.get("small"),
+                        author=clean_text(row.get("photographer"), 160),
+                        license=meta["license"],
+                        license_url=meta["license_url"],
+                        provider=meta["label"],
+                        width=row.get("width"),
+                        height=row.get("height"),
+                        license_tier="open",
+                    )
+                )
+        groups.append(items)
+    if len(groups) == 1:
+        return groups[0][:limit]
+    return interleave(groups, limit)
+
+
+def search_pixabay(query: str, kind: str, limit: int, timeout: int, retries: int = 1) -> list[dict]:
+    key = stock_api_key("pixabay")
+    if not key:
+        raise RuntimeError(_stock_missing_message("pixabay"))
+    meta = STOCK_PROVIDERS["pixabay"]
+    kinds = ["video", "image"] if kind == "all" else [kind]
+    groups: list[list[dict]] = []
+    per_page = str(max(3, min(50, int(limit))))
+    for one_kind in kinds:
+        items: list[dict] = []
+        if one_kind == "video":
+            params = {"key": key, "q": query, "per_page": per_page, "page": "1", "safesearch": "true"}
+            url = "https://pixabay.com/api/videos/?" + urllib.parse.urlencode(params)
+            payload = get_json(url, timeout=timeout, retries=retries)
+            for row in (payload.get("hits") or [])[:limit]:
+                if not isinstance(row, dict):
+                    continue
+                videos = row.get("videos") if isinstance(row.get("videos"), dict) else {}
+                chosen: dict = {}
+                for size_name in ("large", "medium", "small", "tiny"):
+                    candidate = videos.get(size_name)
+                    if isinstance(candidate, dict) and candidate.get("url"):
+                        chosen = candidate
+                        break
+                items.append(
+                    result(
+                        source="pixabay",
+                        kind="video",
+                        title=clean_text(row.get("tags"), 160) or f"Pixabay video {row.get('id') or 'item'}",
+                        page_url=row.get("pageURL"),
+                        media_url=chosen.get("url"),
+                        thumbnail_url=None,
+                        author=clean_text(row.get("user"), 160),
+                        license=meta["license"],
+                        license_url=meta["license_url"],
+                        provider=meta["label"],
+                        width=chosen.get("width"),
+                        height=chosen.get("height"),
+                        duration=row.get("duration"),
+                        size_bytes=chosen.get("size"),
+                        license_tier="open",
+                    )
+                )
+        else:
+            params = {"key": key, "q": query, "per_page": per_page, "page": "1", "safesearch": "true"}
+            url = "https://pixabay.com/api/?" + urllib.parse.urlencode(params)
+            payload = get_json(url, timeout=timeout, retries=retries)
+            for row in (payload.get("hits") or [])[:limit]:
+                if not isinstance(row, dict):
+                    continue
+                items.append(
+                    result(
+                        source="pixabay",
+                        kind="image",
+                        title=clean_text(row.get("tags"), 160) or f"Pixabay image {row.get('id') or 'item'}",
+                        page_url=row.get("pageURL"),
+                        media_url=row.get("largeImageURL") or row.get("webformatURL"),
+                        thumbnail_url=row.get("previewURL") or row.get("webformatURL"),
+                        author=clean_text(row.get("user"), 160),
+                        license=meta["license"],
+                        license_url=meta["license_url"],
+                        provider=meta["label"],
+                        width=row.get("imageWidth"),
+                        height=row.get("imageHeight"),
+                        license_tier="open",
+                    )
+                )
+        groups.append(items)
+    if len(groups) == 1:
+        return groups[0][:limit]
+    return interleave(groups, limit)
+
+
+def search_unsplash(query: str, kind: str, limit: int, timeout: int, retries: int = 1) -> list[dict]:
+    if kind == "video":
+        return []  # Unsplash has no video endpoint
+    key = stock_api_key("unsplash")
+    if not key:
+        raise RuntimeError(_stock_missing_message("unsplash"))
+    meta = STOCK_PROVIDERS["unsplash"]
+    params = {"query": query, "per_page": str(max(1, min(30, int(limit)))), "page": "1"}
+    url = "https://api.unsplash.com/search/photos?" + urllib.parse.urlencode(params)
+    payload = get_json(
+        url,
+        timeout=timeout,
+        retries=retries,
+        headers={"Authorization": f"Client-ID {key}", "Accept-Version": "v1"},
+    )
+    items: list[dict] = []
+    for row in (payload.get("results") or [])[:limit]:
+        if not isinstance(row, dict):
+            continue
+        urls = row.get("urls") if isinstance(row.get("urls"), dict) else {}
+        links = row.get("links") if isinstance(row.get("links"), dict) else {}
+        user = row.get("user") if isinstance(row.get("user"), dict) else {}
+        items.append(
+            result(
+                source="unsplash",
+                kind="image",
+                title=clean_text(row.get("alt_description") or row.get("description"), 180)
+                or f"Unsplash photo {row.get('id') or 'item'}",
+                page_url=links.get("html"),
+                media_url=urls.get("raw") or urls.get("full") or urls.get("regular"),
+                thumbnail_url=urls.get("small") or urls.get("thumb"),
+                author=clean_text(user.get("name"), 160),
+                license=meta["license"],
+                license_url=meta["license_url"],
+                provider=meta["label"],
+                width=row.get("width"),
+                height=row.get("height"),
+                license_tier="open",
+            )
+        )
+    return items
+
+
+# --------------------------------------------------------------------------
 # Optional multilingual expansion (explicit opt-in, Wikipedia langlinks)
 # --------------------------------------------------------------------------
 
@@ -954,6 +1806,9 @@ RUNNERS = {
     "openverse": search_openverse,
     "archive": search_archive,
     "nasa": search_nasa,
+    "pexels": search_pexels,
+    "pixabay": search_pixabay,
+    "unsplash": search_unsplash,
 }
 
 
@@ -1004,12 +1859,21 @@ def scout(
             if expanded:
                 queries = plan_queries(queries, expanded)
 
-    tasks: list[tuple[str, str]] = []
+    normalized_sources: list[str] = []
     for source in sources:
+        if str(source).strip().lower() == "stock":
+            targets = configured_stock_sources() or list(STOCK_SOURCES)
+            normalized_sources.extend(targets)
+        else:
+            normalized_sources.append(source)
+    tasks: list[tuple[str, str]] = []
+    for source in normalized_sources:
         kinds = ["video", "image"] if kind == "all" else [kind]
         for one_kind in kinds:
             if source == "openverse" and one_kind == "video":
                 continue  # Openverse has no video endpoint
+            if source == "unsplash" and one_kind == "video":
+                continue  # Unsplash is images only
             tasks.append((source, one_kind))
 
     futures_by_task: dict[tuple[str, str], list[Any]] = {}
@@ -1029,7 +1893,7 @@ def scout(
             futures_by_task[(source, one_kind)] = variants
 
     results: list[dict] = []
-    for source in sources:
+    for source in normalized_sources:
         if kind == "all":
             groups: list[list[dict]] = []
             has_task = False
@@ -1067,7 +1931,24 @@ def scout(
                 ranked = rank_open_results(dedupe_results(merged), queries)
                 results.extend(ranked[:limit])
 
-    return {"query": queries[0], "queries": queries, "kind": kind, "results": results, "errors": errors}
+    return {
+        "query": queries[0],
+        "queries": queries,
+        "kind": kind,
+        "results": results,
+        "errors": errors,
+        "stock": stock_guidance(queries[0]),
+    }
+
+
+def _format_resolution(item: dict) -> Optional[str]:
+    width = _positive_int(item.get("width"))
+    height = _positive_int(item.get("height"))
+    if width and height:
+        return f"{width}x{height}"
+    if height:
+        return f"{height}p"
+    return None
 
 
 def render_markdown(payload: dict) -> str:
@@ -1085,8 +1966,11 @@ def render_markdown(payload: dict) -> str:
         "openverse": "Openverse",
         "archive": "Internet Archive",
         "nasa": "NASA Image and Video Library",
+        "pexels": "Pexels (stock, optional key)",
+        "pixabay": "Pixabay (stock, optional key)",
+        "unsplash": "Unsplash (stock, optional key)",
     }
-    for source in SOURCES:
+    for source in ALL_SOURCES:
         group = [item for item in results if item["source"] == source]
         if not group:
             continue
@@ -1094,6 +1978,15 @@ def render_markdown(payload: dict) -> str:
         for number, item in enumerate(group, 1):
             title = (item.get("title") or "Untitled").replace("\n", " ")
             meta = [item.get("kind") or "media", item.get("license") or "unknown"]
+            tier = item.get("license_tier")
+            if tier:
+                meta.append(f"{tier} tier")
+            resolution = _format_resolution(item)
+            if resolution:
+                meta.append(resolution)
+            duration = _format_evidence_duration(item.get("duration"))
+            if duration:
+                meta.append(duration)
             if item.get("author"):
                 meta.append(item["author"])
             lines.append(f"{number}. **{title}** — {' · '.join(meta)}")
@@ -1114,6 +2007,14 @@ def render_markdown(payload: dict) -> str:
             lines.append(f"- **{label}**: {error['message']}")
         lines.append("")
 
+    stock = payload.get("stock")
+    if isinstance(stock, dict) and stock.get("prompt"):
+        lines.append("### Stock lane (lane 3)")
+        lines.append(stock.get("note") or "")
+        lines.append("")
+        lines.append(f"Prompt: {stock['prompt']}")
+        lines.append("")
+
     lines.append("Open each candidate page and confirm the licence before use. Results are candidates, not clearances.")
     return "\n".join(lines)
 
@@ -1124,14 +2025,20 @@ def parse_sources(value: str) -> list[str]:
         return list(SOURCES)
     chosen: list[str] = []
     for raw in requested:
+        if raw == "stock":
+            targets = configured_stock_sources() or list(STOCK_SOURCES)
+            for name in targets:
+                if name not in chosen:
+                    chosen.append(name)
+            continue
         name = ALIASES.get(raw, raw)
-        if name not in SOURCES:
+        if name not in ALL_SOURCES:
             raise argparse.ArgumentTypeError(
-                f"unknown source '{raw}' (choose from: {', '.join(SOURCES)}, all)"
+                f"unknown source '{raw}' (choose from: {', '.join(ALL_SOURCES)}, stock, all)"
             )
         if name not in chosen:
             chosen.append(name)
-    return [source for source in SOURCES if source in chosen]
+    return [source for source in ALL_SOURCES if source in chosen]
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -1142,7 +2049,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             pass
     parser = argparse.ArgumentParser(
         prog="scout.py",
-        description="Search open media sources without API keys (Wikimedia Commons, Openverse, Internet Archive, NASA).",
+        description=(
+            "Search open media sources without API keys (Wikimedia Commons, Openverse, Internet Archive, NASA), "
+            "plus optional key-gated stock sources (Pexels, Pixabay, Unsplash via --source stock or names)."
+        ),
     )
     parser.add_argument(
         "query",
@@ -1189,7 +2099,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         type=parse_sources,
         default=list(SOURCES),
         metavar="LIST",
-        help="comma-separated: wikimedia, openverse, archive, nasa, or all (default: all). Openverse is images only.",
+        help=(
+            "comma-separated: wikimedia, openverse, archive, nasa, stock, pexels, pixabay, unsplash, or all "
+            "(default: all keyless). Openverse/Unsplash are images only; stock APIs need optional keys."
+        ),
     )
     parser.add_argument("--limit", type=int, default=6, help="max results per source, 1-25 (default: 6)")
     parser.add_argument("--timeout", type=int, default=20, help="per-request timeout in seconds (default: 20)")

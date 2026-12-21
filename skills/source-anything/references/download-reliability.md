@@ -107,15 +107,26 @@ Before each request, `sa.py` looks for a non-empty `.part` matching that determi
 - **HTTP 416 Range Not Satisfiable:** if `Content-Range: bytes */TOTAL` matches the `.part` size exactly, the partial is already complete: its first bytes are validated, the size cap is checked, and it is moved into place without refetching the body. Any other 416 (stale, larger, smaller or unknown total) discards the partial and restarts once without a Range header.
 - A corrupt or zero-byte `.part` is discarded and the download restarts fresh. A `.part` left by a killed process or earlier interrupted run is picked up the same way.
 
-### Bounded retries with backoff
+### Policy-compliant User-Agent and Wikimedia reliability
 
-Transient failures are retried up to **3 times** (4 attempts total) with exponential backoff `0.5s, 1s, 2s`, capped at 8s between waits (`DIRECT_RETRIES`, `DIRECT_BACKOFF`, `DIRECT_MAX_BACKOFF`; library callers can pass `retries=` / `backoff=` to `download_direct`, and `backoff=0` disables sleeping in tests). Transient means:
+Direct media requests use a descriptive, policy-compliant User-Agent, never a spoofed browser string: `source-anything/<version> (media sourcing CLI; +https://github.com/spaxe-dev/source-anything)`. Set `SOURCE_ANYTHING_CONTACT="you@example.org"` to include a contact (recommended for Wikimedia or heavier archive use), or override completely with `SOURCE_ANYTHING_WEB_UA` (media requests) / `SOURCE_ANYTHING_UA` (generic requests). The agent still stops at real rate limits: no identity rotation, cookie tricks, stealth or browser impersonation.
+
+### Bounded retries with backoff and Retry-After
+
+Transient failures are retried up to **3 times** (4 attempts total) with exponential backoff `0.5s, 1s, 2s`, capped at 8s between waits (`DIRECT_RETRIES`, `DIRECT_BACKOFF`, `DIRECT_MAX_BACKOFF`; library callers can pass `retries=` / `backoff=` to `download_direct`, and `backoff=0` disables exponential backoff/jitter in tests). Transient means:
 
 - connection, DNS, timeout or socket errors before or during the body;
 - a response body that ends before its declared `Content-Length` or `Content-Range` total (the partial bytes written so far are kept for the retry, which resumes with Range if the server allows it);
 - HTTP `408`, `425`, `429` and `5xx` statuses.
 
-Non-retryable client errors (`404`, `410`, `400`, `401`, `403`, `406`, `451`, other `4xx`) fail immediately. When a direct URL is handled in auto mode, only `400`, `401`, `403`, `406` and `451` may fall back to yt-dlp (for hotlink-protected media); size and duration limit errors never fall back.
+Rate-limit handling:
+
+- HTTP `429`/retryable responses with a numeric or HTTP-date `Retry-After` honour that wait (bounded by `DIRECT_MAX_RETRY_AFTER = 30s`) plus small random jitter (up to 20% of the wait, capped at 1s) so retries do not stampede.
+- If the server asks for a wait longer than 30s, the download **stops immediately** without sleeping or retrying and raises a clean `DirectDownloadError` (`HTTP 429 … rate limited; Retry-After Ns — server asked to wait Ns, above the 30s retry cap; not retrying to respect rate limits…`). Partial files are removed.
+- `429` without `Retry-After` uses bounded exponential backoff with jitter. If retries are exhausted the error says the URL is still rate limited and suggests waiting rather than retrying aggressively.
+- Wikimedia direct media (`upload.wikimedia.org`) therefore no longer fails with a spoofed Chrome User-Agent; combine the descriptive UA with `SOURCE_ANYTHING_CONTACT` and wait between runs if Wikimedia throttles. The tool never works around a 429.
+
+Non-retryable client errors (`404`, `410`, `400`, `401`, `403`, `406`, `451`, other `4xx`) fail immediately. When a direct URL is handled in auto mode, only `400`, `401`, `403`, `406` and `451` may fall back to yt-dlp (for hotlink-protected media); size, duration and rate-limit limit errors never fall back.
 
 ### Cleanup on every failure
 

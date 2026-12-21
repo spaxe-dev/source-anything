@@ -8,6 +8,7 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import sys
 import unittest
 import urllib.error
@@ -702,6 +703,587 @@ class ScoutTests(unittest.TestCase):
             {"query": "a", "queries": ["a", "b"], "kind": "image", "results": [], "errors": []}
         )
         self.assertIn('## Source Anything scout — "a" | "b" (image)', text)
+
+
+class LicenceQualityRankingTests(unittest.TestCase):
+    def test_rank_prefers_known_open_licence_over_unknown_archive(self) -> None:
+        sf1906 = [
+            scout.result(
+                source="archive",
+                kind="video",
+                title="1906 San Francisco earthquake survivors reunite in San Diego 1978",
+                page_url="https://archive.org/details/reunion",
+                media_url="https://archive.org/download/reunion/reunion.mp4",
+                license="unknown — check the item page",
+                width=854,
+                height=480,
+                duration=78,
+            ),
+            scout.result(
+                source="wikimedia",
+                kind="video",
+                title="San Francisco Earthquake aftermath, 1906.ogv",
+                page_url="https://commons.wikimedia.org/wiki/File:Aftermath.ogv",
+                media_url="https://upload.wikimedia.org/aftermath.ogv",
+                license="Public Domain",
+                width=640,
+                height=480,
+                duration=75,
+            ),
+            scout.result(
+                source="wikimedia",
+                kind="video",
+                title="San Francisco earthquake and fire, April 18, 1906.webm",
+                page_url="https://commons.wikimedia.org/wiki/File:Fire.webm",
+                media_url="https://upload.wikimedia.org/fire.webm",
+                license="CC BY-SA 4.0",
+                width=1280,
+                height=720,
+                duration=120,
+            ),
+            scout.result(
+                source="archive",
+                kind="video",
+                title="San Francisco earthquake and fire, April 18, 1906",
+                page_url="https://archive.org/details/loc-film",
+                media_url="https://archive.org/download/loc-film/film_512kb.mp4",
+                license="Public domain. American film first published before 1926.",
+                license_url="https://creativecommons.org/publicdomain/mark/1.0/",
+                width=640,
+                height=480,
+                duration=600,
+            ),
+        ]
+        ranked = scout.rank_open_results(sf1906, "1906 San Francisco earthquake")
+        self.assertEqual(
+            [item["license_tier"] for item in ranked],
+            ["open", "open", "open", "unknown"],
+        )
+        self.assertEqual(ranked[-1]["page_url"], "https://archive.org/details/reunion")
+        # The unknown-licence Archive reupload must not win auto-selection.
+        self.assertEqual(ranked[0]["source"], "wikimedia")
+        self.assertEqual(scout._item_license_tier(sf1906[0]), "unknown")
+        self.assertEqual(scout._item_license_tier(sf1906[1]), "open")
+        self.assertEqual(sf1906[3]["license_spdx"], "PDM-1.0")
+
+    def test_rank_quality_prefers_higher_resolution_and_explains_reason(self) -> None:
+        low = scout.result(
+            source="wikimedia",
+            kind="video",
+            title="Apollo 11 lunar landing",
+            page_url="https://commons.example/low",
+            license="CC BY-SA 4.0",
+            width=640,
+            height=360,
+            duration=30,
+        )
+        high = scout.result(
+            source="wikimedia",
+            kind="video",
+            title="Apollo 11 lunar landing",
+            page_url="https://commons.example/high",
+            license="CC BY-SA 4.0",
+            width=1920,
+            height=1080,
+            duration=30,
+        )
+        archive_hd_unknown = scout.result(
+            source="archive",
+            kind="video",
+            title="Apollo 11 lunar landing",
+            page_url="https://archive.example/unknown",
+            license="unknown — check the item page",
+            width=1920,
+            height=1080,
+            duration=30,
+        )
+        ranked = scout.rank_open_results(
+            [low, archive_hd_unknown, high], "Apollo 11 lunar landing"
+        )
+        self.assertEqual(
+            [item["page_url"] for item in ranked],
+            ["https://commons.example/high", "https://commons.example/low", "https://archive.example/unknown"],
+        )
+        evidence = scout.explain_open_result(high, "Apollo 11 lunar landing")
+        self.assertEqual(evidence["license_tier"], "open")
+        self.assertEqual(evidence["width"], 1920)
+        self.assertEqual(evidence["height"], 1080)
+        self.assertGreater(evidence["quality_score"], 0.3)
+        self.assertIn("open licence", evidence["reason"])
+        self.assertIn("1920x1080", evidence["reason"])
+        self.assertIn("0:30", evidence["reason"])
+        unknown_evidence = scout.explain_open_result(archive_hd_unknown, "Apollo 11 lunar landing")
+        self.assertEqual(unknown_evidence["license_tier"], "unknown")
+        self.assertIn("licence unknown", unknown_evidence["reason"])
+        # Ranking still returns the same dicts, unmutated.
+        self.assertEqual(set(high), set(scout.result()))
+
+    def test_user_agent_is_descriptive_and_contact_overridable(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            ua = scout.current_user_agent()
+            self.assertIn("source-anything/0.3.0", ua)
+            self.assertIn("github.com/spaxe-dev/source-anything", ua)
+            self.assertNotIn("Mozilla", ua)
+            self.assertNotIn("Chrome", ua)
+        with mock.patch.dict(os.environ, {"SOURCE_ANYTHING_CONTACT": "ops@example.org"}, clear=True):
+            self.assertIn("ops@example.org", scout.current_user_agent())
+        with mock.patch.dict(os.environ, {"SOURCE_ANYTHING_UA": "custom/1.0 (ops@example.org)"}, clear=True):
+            self.assertEqual(scout.current_user_agent(), "custom/1.0 (ops@example.org)")
+
+    def test_license_profile_tiers(self) -> None:
+        self.assertEqual(scout.license_profile("CC BY-SA 4.0")["tier"], "open")
+        self.assertEqual(scout.license_profile("CC0 1.0")["tier"], "open")
+        self.assertEqual(scout.license_profile("Public domain")["tier"], "open")
+        self.assertEqual(scout.license_profile("CC BY-NC-ND 4.0")["tier"], "conditional")
+        self.assertEqual(scout.license_profile("unknown — check the item page")["tier"], "unknown")
+        self.assertEqual(scout.license_profile(None, None)["tier"], "unknown")
+        self.assertEqual(scout.license_profile("Pexels License")["tier"], "open")
+        self.assertEqual(
+            scout.license_profile("See license URL", "https://creativecommons.org/publicdomain/mark/1.0/")["tier"],
+            "open",
+        )
+
+    def test_wikimedia_and_openverse_results_include_resolution_and_license_tier(self) -> None:
+        wiki_payload = {
+            "query": {
+                "pages": [
+                    {
+                        "index": 1,
+                        "title": "File:Apollo 11 lunar landing.webm",
+                        "imageinfo": [
+                            {
+                                "mime": "video/webm",
+                                "url": "https://upload.wikimedia.org/apollo.webm",
+                                "descriptionurl": "https://commons.wikimedia.org/wiki/File:Apollo_11_lunar_landing.webm",
+                                "width": 1920,
+                                "height": 1080,
+                                "duration": 12.5,
+                                "size": 1234567,
+                                "extmetadata": {
+                                    "LicenseShortName": {"value": "CC BY-SA 4.0"},
+                                    "LicenseUrl": {"value": "https://creativecommons.org/licenses/by-sa/4.0/"},
+                                    "Artist": {"value": "NASA"},
+                                },
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+        with mock.patch.object(scout, "get_json", return_value=wiki_payload):
+            items = scout.search_wikimedia("Apollo 11", "video", 5, 5, 0)
+        item = items[0]
+        self.assertEqual((item["width"], item["height"], item["duration"]), (1920, 1080, 12.5))
+        self.assertEqual(item["size_bytes"], 1234567)
+        self.assertEqual(item["license_tier"], "open")
+        self.assertEqual(item["license_spdx"], "CC-BY-SA-4.0")
+
+        openverse_payload = {
+            "results": [
+                {
+                    "title": "Rainy street",
+                    "foreign_landing_url": "https://example.org/rain",
+                    "url": "https://cdn.example.org/rain.jpg",
+                    "width": 1600,
+                    "height": 900,
+                    "filesize": 222222,
+                    "license": "by-nc",
+                    "license_version": "4.0",
+                    "creator": "Photographer",
+                    "source": "Flickr",
+                }
+            ]
+        }
+        with mock.patch.object(scout, "get_json", return_value=openverse_payload):
+            images = scout.search_openverse("rainy street", "image", 5, 5, 0)
+        self.assertEqual((images[0]["width"], images[0]["height"]), (1600, 900))
+        self.assertEqual(images[0]["license_tier"], "conditional")
+        self.assertEqual(images[0]["license_spdx"], "CC-BY-NC-4.0")
+
+
+class ArchiveEnrichmentAndDedupeTests(unittest.TestCase):
+    def test_search_archive_enriches_media_quality_and_licence_tier(self) -> None:
+        docs = [
+            {
+                "identifier": "loc-film",
+                "title": "San Francisco earthquake and fire, April 18, 1906",
+                "licenseurl": "https://creativecommons.org/publicdomain/mark/1.0/",
+                "rights": "Public domain. American film first published before 1926.",
+                "creator": "Library of Congress",
+                "date": "1906-01-01",
+            },
+            {
+                "identifier": "reunion",
+                "title": "1906 San Francisco earthquake survivors reunite in San Diego 1978",
+                "creator": "CBS 8",
+                "date": "2019-04-19",
+            },
+        ]
+        metadata = {
+            "loc-film": {
+                "files": [
+                    {
+                        "name": "film_512kb.mp4",
+                        "format": "512Kb MPEG4",
+                        "width": "640",
+                        "height": "480",
+                        "length": "600.5",
+                        "size": "1000000",
+                    }
+                ]
+            },
+            "reunion": {
+                "files": [
+                    {
+                        "name": "reunion.mp4",
+                        "format": "MPEG4",
+                        "width": "854",
+                        "height": "480",
+                        "length": "78.2",
+                        "size": "2000000",
+                    }
+                ]
+            },
+        }
+
+        def fake_get_json(url, timeout=20, retries=1, **kwargs):
+            if "advancedsearch.php" in url:
+                return {"response": {"docs": docs}}
+            identifier = urllib.parse.unquote(url.rsplit("/", 1)[-1])
+            return metadata[identifier]
+
+        with mock.patch.object(scout, "get_json", side_effect=fake_get_json):
+            items = scout.search_archive("1906 San Francisco earthquake", "video", 5, 5, 1)
+        by_id = {item["identifier"]: item for item in items}
+        self.assertEqual(by_id["loc-film"]["license_tier"], "open")
+        self.assertEqual(by_id["reunion"]["license_tier"], "unknown")
+        self.assertEqual(by_id["loc-film"]["width"], 640)
+        self.assertEqual(by_id["loc-film"]["height"], 480)
+        self.assertEqual(by_id["loc-film"]["duration"], 600.5)
+        self.assertTrue(by_id["loc-film"]["media_url"].startswith("https://archive.org/download/loc-film/"))
+        self.assertTrue(by_id["reunion"]["media_url"].endswith("/reunion.mp4"))
+        ranked = scout.rank_open_results(items, "1906 San Francisco earthquake")
+        self.assertEqual(ranked[0]["identifier"], "loc-film")
+        self.assertEqual(ranked[-1]["identifier"], "reunion")
+
+    def test_archive_item_without_video_marked_not_auto_downloadable(self) -> None:
+        docs = [
+            {
+                "identifier": "audio-only",
+                "title": "Audio leak Doomsday",
+                "rights": None,
+                "licenseurl": None,
+            }
+        ]
+
+        def fake_get_json(url, timeout=20, retries=1, **kwargs):
+            if "advancedsearch.php" in url:
+                return {"response": {"docs": docs}}
+            return {"files": [{"name": "track.mp3", "format": "MP3"}]}
+
+        with mock.patch.object(scout, "get_json", side_effect=fake_get_json):
+            items = scout.search_archive("Audio leak Doomsday", "video", 5, 5, 1)
+        self.assertEqual(items[0]["media_url"], None)
+        self.assertIs(items[0]["auto_downloadable"], False)
+        self.assertIn("no downloadable video", items[0]["media_error"])
+
+    def test_dedupe_by_identifier_url_and_normalized_title(self) -> None:
+        same_identifier = {
+            "source": "archive",
+            "kind": "video",
+            "identifier": "apollo-11-9379",
+            "title": "Apollo 11 row A",
+            "page_url": "https://archive.org/details/apollo-11-9379",
+            "media_url": None,
+        }
+        same_identifier_other_url = {
+            "source": "archive",
+            "kind": "video",
+            "identifier": "apollo-11-9379",
+            "title": "Apollo 11 row B",
+            "page_url": "https://archive.org/details/mirror-row",
+            "media_url": None,
+        }
+        same_title_one = {
+            "source": "archive",
+            "kind": "image",
+            "title": "APOLLO 11 LUNAR LANDING & NEIL ARMSTRONG... 9379",
+            "page_url": "https://archive.org/details/one",
+        }
+        same_title_two = {
+            "source": "archive",
+            "kind": "image",
+            "title": "apollo 11 lunar landing neil armstrong 9379",
+            "page_url": "https://archive.org/details/two",
+        }
+        other_source = {
+            "source": "wikimedia",
+            "kind": "image",
+            "title": "APOLLO 11 LUNAR LANDING & NEIL ARMSTRONG... 9379",
+            "page_url": "https://commons.wikimedia.org/wiki/File:Apollo.jpg",
+        }
+        out = scout.dedupe_results(
+            [same_identifier, same_identifier_other_url, same_title_one, same_title_two, other_source]
+        )
+        self.assertEqual(out, [same_identifier, same_title_one, other_source])
+
+    def test_wikimedia_busy_retries_exhausted_surfaces_error_code(self) -> None:
+        replies = [{"error": {"code": "cirrussearch-too-busy-error"}} for _ in range(4)]
+
+        def fake_get_json(url, timeout=20, retries=1):
+            return replies.pop(0)
+
+        with mock.patch.object(scout, "get_json", side_effect=fake_get_json) as getter, mock.patch.object(
+            scout.time, "sleep"
+        ) as sleeper:
+            with self.assertRaises(RuntimeError) as ctx:
+                scout.search_wikimedia("robots", "video", 3, 5, 1)
+        self.assertEqual(getter.call_count, 4)
+        self.assertEqual([call.args[0] for call in sleeper.call_args_list], [1.5, 3.0, 6.0])
+        message = str(ctx.exception)
+        self.assertIn("cirrussearch-too-busy-error", message)
+        self.assertIn("4 attempts", message)
+
+    def test_archive_search_respects_retry_after(self) -> None:
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return b'{"response": {"docs": []}}'
+
+        url = "https://archive.org/advancedsearch.php?q=test"
+        throttle = urllib.error.HTTPError(
+            url, 429, "Too Many Requests", {"Retry-After": "0.25"}, io.BytesIO(b"slow down")
+        )
+        with mock.patch.object(
+            scout.urllib.request, "urlopen", side_effect=[throttle, FakeResponse()]
+        ) as opener, mock.patch.object(scout.time, "sleep") as sleeper:
+            items = scout.search_archive("cricket", "image", 5, 5, 1)
+        self.assertEqual(items, [])
+        self.assertEqual(opener.call_count, 2)
+        sleeper.assert_called_once_with(0.25)
+
+    def test_scout_surfaces_busy_error_at_top_level(self) -> None:
+        def busy_wikimedia(query, kind, limit, timeout, retries):
+            raise RuntimeError("Wikimedia API error: cirrussearch-too-busy-error (search stayed busy after 4 attempts)")
+
+        with mock.patch.dict(scout.RUNNERS, {"wikimedia": busy_wikimedia}, clear=True):
+            payload = scout.scout("robots", "video", ["wikimedia"], 3, 5, 1)
+        self.assertEqual(payload["results"], [])
+        self.assertEqual(
+            payload["errors"],
+            [
+                {
+                    "source": "wikimedia",
+                    "kind": "video",
+                    "message": "Wikimedia API error: cirrussearch-too-busy-error (search stayed busy after 4 attempts)",
+                }
+            ],
+        )
+
+
+class StockLaneTests(unittest.TestCase):
+    PEXELS_VIDEO_PAYLOAD = {
+        "videos": [
+            {
+                "id": 12345,
+                "url": "https://www.pexels.com/video/city-street-in-the-rain-12345/",
+                "image": "https://images.pexels.com/videos/12345.jpg",
+                "duration": 12,
+                "width": 1920,
+                "height": 1080,
+                "user": {"name": "Alice"},
+                "video_files": [
+                    {
+                        "link": "https://cdn.pexels.com/sd.mp4",
+                        "width": 640,
+                        "height": 360,
+                        "file_type": "video/mp4",
+                        "size": 100,
+                    },
+                    {
+                        "link": "https://cdn.pexels.com/hd.mp4",
+                        "width": 1920,
+                        "height": 1080,
+                        "file_type": "video/mp4",
+                        "size": 500,
+                    },
+                ],
+            }
+        ]
+    }
+    PEXELS_PHOTO_PAYLOAD = {
+        "photos": [
+            {
+                "id": 777,
+                "url": "https://www.pexels.com/photo/rainy-street-777/",
+                "photographer": "Bob",
+                "width": 4000,
+                "height": 3000,
+                "alt": "Rainy street at night",
+                "src": {
+                    "original": "https://images.pexels.com/photos/777/original.jpg",
+                    "large2x": "https://images.pexels.com/photos/777/large.jpg",
+                    "medium": "https://images.pexels.com/photos/777/medium.jpg",
+                },
+            }
+        ]
+    }
+
+    def test_pexels_video_and_photo_mapping_with_key_redaction(self) -> None:
+        payloads = [self.PEXELS_VIDEO_PAYLOAD, self.PEXELS_PHOTO_PAYLOAD]
+        with mock.patch.dict(os.environ, {"PEXELS_API_KEY": "secret-pexels-key"}, clear=False):
+            with mock.patch.object(scout, "get_json", side_effect=payloads) as getter:
+                videos = scout.search_pexels("city street rain", "video", 3, 5, 0)
+                photos = scout.search_pexels("city street rain", "image", 3, 5, 0)
+        self.assertEqual(len(videos), 1)
+        video = videos[0]
+        self.assertEqual(video["source"], "pexels")
+        self.assertEqual(video["kind"], "video")
+        self.assertEqual(video["media_url"], "https://cdn.pexels.com/hd.mp4")
+        self.assertEqual((video["width"], video["height"], video["duration"]), (1920, 1080, 12))
+        self.assertEqual(video["author"], "Alice")
+        self.assertEqual(video["license"], "Pexels License")
+        self.assertEqual(video["license_tier"], "open")
+        self.assertIn("city street in the rain", video["title"])
+        self.assertEqual(photos[0]["media_url"], "https://images.pexels.com/photos/777/original.jpg")
+        self.assertEqual(photos[0]["author"], "Bob")
+        self.assertEqual(photos[0]["license_tier"], "open")
+        first_call = getter.call_args_list[0]
+        first_url = first_call.args[0]
+        first_kwargs = first_call.kwargs
+        self.assertIn("api.pexels.com/videos/search", first_url)
+        self.assertEqual(first_kwargs["headers"], {"Authorization": "secret-pexels-key"})
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(first_url).query)
+        self.assertEqual(query["query"], ["city street rain"])
+        self.assertNotIn("secret-pexels-key", json.dumps(videos))
+        self.assertNotIn("secret-pexels-key", first_url)
+
+    def test_pexels_missing_key_is_clean_error(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(RuntimeError) as ctx:
+                scout.search_pexels("rain", "video", 2, 5, 0)
+        self.assertIn("PEXELS_API_KEY", str(ctx.exception))
+        self.assertFalse(scout.stock_configured("pexels"))
+
+    def test_pixabay_video_and_image_mapping(self) -> None:
+        video_payload = {
+            "hits": [
+                {
+                    "id": 42,
+                    "pageURL": "https://pixabay.com/videos/id-42/",
+                    "tags": "rain, city, street",
+                    "duration": 9,
+                    "user": "Carol",
+                    "videos": {
+                        "large": {
+                            "url": "https://cdn.pixabay.com/video/42/large.mp4",
+                            "width": 1920,
+                            "height": 1080,
+                            "size": 12345,
+                        },
+                        "medium": {"url": "https://cdn.pixabay.com/video/42/medium.mp4"},
+                    },
+                }
+            ]
+        }
+        image_payload = {
+            "hits": [
+                {
+                    "id": 43,
+                    "pageURL": "https://pixabay.com/photos/id-43/",
+                    "tags": "rain, window",
+                    "user": "Dan",
+                    "imageWidth": 3000,
+                    "imageHeight": 2000,
+                    "largeImageURL": "https://cdn.pixabay.com/photo/43/large.jpg",
+                    "previewURL": "https://cdn.pixabay.com/photo/43/preview.jpg",
+                }
+            ]
+        }
+        with mock.patch.dict(os.environ, {"PIXABAY_API_KEY": "secret-pixabay"}, clear=False):
+            with mock.patch.object(scout, "get_json", side_effect=[video_payload, image_payload]) as getter:
+                videos = scout.search_pixabay("rain city", "video", 2, 5, 0)
+                images = scout.search_pixabay("rain window", "image", 2, 5, 0)
+        self.assertEqual(videos[0]["media_url"], "https://cdn.pixabay.com/video/42/large.mp4")
+        self.assertEqual((videos[0]["width"], videos[0]["height"], videos[0]["duration"]), (1920, 1080, 9))
+        self.assertEqual(videos[0]["license"], "Pixabay Content License")
+        self.assertEqual(videos[0]["license_tier"], "open")
+        self.assertEqual(images[0]["media_url"], "https://cdn.pixabay.com/photo/43/large.jpg")
+        self.assertEqual((images[0]["width"], images[0]["height"]), (3000, 2000))
+        url = getter.call_args_list[0][0][0]
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        self.assertEqual(query["q"], ["rain city"])
+        self.assertEqual(query["per_page"], ["3"])
+        self.assertEqual(query["key"], ["secret-pixabay"])
+
+    def test_unsplash_photos_only_mapping(self) -> None:
+        payload = {
+            "results": [
+                {
+                    "id": "abc",
+                    "width": 4000,
+                    "height": 3000,
+                    "alt_description": "wet street at night",
+                    "urls": {
+                        "raw": "https://images.unsplash.com/photo-abc?raw",
+                        "regular": "https://images.unsplash.com/photo-abc?regular",
+                        "small": "https://images.unsplash.com/photo-abc?small",
+                    },
+                    "links": {"html": "https://unsplash.com/photos/abc"},
+                    "user": {"name": "Eve"},
+                }
+            ]
+        }
+        with mock.patch.dict(os.environ, {"UNSPLASH_ACCESS_KEY": "secret-unsplash"}, clear=False):
+            with mock.patch.object(scout, "get_json", return_value=payload) as getter:
+                self.assertEqual(scout.search_unsplash("rain", "video", 2, 5, 0), [])
+                getter.assert_not_called()
+                photos = scout.search_unsplash("rain", "image", 2, 5, 0)
+        self.assertEqual(photos[0]["source"], "unsplash")
+        self.assertEqual(photos[0]["media_url"], "https://images.unsplash.com/photo-abc?raw")
+        self.assertEqual(photos[0]["license"], "Unsplash License")
+        self.assertEqual(photos[0]["author"], "Eve")
+        _url, kwargs = getter.call_args
+        self.assertEqual(kwargs["headers"]["Authorization"], "Client-ID secret-unsplash")
+
+    def test_stock_guidance_prompt_and_scout_integration(self) -> None:
+        guidance = scout.stock_guidance("rainy city street", env={})
+        self.assertIn("lanes 2 and 4", guidance["note"])
+        self.assertIn("cite the item page URL", guidance["prompt"])
+        self.assertIn("Pexels License", guidance["prompt"])
+        self.assertIn("search_urls", guidance["providers"]["pexels"])
+        self.assertEqual(guidance["configured"], [])
+        self.assertEqual(guidance["unconfigured"], list(scout.STOCK_SOURCES))
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(scout.parse_sources("stock"), list(scout.STOCK_SOURCES))
+            payload = scout.scout("rainy city street", "video", ["pexels"], 2, 5, 0)
+            markdown = scout.render_markdown(payload)
+        self.assertEqual(payload["results"], [])
+        self.assertEqual(payload["errors"][0]["source"], "pexels")
+        self.assertIn("PEXELS_API_KEY", payload["errors"][0]["message"])
+        self.assertIn("### Stock lane", markdown)
+        self.assertIn("lanes 2 and 4", markdown)
+        self.assertIn("cite the item page URL", markdown)
+        self.assertTrue(markdown.rstrip().endswith("not clearances."))
+
+        with mock.patch.dict(os.environ, {"PEXELS_API_KEY": "k"}, clear=False), mock.patch.object(
+            scout, "get_json", return_value=self.PEXELS_VIDEO_PAYLOAD
+        ):
+            self.assertEqual(scout.parse_sources("stock"), ["pexels"])
+            payload = scout.scout("city street rain", "video", ["pexels"], 2, 5, 0)
+            markdown = scout.render_markdown(payload)
+        self.assertEqual(payload["errors"], [])
+        self.assertEqual(payload["results"][0]["source"], "pexels")
+        self.assertEqual(payload["stock"]["configured"], ["pexels"])
+        self.assertIn("### Pexels", markdown)
+        self.assertIn("1920x1080", markdown)
+        self.assertIn("open tier", markdown)
 
 
 if __name__ == "__main__":
