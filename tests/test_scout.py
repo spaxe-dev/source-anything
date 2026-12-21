@@ -9,6 +9,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "skills" / "source-anything" / "scripts"
@@ -18,12 +19,9 @@ import scout  # noqa: E402
 
 
 class ScoutTests(unittest.TestCase):
-    def test_archive_query_plain_text_targets_title_and_subject(self) -> None:
+    def test_archive_query_plain_text_targets_title(self) -> None:
         query = scout._archive_query("cricket highlights", "movies")
-        self.assertEqual(
-            query,
-            "(title:(cricket highlights) OR subject:(cricket highlights)) AND mediatype:(movies)",
-        )
+        self.assertEqual(query, "title:(cricket highlights) AND mediatype:(movies)")
 
     def test_archive_query_passes_through_lucene_syntax(self) -> None:
         query = scout._archive_query("collection:(prelinger) AND title:(factory)", "movies")
@@ -33,6 +31,43 @@ class ScoutTests(unittest.TestCase):
         )
         query_with_media = scout._archive_query("title:(cricket) AND mediatype:(image)", "movies")
         self.assertEqual(query_with_media, "(title:(cricket) AND mediatype:(image))")
+
+    def test_archive_query_handles_long_natural_language_queries(self) -> None:
+        query = scout._archive_query("India vs Australia 2023 World Cup final", "movies")
+        self.assertEqual(
+            query,
+            "title:(India Australia 2023 World Cup final) AND mediatype:(movies)",
+        )
+
+    def test_scout_preserves_partial_errors_and_forwards_retries(self) -> None:
+        seen = []
+
+        def fake_wikimedia(query, kind, limit, timeout, retries):
+            seen.append(("wikimedia", kind, retries))
+            if kind == "video":
+                return [{"source": "wikimedia", "kind": "video", "title": "ok", "url": "u"}]
+            raise RuntimeError("image search busy")
+
+        def fake_nasa(query, kind, limit, timeout, retries):
+            seen.append(("nasa", kind, retries))
+            return [{"source": "nasa", "kind": kind, "title": "nasa-" + kind}]
+
+        with mock.patch.dict(scout.RUNNERS, {"wikimedia": fake_wikimedia, "nasa": fake_nasa}, clear=True):
+            payload = scout.scout("test subject", "all", ["wikimedia", "nasa"], 2, 5, 0)
+        self.assertEqual(len(payload["results"]), 3)
+        self.assertEqual(
+            payload["errors"],
+            [{"source": "wikimedia", "kind": "image", "message": "image search busy"}],
+        )
+        self.assertIn(("wikimedia", "video", 0), seen)
+        self.assertIn(("wikimedia", "image", 0), seen)
+        self.assertIn(("nasa", "image", 0), seen)
+        # Openverse has no video endpoint, so an image-only task is created for kind="all".
+        with mock.patch.dict(scout.RUNNERS, {"openverse": fake_nasa}, clear=True):
+            only_images = scout.scout("test", "all", ["openverse"], 2, 5, 1)
+        self.assertEqual(len(only_images["results"]), 1)
+        self.assertEqual(only_images["results"][0]["kind"], "image")
+        self.assertEqual(only_images["errors"], [])
 
     def test_openverse_licence_formatting(self) -> None:
         self.assertEqual(

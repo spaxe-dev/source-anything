@@ -8,7 +8,7 @@ Thanks for helping make Source Anything better. The goal is a small, trustworthy
 - **Tested recipes.** A query pattern, API call, `sa.py` or `yt-dlp` command that reliably finds or fetches something hard, with one line on what it returns.
 - **Corrections.** Dead links, changed domains, changed licences, changed platform filters, or a claim that was too generous.
 - **Tool improvements.** Better search, embedded extraction, downloads or provenance in `skills/source-anything/scripts/sa.py`, `embed.py` and `scout.py`, with no new runtime dependencies (stdlib only; `yt-dlp` optional and auto-provisioned, `ffmpeg` optional and never auto-installed).
-- **Tests.** Coverage for `sa.py` and `scout.py` under `tests/`.
+- **Tests.** Coverage for `sa.py`, `embed.py` and `scout.py` under `tests/`.
 
 ## What does not fit
 
@@ -39,9 +39,9 @@ Before opening a PR, check:
 
 For a sport that is not covered, use the same four layers as the existing playbooks — official/rights-holder, open/archive, community/reference, licensed route — plus search phrases, at least one licence-signal caveat, and (if useful) a matching `sa.py find` pack.
 
-## Testing `sa.py` and `scout.py`
+## Testing the toolkit
 
-Both scripts use only the Python standard library (Python 3.9+). Run the unit tests, syntax checks and at least one live smoke check before a PR that touches them:
+The scripts use only the Python standard library (Python 3.9+). Run the unit tests, syntax checks and at least one live smoke check before a PR that touches them:
 
 ```bash
 # Unit tests (add coverage under tests/ for new behaviour)

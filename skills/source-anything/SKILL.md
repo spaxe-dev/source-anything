@@ -6,7 +6,7 @@ license: Apache-2.0
 compatibility: >-
   Works with any agent that reads SKILL.md. Bundled scripts need Python 3.9+, the standard library and network access. sa.py can auto-provision the official yt-dlp binary into a user cache; optional ffmpeg/ffprobe enable merged 1080p downloads and section clipping. No API keys, MCP or browser automation required.
 metadata:
-  version: "0.2.0"
+  version: "0.2.1"
   sources_checked: "2026-12-21"
 ---
 
@@ -14,7 +14,7 @@ metadata:
 
 Find and fetch the right real footage for any beat, from any corner of the internet, and keep a receipt of what it is and where it came from. This is a proactive sourcing workflow: search, evaluate, download, record. No API keys, no hosted service, no browser automation.
 
-**Source Anything is only a sourcing tool.** It grants no licence to any footage, image, audio, logo or trademark. The user is solely responsible for determining whether a licence or permission is needed, obtaining it, and complying with copyright, trademark, personality/publicity/privacy rules, platform terms of service and all applicable laws when using anything it finds. Not legal advice. It does not bypass DRM, paywalls or logins. Full statement (repo root): [DISCLAIMER.md](DISCLAIMER.md).
+**Source Anything is only a sourcing tool.** It grants no licence to any footage, image, audio, logo or trademark. The user is solely responsible for determining whether a licence or permission is needed, obtaining it, and complying with copyright, trademark, personality/publicity/privacy rules, platform terms of service and all applicable laws when using anything it finds. Not legal advice. It does not bypass DRM, paywalls or logins. Full statement: [DISCLAIMER.md](DISCLAIMER.md) (also at the repo root).
 
 Resolve paths below relative to the folder containing this `SKILL.md`, so `scripts/sa.py` means `<skill folder>/scripts/sa.py`. From a repo root checkout, prefix it as `skills/source-anything/scripts/sa.py`.
 
@@ -73,7 +73,7 @@ python3 scripts/sa.py doctor            # Python, yt-dlp, ffmpeg/ffprobe, cache 
 - `--pack NAME`: `generic`, `motorsport`, `cricket`, `football`, `american-football`, `rugby`, `basketball`.
 - `--angles "a,b,c"` overrides the pack. `--shots` uses `generic`. With none of the three, `find` runs a plain subject search.
 - `--download N` pulls up to the top N YouTube candidates per angle, falling through on failure. `--download-open N` pulls the top N open-source results. `--out DIR` defaults to `footage/<subject-slug>` when downloading.
-- Other flags: `--kind video|image|all` (default `all`), `--sources youtube,wikimedia,openverse,archive,nasa` or `all` (default `all`), `--per-angle N` (3), `--open-limit N` (5), `--max-duration SECONDS` (1800; skip longer YouTube candidates when downloading, 0 = no limit), `--max-height N` (1080), `--max-mb N` (0 = unlimited), `--no-install`, `--json` (logs go to stderr). A subject ending in "best shots", "best moments", "top clips" or "top highlights" is trimmed and treated as a shot search automatically. Full tables: `references/search-playbooks.md`.
+- Other flags: `--kind video|image|all` (default `all`), `--sources youtube,wikimedia,openverse,archive,nasa` or `all` (default `all`), `--per-angle N` (3), `--open-limit N` (5), `--max-duration SECONDS` (1800; skip longer YouTube candidates when downloading, 0 = no limit), `--max-height N` (1080), `--max-mb N` (0 = unlimited, enforced for direct and yt-dlp downloads), `--no-install`, `--json` (logs go to stderr). A subject ending in `best`/`top` + `shots`/`moments`/`clips`/`highlights` is trimmed and treated as a shot search automatically. Full tables: `references/search-playbooks.md`.
 
 | Pack | Shot angles |
 |---|---|
@@ -142,8 +142,8 @@ python3 scripts/sa.py download "URL" --section 00:04:25-00:04:43 --max-height 10
 ```
 
 - **Pages:** `sa.py` tries `yt-dlp` first, then falls back to its embedded extractor (`<video>`/`<source>`, Open Graph/Twitter meta, JSON-LD `VideoObject`, inline player config URLs, player iframes). `--embedded` skips page-level yt-dlp and parses the HTML directly. Direct media URLs are fetched in pure Python; stream and iframe candidates go through `yt-dlp`; plain direct-media candidates use `urllib` with the page as `Referer`. No browser automation. CC/licence links on the page are recorded when detected.
-- **Section and quality:** `--section START-END` (timestamps or seconds) and merged 1080p need `ffmpeg` on `PATH`. `ffmpeg` is never auto-installed; without it yt-dlp uses the best single-file format up to `--max-height` (default 1080). `--max-mb N` (direct downloads) defaults to 0 (unlimited).
-- **yt-dlp provisioning:** if `yt-dlp` is missing, `sa.py` downloads the official release binary into `~/.cache/source-anything/bin/` unless `--no-install` or `SOURCE_ANYTHING_NO_INSTALL=1` is set. `YT_DLP=/path/to/yt-dlp` overrides the binary; `SOURCE_ANYTHING_CACHE` overrides the cache.
+- **Section and quality:** `--section START-END` (timestamps or seconds) and merged 1080p need `ffmpeg` on `PATH`. `ffmpeg` is never auto-installed; without it yt-dlp uses the best single-file format up to `--max-height` (default 1080). `--max-mb N` (all downloads, direct and yt-dlp) defaults to 0 (unlimited).
+- **yt-dlp provisioning:** if `yt-dlp` is missing, `sa.py` downloads the official release binary, verifies its SHA-256 against the release's `SHA2-256SUMS`, and installs it into `~/.cache/source-anything/bin/` unless `--no-install` or `SOURCE_ANYTHING_NO_INSTALL=1` is set. `YT_DLP=/path/to/yt-dlp` overrides the binary; `SOURCE_ANYTHING_CACHE` overrides the cache.
 - **Other flags:** `--limit N` (default 1, embedded candidates), `--no-install`, `--json`.
 - If a section download fails on a DRM-protected or gated item, stop there. Do not try to bypass it.
 

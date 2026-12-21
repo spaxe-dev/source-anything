@@ -8,7 +8,7 @@ No API keys. No Playwright. No MCP server. No hosted service. Just a skill an ag
 
 > **Disclaimer — sourcing only, no licence granted.** Source Anything is only a sourcing tool. It grants no licence to any footage, image, audio, logo or trademark it finds or downloads. You are solely responsible for determining whether a licence or permission is needed, obtaining it, and complying with copyright, trademark, personality/publicity and privacy rules, platform terms of service and all applicable laws when using anything found with it. It is not legal advice, and it does not bypass DRM, paywalls or logins. Read the full [DISCLAIMER.md](DISCLAIMER.md).
 
-**License:** Apache 2.0 · **Skill:** `source-anything` v0.2.0 · **Sources checked:** 2026-12-21
+**License:** Apache 2.0 · **Skill:** `source-anything` v0.2.1 · **Sources checked:** 2026-12-21
 
 ## Why this exists
 
@@ -66,8 +66,8 @@ cp -R skills/source-anything .agents/skills/source-anything
 
 Requirements and optional extras:
 
-- **Python 3.9+**, standard library only. Both `sa.py` and `scout.py` run with no pip installs.
-- **`yt-dlp`** for YouTube and other yt-dlp-supported sites. If it is not on `PATH`, `sa.py` downloads the official standalone binary from the [yt-dlp releases](https://github.com/yt-dlp/yt-dlp/releases/latest) into `~/.cache/source-anything/bin/`. Disable that with `--no-install` or `SOURCE_ANYTHING_NO_INSTALL=1`. Override the cache with `SOURCE_ANYTHING_CACHE`, or point at a specific binary with `YT_DLP=/path/to/yt-dlp`.
+- **Python 3.9+**, standard library only. The bundled scripts (`sa.py`, `embed.py`, `scout.py`) run with no pip installs.
+- **`yt-dlp`** for YouTube and other yt-dlp-supported sites. If it is not on `PATH`, `sa.py` downloads the official release binary from the [yt-dlp releases](https://github.com/yt-dlp/yt-dlp/releases/latest), verifies its SHA-256 against the release's `SHA2-256SUMS`, and installs it into `~/.cache/source-anything/bin/`. Disable that with `--no-install` or `SOURCE_ANYTHING_NO_INSTALL=1`. Override the cache with `SOURCE_ANYTHING_CACHE`, or point at a specific binary with `YT_DLP=/path/to/yt-dlp`.
 - **`ffmpeg` and `ffprobe`** on `PATH`: optional and never auto-installed. They enable merged 1080p downloads and `--section` clipping. Without `ffmpeg`, `yt-dlp` falls back to the best single-file format up to `--max-height`.
 - No browser automation, no API keys, no MCP server, no hosted service.
 
@@ -118,7 +118,7 @@ python3 skills/source-anything/scripts/sa.py find "Artemis launch" --angles "lif
 |---|---|---|
 | `--pack NAME` | — | Built-in shot-angle pack: `generic`, `motorsport`, `cricket`, `football`, `american-football`, `rugby`, `basketball`. |
 | `--angles "a,b,c"` | — | Custom shot angles/types overriding the pack, e.g. `"onboard,overtakes,podium,helmet,interview"`. |
-| `--shots` | — | Use the `generic` pack when neither `--pack` nor `--angles` is given. Without any of the three, it runs a plain subject search — except that a subject ending in "best shots", "best moments", "top clips" or "top highlights" is trimmed to the subject and treated as the chosen pack (or `--shots`). |
+| `--shots` | — | Use the `generic` pack when neither `--pack` nor `--angles` is given. Without any of the three, it runs a plain subject search — except that a subject ending in `best`/`top` + `shots`/`moments`/`clips`/`highlights` (for example "best shots" or "top moments") is trimmed to the subject and treated as the chosen pack (or `--shots`). |
 | `--kind video\|image\|all` | `all` | Media kind for open sources. |
 | `--sources LIST` | `all` | Comma list of `youtube,wikimedia,openverse,archive,nasa`, or `all`. |
 | `--per-angle N` | `3` | YouTube candidates returned per shot angle. |
@@ -128,7 +128,7 @@ python3 skills/source-anything/scripts/sa.py find "Artemis launch" --angles "lif
 | `--max-duration SECONDS` | `1800` | When downloading from `find`, skip YouTube candidates longer than this and try the next one; `0` disables the limit. |
 | `--out DIR` | `footage/<subject-slug>` when downloading | Output folder. |
 | `--max-height N` | `1080` | Maximum video height for yt-dlp downloads. |
-| `--max-mb N` | `0` (unlimited) | Maximum file size in MB for direct downloads; `0` is unlimited. |
+| `--max-mb N` | `0` (unlimited) | Maximum file size in MB for downloads, direct and yt-dlp; `0` is unlimited. |
 | `--no-install` | off | Do not auto-install `yt-dlp`. |
 | `--json` | off | Machine-readable output on stdout; logs go to stderr. |
 
@@ -168,7 +168,7 @@ python3 skills/source-anything/scripts/sa.py download "https://example.com/launc
 | `--embedded` | off | Skip page-level `yt-dlp` and parse the page HTML for embedded media. |
 | `--section START-END` | — | Download a section, e.g. `00:04:25-00:04:43`; timestamp or seconds. Requires ffmpeg on the yt-dlp download path. |
 | `--max-height N` | `1080` | Maximum video height for yt-dlp downloads. |
-| `--max-mb N` | `0` (unlimited) | Maximum file size in MB for direct downloads; `0` is unlimited. |
+| `--max-mb N` | `0` (unlimited) | Maximum file size in MB for any downloaded file (direct or yt-dlp); `0` is unlimited. |
 | `--limit N` | `1` | How many embedded candidates to pull with `--embedded`. |
 | `--no-install` | off | Do not auto-install `yt-dlp`. |
 | `--json` | off | Machine-readable output on stdout; logs go to stderr. |
@@ -281,7 +281,7 @@ Contributions are welcome, especially:
 
 - a league, club, federation, archive or launch room that is missing, with the URL, what it is best for, access method and licence signal;
 - a tested search recipe or `sa.py`/`yt-dlp`/API command that reliably finds or fetches something hard;
-- tests for `sa.py` and `scout.py`, or fixes to parsing, downloads and provenance output;
+- tests for `sa.py`, `embed.py` and `scout.py`, or fixes to parsing, downloads and provenance output;
 - a sport playbook or shot-angle pack for an under-covered region, league or women's competition;
 - corrections to stale links, changed licences or changed platform features.
 

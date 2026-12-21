@@ -16,6 +16,7 @@ with urllib; streams and iframes are handed to yt-dlp by ``sa.py``.
 """
 from __future__ import annotations
 
+import codecs
 import html
 import json
 import os
@@ -178,6 +179,8 @@ def _resolve_url(raw: str, base_url: str) -> Optional[str]:
         raw = scheme + raw
     try:
         absolute = urllib.parse.urljoin(base_url, raw)
+        # Encode raw spaces / non-ASCII characters while keeping existing %XX escapes.
+        absolute = urllib.parse.quote(absolute, safe=":/?&=#%+;,@[]!$'()*~-._")
         parts = urllib.parse.urlsplit(absolute)
     except ValueError:
         return None
@@ -308,7 +311,14 @@ def _detect_license_url(parser: _PageParser, html_text: str, base_url: str) -> O
         resolved = _resolve_url(href, base_url)
         if resolved:
             return resolved
-    match = _CC_URL_RE.search(html.unescape(html_text))
+    # Fallback for pages that show a licence badge/URL without rel="license".
+    # Scripts and styles are stripped so bundled code or trackers do not count.
+    stripped = re.sub(
+        r"(?is)<(?:script|style)\b[^>]*>.*?</(?:script|style)\s*>",
+        " ",
+        html_text or "",
+    )
+    match = _CC_URL_RE.search(html.unescape(stripped))
     if match:
         return match.group(0).rstrip(".,;\"'")
     return None
@@ -453,7 +463,11 @@ def fetch_html(url: str, timeout: int = 25, max_bytes: int = 5_000_000) -> tuple
                     content_type=content_type,
                     final_url=final_url,
                 )
-            charset = response.headers.get_content_charset() or "utf-8"
+            try:
+                charset = response.headers.get_content_charset() or "utf-8"
+                codecs.lookup(charset)
+            except (LookupError, TypeError):
+                charset = "utf-8"
             data = response.read(max_bytes + 1)
     except NotHtmlError:
         raise
@@ -461,4 +475,8 @@ def fetch_html(url: str, timeout: int = 25, max_bytes: int = 5_000_000) -> tuple
         raise RuntimeError(f"could not fetch page: {type(exc).__name__}: {exc}") from exc
     if len(data) > max_bytes:
         raise RuntimeError(f"page larger than {max_bytes} bytes; refusing to parse")
-    return final_url, data.decode(charset, errors="replace")
+    try:
+        text = data.decode(charset, errors="replace")
+    except (LookupError, UnicodeDecodeError):
+        text = data.decode("utf-8", errors="replace")
+    return final_url, text

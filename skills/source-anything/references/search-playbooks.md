@@ -6,7 +6,7 @@ How to find, inspect and download the exact asset without wasting tokens, time o
 
 ## 1. The `sa.py` toolkit
 
-`sa.py` is the bundled stdlib CLI. It works out of the box: if `yt-dlp` is not on `PATH`, it downloads the official release binary from the [yt-dlp GitHub releases](https://github.com/yt-dlp/yt-dlp/releases/latest) into `~/.cache/source-anything/bin/` (disable with `--no-install` or `SOURCE_ANYTHING_NO_INSTALL=1`). `ffmpeg`/`ffprobe` are optional and never auto-installed; they enable merged 1080p downloads and `--section` clipping. Without `ffmpeg`, yt-dlp falls back to the best single-file format up to `--max-height`. Logs go to stderr so `--json` output stays clean.
+`sa.py` is the bundled stdlib CLI. It works out of the box: if `yt-dlp` is not on `PATH`, it downloads the official release binary from the [yt-dlp GitHub releases](https://github.com/yt-dlp/yt-dlp/releases/latest), verifies its SHA-256 against the release's `SHA2-256SUMS`, and installs it into `~/.cache/source-anything/bin/` (disable with `--no-install` or `SOURCE_ANYTHING_NO_INSTALL=1`). `ffmpeg`/`ffprobe` are optional and never auto-installed; they enable merged 1080p downloads and `--section` clipping. Without `ffmpeg`, yt-dlp falls back to the best single-file format up to `--max-height`. Logs go to stderr so `--json` output stays clean.
 
 | Setting | Effect |
 |---|---|
@@ -37,7 +37,7 @@ python3 skills/source-anything/scripts/sa.py find "Artemis" --shots --sources na
 |---|---|---|
 | `--pack NAME` | — | Built-in pack: `generic`, `motorsport`, `cricket`, `football`, `american-football`, `rugby`, `basketball`. |
 | `--angles "a,b,c"` | — | Custom shot angles/types, overriding the pack, e.g. `"onboard,overtakes,podium,helmet,interview"`. |
-| `--shots` | — | Use the `generic` pack when neither `--pack` nor `--angles` is given. Without any of the three, `find` does a plain subject search — except that a subject ending in "best shots", "best moments", "top clips" or "top highlights" is trimmed and treated as the chosen pack (or `--shots`). |
+| `--shots` | — | Use the `generic` pack when neither `--pack` nor `--angles` is given. Without any of the three, `find` does a plain subject search — except that a subject ending in `best`/`top` + `shots`/`moments`/`clips`/`highlights` is trimmed and treated as the chosen pack (or `--shots`). |
 | `--kind video\|image\|all` | `all` | Media kind for open sources. |
 | `--sources LIST` | `all` | Comma list from `youtube,wikimedia,openverse,archive,nasa`, or `all`. |
 | `--per-angle N` | `3` | YouTube candidates returned per shot angle. |
@@ -47,7 +47,7 @@ python3 skills/source-anything/scripts/sa.py find "Artemis" --shots --sources na
 | `--max-duration SECONDS` | `1800` | When downloading, skip YouTube candidates longer than this and move to the next candidate; `0` disables the limit. |
 | `--out DIR` | `footage/<subject-slug>` when downloading | Output folder. |
 | `--max-height N` | `1080` | Maximum video height for yt-dlp downloads. |
-| `--max-mb N` | `0` (unlimited) | Maximum file size in MB for direct downloads; `0` is unlimited. |
+| `--max-mb N` | `0` (unlimited) | Maximum file size in MB for downloads, direct and yt-dlp; `0` is unlimited. |
 | `--no-install` | off | Do not auto-install yt-dlp. |
 | `--json` | off | Machine-readable output. |
 
@@ -81,7 +81,7 @@ python3 skills/source-anything/scripts/sa.py download "https://example.com/launc
 | `--embedded` | off | Skip page-level yt-dlp; parse the page HTML for embedded media. |
 | `--section START-END` | — | e.g. `00:04:25-00:04:43`; timestamp or seconds; requires ffmpeg (yt-dlp download path). |
 | `--max-height N` | `1080` | Maximum video height for yt-dlp downloads. |
-| `--max-mb N` | `0` (unlimited) | Maximum file size in MB for direct downloads; `0` is unlimited. |
+| `--max-mb N` | `0` (unlimited) | Maximum file size in MB for any downloaded file (direct or yt-dlp); `0` is unlimited. |
 | `--limit N` | `1` | How many embedded candidates to pull when using `--embedded`. |
 | `--no-install` | off | Do not auto-install yt-dlp. |
 | `--json` | off | Machine-readable output. |
@@ -289,15 +289,16 @@ What each source covers:
 |---|---|---|---|
 | Wikimedia Commons | image, video | Appends `filetype:video` or `filetype:bitmap` to CirrusSearch | `page_url`, direct `media_url`, licence, author |
 | Openverse | image | Plain keywords; anonymous API | `page_url` (original), direct `media_url`, CC licence code |
-| Internet Archive | image, video | Plain text searches `title` + `subject`; Lucene syntax (`title:`, `collection:`, `AND`, `OR`) passes through; `mediatype` is added automatically | `page_url`, thumbnail, `license_url`, author |
+| Internet Archive | image, video | Plain text requires all significant words (stopwords and `vs` dropped, up to 10) in the **title**; Lucene syntax (`title:`, `subject:`, `description:`, `collection:`, `AND`, `OR`) passes through; `mediatype` is added automatically | `page_url`, thumbnail, `license_url`, author |
 | NASA | image, video | Keyword search on the NASA Image and Video Library | `page_url`, thumbnail, `assets_url` for renditions |
 
 Notes:
 
 - Results are **candidates**. `scout.py` and `sa.py` surface licence metadata but cannot verify it; open the page.
 - `sa.py find` filters open-source hits to titles that mention most of the subject and ranks them by title relevance; standalone `scout.py` returns the raw API results. `find` also downloads the top open result first when `--download-open` is used, so subject names matter: use `"Apollo 11"`, not `"moon stuff"`.
+- Open-source failures are reported, not hidden: `sa.py find` copies `scout` errors into its top-level `errors` (prefixed `open:<source>/<kind>`) and shows them in Markdown under "Notes and errors". One media kind can fail while the other still returns results.
 - Wikimedia search occasionally returns `cirrussearch-too-busy-error`; the script retries, then reports it under `errors`. Retry later or use category pages.
-- Internet Archive plain queries look in title and subject to cut noise; full-text search is much broader and much messier. If an item looks right but is missing, try explicit `description:(...)`.
+- Internet Archive plain queries target the title only, because its full-text and subject indexes are much noisier. If an item looks right but is missing, pass explicit Lucene syntax such as `title:(...)` or `description:(...)`.
 - NASA's search result does not include the final file. `sa.py find --download-open` resolves the asset manifest for you; by hand, fetch `curl -sS "https://images-api.nasa.gov/asset/<nasa_id>"` and pick the `~orig` / `~large` rendition.
 - Set a contactable User-Agent if you call these APIs heavily: `export SOURCE_ANYTHING_UA="your-project/1.0 (you@example.com)"`.
 

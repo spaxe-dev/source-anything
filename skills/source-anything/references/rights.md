@@ -99,7 +99,7 @@ Not legal advice. Source Anything records licence signals and ownership facts so
 |---|---|
 | `file` | Downloaded file path, relative to the output folder. |
 | `source_url` | Page or URL the asset came from. |
-| `direct_url` | Direct media URL when one was identified. |
+| `direct_url` | Direct media URL when the file itself was fetched with urllib; null for yt-dlp / embedded-ytdlp downloads (see `embedded_url`). |
 | `title` | Page or media title. |
 | `publisher` | Site, channel or archive that published it. |
 | `creator` | Uploader, author or creator when known. |
@@ -113,7 +113,7 @@ Not legal advice. Source Anything records licence signals and ownership facts so
 | `duration` | Real duration of the downloaded file when `ffprobe` is available, else the extractor's value. |
 | `id` | Extractor or source identifier when available. |
 
-`sa.py` may also add context fields: `angle` for `find` downloads, `extractor`, `webpage_url` and `source_duration` for yt-dlp downloads, `embedded_source`, `embedded_on` and `page_title` for embedded pages, and `open_source` and `open_kind` for open-source results.
+`sa.py` may also add context fields: `angle` for `find` downloads; `extractor`, `webpage_url` and `source_duration` for yt-dlp downloads; `embedded_source`, `embedded_on`, `embedded_url` (the iframe/stream player URL), and `page_title` for embedded pages; `license_checked_on` when the source page was scanned for a licence link after yt-dlp handled a page; and `open_source` and `open_kind` for open-source results.
 
 You can add project-level fields and extra per-asset fields yourself. A fuller entry might look like this:
 

@@ -5,10 +5,15 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
+import os
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -127,6 +132,15 @@ class EmbedTests(unittest.TestCase):
         urls = [item["url"] for item in embed.extract_embedded(html, "https://example.org/")["candidates"]]
         self.assertEqual(urls, ["https://example.org/movie.mp4"])
 
+    def test_spaces_are_encoded_and_script_license_is_ignored(self) -> None:
+        html = (
+            '<script>var t = "https://creativecommons.org/licenses/by/4.0/";</script>'
+            '<video src="https://cdn.example.org/my video.mp4"></video>'
+        )
+        result = embed.extract_embedded(html, "https://example.org/")
+        self.assertIsNone(result["license_url"])
+        self.assertIn("https://cdn.example.org/my%20video.mp4", [c["url"] for c in result["candidates"]])
+
     def test_suspicious_inline_media_ignored_and_embed_preferred(self) -> None:
         html = (
             '<link rel="icon" href="/favicon.webm">'
@@ -214,6 +228,86 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(sa._path_from_ytdlp_stdout(stdout, out_dir), file_path.resolve())
             self.assertIsNone(sa._path_from_ytdlp_stdout("no path here\n", out_dir))
 
+    def test_validate_media_response_rejects_html_and_text(self) -> None:
+        with self.assertRaises(sa.DirectDownloadError) as ctx:
+            sa._validate_media_response(b"<!doctype html><html>error</html>", "text/plain")
+        self.assertTrue(ctx.exception.fallback)
+        with self.assertRaises(sa.DirectDownloadError):
+            sa._validate_media_response(b"<html>oops</html>", "application/octet-stream")
+        with self.assertRaises(sa.DirectDownloadError):
+            sa._validate_media_response(b'{"error": "nope"}', "application/octet-stream")
+        with self.assertRaises(sa.DirectDownloadError):
+            sa._validate_media_response(b'{"error": "nope"}', "video/mp4")
+        with self.assertRaises(sa.DirectDownloadError) as ctx:
+            sa._validate_media_response(b"", "video/mp4")
+        self.assertFalse(ctx.exception.fallback)
+        # Real media headers and SVG pass.
+        sa._validate_media_response(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 40, "video/mp4")
+        sa._validate_media_response(b"<svg xmlns='http://www.w3.org/2000/svg'></svg>", "image/svg+xml")
+
+    def test_ytdlp_output_template_escapes_percent_and_tags_sections(self) -> None:
+        escaped = sa._ytdlp_output_template(Path("/tmp/100%(x) done"), None)
+        self.assertIn("100%%(x) done", escaped)
+        self.assertNotIn("100%(x) done", escaped)
+        tagged = sa._ytdlp_output_template(Path("/tmp/out"), "00:04:25-00:04:43")
+        self.assertIn("[00.04.25-00.04.43]", tagged)
+
+    def test_download_direct_rejects_non_http_schemes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp) / "local.mp4"
+            local.write_bytes(b"not really media")
+            with self.assertRaises(sa.DirectDownloadError) as ctx:
+                sa.download_direct(local.as_uri(), Path(tmp) / "out")
+            self.assertFalse(ctx.exception.fallback)
+            self.assertFalse((Path(tmp) / "out").exists())
+
+    def test_ytdlp_env_override_is_strict(self) -> None:
+        def fake_which(name: str):
+            return "/usr/bin/yt-dlp" if name == "yt-dlp" else None
+
+        env = dict(os.environ)
+        env["YT_DLP"] = "/no/such/yt-dlp"
+        env.pop("SOURCE_ANYTHING_YTDLP", None)
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            sa.shutil, "which", side_effect=fake_which
+        ), mock.patch.object(sa, "install_ytdlp") as installer, contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(sa.find_ytdlp(allow_install=True))
+            installer.assert_not_called()
+
+    def test_enrich_page_license(self) -> None:
+        entry = {"license": sa.NO_LICENSE, "license_url": None, "extractor": "HTML5MediaEmbed"}
+        license_url = "https://creativecommons.org/licenses/by/4.0/"
+        with mock.patch.object(sa.embed, "fetch_html", return_value=("https://example.org/page", "<html>")), mock.patch.object(
+            sa.embed, "extract_embedded", return_value={"license_url": license_url}
+        ):
+            sa._enrich_page_license(entry, "https://example.org/page")
+        self.assertEqual(entry["license_url"], license_url)
+        self.assertEqual(entry["license"], sa.DETECTED_LICENSE)
+        self.assertEqual(entry["license_checked_on"], "https://example.org/page")
+
+        platform_entry = {"license": sa.NO_LICENSE, "license_url": None, "extractor": "Youtube"}
+        with mock.patch.object(sa.embed, "fetch_html") as fetch:
+            sa._enrich_page_license(platform_entry, "https://www.youtube.com/watch?v=x")
+            fetch.assert_not_called()
+        self.assertIsNone(platform_entry["license_url"])
+
+    def test_render_find_markdown_without_youtube(self) -> None:
+        payload = {
+            "subject": "Lewis Hamilton",
+            "pack": None,
+            "youtube_searched": False,
+            "open_searched": True,
+            "angles": [{"name": "general", "query": "Lewis Hamilton", "candidates": []}],
+            "open": {"results": [], "errors": []},
+            "errors": [{"source": "open:wikimedia/image", "message": "search busy"}],
+            "downloads": [],
+            "download_errors": [],
+        }
+        text = sa.render_find_markdown(payload)
+        self.assertNotIn("Found **0** YouTube", text)
+        self.assertNotIn("Top results (0)", text)
+        self.assertIn("open:wikimedia/image: search busy", text)
+
     def test_slugify(self) -> None:
         self.assertEqual(sa.slugify("Lewis Hamilton's best shots!"), "lewis-hamilton-s-best-shots")
         self.assertEqual(sa.slugify("  "), "media")
@@ -291,6 +385,10 @@ class OpenResolverTests(unittest.TestCase):
             sa.resolve_open_media_url({"source": "openverse", "kind": "image", "media_url": None})
         with self.assertRaises(RuntimeError):
             sa.resolve_open_media_url({"source": "archive", "kind": "image", "media_url": None, "page_url": "https://archive.org/details/x"})
+        with self.assertRaises(RuntimeError):
+            sa.resolve_open_media_url(
+                {"source": "openverse", "kind": "image", "media_url": "file:///etc/passwd"}
+            )
 
 
 class ManifestTests(unittest.TestCase):
@@ -340,6 +438,255 @@ class ManifestTests(unittest.TestCase):
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
             self.assertEqual(len(data["assets"]), 1)
             self.assertTrue((out_dir / "sources.json.bak").exists())
+
+    def test_write_manifest_preserves_custom_top_level_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            (out_dir / "sources.json").write_text(
+                json.dumps({"project": "My Film", "client": "Acme", "assets": []}), encoding="utf-8"
+            )
+            manifest_path, _ = sa.write_manifest(
+                out_dir,
+                [{"file": "a.mp4", "title": "A", "license": sa.NO_LICENSE, "downloaded_at": "now", "method": "direct"}],
+            )
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(data["project"], "My Film")
+            self.assertEqual(data["client"], "Acme")
+            self.assertEqual(len(data["assets"]), 1)
+            self.assertIn("not", data["disclaimer"])
+
+    def test_write_manifest_backs_up_nonconforming_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            original = json.dumps({"custom": ["keep", "me"]})
+            (out_dir / "sources.json").write_text(original, encoding="utf-8")
+            manifest_path, _ = sa.write_manifest(
+                out_dir,
+                [{"file": "x.mp4", "title": "X", "license": sa.NO_LICENSE, "downloaded_at": "now", "method": "direct"}],
+            )
+            backup = out_dir / "sources.json.bak"
+            self.assertTrue(backup.exists())
+            self.assertEqual(backup.read_text(encoding="utf-8"), original)
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(data["assets"]), 1)
+            self.assertEqual(data["project"], out_dir.name)
+
+
+class LocalDownloadTests(unittest.TestCase):
+    """Exercise urllib downloads and fallbacks against a local HTTP server."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        clip = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 200
+        big = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 1_300_000
+        routes = {
+            "/clip.mp4": (200, "video/mp4", clip),
+            "/page.mp4": (200, "text/html", b"<!doctype html><html>error</html>"),
+            "/fake2.mp4": (200, "application/octet-stream", b"<!doctype html><html>error</html>"),
+            "/text.mp4": (200, "text/plain", b"an error happened"),
+            "/big.mp4": (200, "video/mp4", big),
+            "/endpoint": (200, "video/mp4", clip),
+            "/missing.mp4": (404, "text/plain", b"nope"),
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                status, ctype, body = routes.get(self.path, (404, "text/plain", b"not found"))
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # client stopped early (for example after hitting --max-mb)
+
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=5)
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.out = Path(self._tmp.name) / "out"
+        self._probe = mock.patch.object(sa, "_probe_duration", return_value=None)
+        self._probe.start()
+
+    def tearDown(self) -> None:
+        self._probe.stop()
+        self._tmp.cleanup()
+
+    def test_download_direct_media_ok(self) -> None:
+        record = sa.download_direct(self.base + "/clip.mp4", self.out)
+        self.assertTrue(Path(record["path"]).exists())
+        self.assertTrue(record["entry"]["file"].endswith(".mp4"))
+        self.assertEqual(record["entry"]["method"], "direct")
+        self.assertEqual(record["entry"]["source_url"], self.base + "/clip.mp4")
+
+    def test_download_direct_rejects_error_bodies(self) -> None:
+        for path in ("/page.mp4", "/fake2.mp4", "/text.mp4"):
+            with self.subTest(path=path):
+                with self.assertRaises(sa.DirectDownloadError) as ctx:
+                    sa.download_direct(self.base + path, self.out)
+                self.assertTrue(ctx.exception.fallback)
+        if self.out.exists():
+            self.assertEqual([p.name for p in self.out.iterdir() if p.is_file()], [])
+
+    def test_download_direct_404_is_not_a_fallback(self) -> None:
+        with self.assertRaises(sa.DirectDownloadError) as ctx:
+            sa.download_direct(self.base + "/missing.mp4", self.out)
+        self.assertFalse(ctx.exception.fallback)
+        self.assertEqual(ctx.exception.status, 404)
+
+    def test_download_any_respects_max_mb_without_ytdlp_fallback(self) -> None:
+        with mock.patch.object(sa, "find_ytdlp") as finder:
+            with self.assertRaises(RuntimeError):
+                sa.download_any(self.base + "/big.mp4", self.out, max_mb=1, allow_install=True)
+            finder.assert_not_called()
+        if self.out.exists():
+            self.assertEqual([p.name for p in self.out.iterdir() if not p.name.endswith(".part")], [])
+
+    def test_download_any_extensionless_media_in_pure_python(self) -> None:
+        with mock.patch.object(sa, "find_ytdlp", return_value=None):
+            records = sa.download_any(self.base + "/endpoint", self.out, allow_install=False)
+        self.assertEqual(len(records), 1)
+        self.assertTrue(Path(records[0]["path"]).exists())
+        self.assertEqual(records[0]["entry"]["method"], "direct")
+
+    def test_download_embedded_mode_handles_extensionless_media(self) -> None:
+        records = sa.download_any(self.base + "/endpoint", self.out, embedded=True, allow_install=False)
+        self.assertEqual(len(records), 1)
+        self.assertTrue(Path(records[0]["path"]).exists())
+
+    def test_run_find_merges_open_errors(self) -> None:
+        fake_open = {
+            "query": "Lewis Hamilton",
+            "kind": "image",
+            "results": [],
+            "errors": [{"source": "wikimedia", "kind": "image", "message": "search busy"}],
+        }
+        with mock.patch.object(sa.scout, "scout", return_value=dict(fake_open)):
+            payload = sa.run_find("Lewis Hamilton", sources=["wikimedia", "nasa"], kind="image", allow_install=False)
+        self.assertFalse(payload["youtube_searched"])
+        self.assertTrue(payload["open_searched"])
+        self.assertIn(
+            {"source": "open:wikimedia/image", "message": "search busy"},
+            payload["errors"],
+        )
+        text = sa.render_find_markdown(payload)
+        self.assertNotIn("Found **0** YouTube", text)
+        self.assertIn("open:wikimedia/image: search busy", text)
+
+    def test_cmd_download_manifest_failure_is_reported_cleanly(self) -> None:
+        target = Path(self._tmp.name) / "downloads"
+        args = argparse.Namespace(
+            out=str(target),
+            urls=["https://example.test/x"],
+            embedded=False,
+            section=None,
+            max_height=360,
+            max_mb=0,
+            limit=1,
+            no_install=True,
+            json=True,
+        )
+        fake_record = {
+            "entry": {
+                "file": "x.mp4",
+                "title": "X",
+                "license": sa.NO_LICENSE,
+                "method": "yt-dlp",
+                "source_url": "https://example.test/x",
+                "downloaded_at": "now",
+            },
+            "path": str(target / "x.mp4"),
+        }
+        stdout = io.StringIO()
+        with mock.patch.object(sa, "download_any", return_value=[fake_record]), mock.patch.object(
+            sa, "write_manifest", side_effect=OSError("disk full")
+        ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
+            return_code = sa.cmd_download(args)
+        self.assertEqual(return_code, 1)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(len(payload["downloads"]), 1)
+        self.assertTrue(any("disk full" in error.get("message", "") for error in payload["errors"]))
+
+
+FAKE_YTDLP = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+if "--version" in sys.argv:
+    print("fake-yt-dlp 1.0"); sys.exit(0)
+mode = os.environ.get("FAKE_YTDLP_MODE", "success")
+tmpl = sys.argv[sys.argv.index("-o") + 1]
+out = Path(tmpl.split("%(title", 1)[0])
+out.mkdir(parents=True, exist_ok=True)
+info = {"title": "Fake Clip", "license": "Creative Commons Attribution license (reuse allowed)",
+        "uploader": "Tester", "channel": "Tester Channel", "id": "abc123", "duration": 12.5,
+        "extractor_key": "Youtube", "webpage_url": "https://example.test/watch?v=abc123"}
+if mode == "partial":
+    (out / "Fake Clip [abc123].f605.mp4").write_bytes(b"\x00" * 200000)
+    (out / "Fake Clip [abc123].info.json").write_text(json.dumps(info), encoding="utf-8")
+    sys.exit(0)
+final = out / "Fake Clip [abc123].mp4"
+final.write_bytes(b"\x00" * (1500000 if mode == "big" else 100))
+final.with_suffix(".info.json").write_text(json.dumps(info), encoding="utf-8")
+print(str(final))
+'''
+
+
+@unittest.skipIf(os.name == "nt", "fake yt-dlp script uses a POSIX shebang")
+class YtdlpWrapperTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.out = self.root / "out"
+        self.fake = self.root / "fake-yt-dlp"
+        self.fake.write_text(FAKE_YTDLP, encoding="utf-8")
+        self.fake.chmod(0o755)
+        self._probe = mock.patch.object(sa, "_probe_duration", return_value=None)
+        self._probe.start()
+
+    def tearDown(self) -> None:
+        self._probe.stop()
+        self._tmp.cleanup()
+
+    def _download(self, mode: str, max_mb: int = 1) -> dict:
+        with mock.patch.dict(os.environ, {"FAKE_YTDLP_MODE": mode}):
+            return sa.download_via_ytdlp(
+                "https://example.test/watch?v=abc123",
+                self.out,
+                ytdlp=str(self.fake),
+                max_mb=max_mb,
+                allow_install=False,
+            )
+
+    def test_success_reads_info_json_then_removes_it(self) -> None:
+        record = self._download("success", max_mb=1)
+        self.assertEqual(Path(record["path"]).name, "Fake Clip [abc123].mp4")
+        self.assertEqual(record["entry"]["title"], "Fake Clip")
+        self.assertEqual(record["entry"]["publisher"], "Tester Channel")
+        self.assertIn("Creative Commons Attribution", record["entry"]["license"])
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()), ["Fake Clip [abc123].mp4"])
+
+    def test_partial_output_from_cap_is_cleaned_up(self) -> None:
+        with self.assertRaises(sa.DownloadLimitError):
+            self._download("partial", max_mb=1)
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_oversized_final_file_is_deleted(self) -> None:
+        with self.assertRaises(sa.DownloadLimitError):
+            self._download("big", max_mb=1)
+        self.assertEqual(list(self.out.iterdir()), [])
 
 
 if __name__ == "__main__":

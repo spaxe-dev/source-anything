@@ -32,11 +32,11 @@ import urllib.request
 from collections import Counter
 from typing import Optional
 
-__version__ = "0.1.0"
+__version__ = "0.2.1"
 
 SOURCES = ("wikimedia", "openverse", "archive", "nasa")
 ALIASES = {"commons": "wikimedia", "ia": "archive", "internetarchive": "archive"}
-DEFAULT_UA = "source-anything/0.1 (open-source agent skill; keyless media scout)"
+DEFAULT_UA = "source-anything/0.2.1 (open-source agent skill; keyless media scout)"
 NASA_GUIDELINES = "https://www.nasa.gov/nasa-brand-center/images-and-media/"
 USER_AGENT = os.environ.get("SOURCE_ANYTHING_UA", DEFAULT_UA)
 
@@ -281,6 +281,13 @@ def _archive_query(query: str, media: str) -> str:
     plain = re.sub(r"\s+", " ", plain).strip()
     if not plain:
         plain = q
+    stop = {"the", "a", "an", "of", "and", "or", "in", "on", "for", "to", "at", "by", "vs", "v", "with"}
+    tokens = [token for token in re.findall(r"[A-Za-z0-9]+", plain) if token.lower() not in stop]
+    if tokens:
+        # Titles are far cleaner than Archive's full-text/subject index. Require
+        # all significant words in the title (capped) so long subjects such as
+        # "India vs Australia 2023 World Cup final" find the actual item.
+        return f"title:({' '.join(tokens[:10])}) AND mediatype:({media})"
     return f"(title:({plain}) OR subject:({plain})) AND mediatype:({media})"
 
 
@@ -420,18 +427,54 @@ RUNNERS = {
 
 
 def scout(query: str, kind: str, sources: list[str], limit: int, timeout: int, retries: int = 1) -> dict:
-    futures = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(sources)) as pool:
-        for source in sources:
-            futures[source] = pool.submit(RUNNERS[source], query, kind, limit, timeout, retries)
+    """Search sources, splitting ``kind="all"`` into per-kind tasks.
+
+    Splitting lets one media kind fail (e.g. Wikimedia video timeout) while the
+    other kind's results and a precise error are still returned.
+    """
+    tasks: list[tuple[str, str]] = []
+    for source in sources:
+        kinds = ["video", "image"] if kind == "all" else [kind]
+        for one_kind in kinds:
+            if source == "openverse" and one_kind == "video":
+                continue  # Openverse has no video endpoint
+            tasks.append((source, one_kind))
+
+    futures: dict[tuple[str, str], Any] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(8, len(tasks)))) as pool:
+        for source, one_kind in tasks:
+            futures[(source, one_kind)] = pool.submit(
+                RUNNERS[source], query, one_kind, limit, timeout, retries
+            )
 
     results: list[dict] = []
     errors: list[dict] = []
     for source in sources:
-        try:
-            results.extend(futures[source].result())
-        except Exception as exc:  # noqa: BLE001 - one failing source must not sink the rest
-            errors.append({"source": source, "message": str(exc)[:300]})
+        if kind == "all":
+            groups: list[list[dict]] = []
+            has_task = False
+            for one_kind in ("video", "image"):
+                key = (source, one_kind)
+                if key not in futures:
+                    continue
+                has_task = True
+                try:
+                    items = futures[key].result()
+                except Exception as exc:  # noqa: BLE001 - keep the other kind's results
+                    errors.append({"source": source, "kind": one_kind, "message": str(exc)[:300]})
+                    continue
+                if items:
+                    groups.append(items)
+            if has_task:
+                results.extend(interleave(groups, limit))
+        else:
+            key = (source, kind)
+            if key not in futures:
+                continue
+            try:
+                results.extend(futures[key].result())
+            except Exception as exc:  # noqa: BLE001 - one failing source must not sink the rest
+                errors.append({"source": source, "kind": kind, "message": str(exc)[:300]})
 
     return {"query": query, "kind": kind, "results": results, "errors": errors}
 
@@ -475,7 +518,8 @@ def render_markdown(payload: dict) -> str:
     if payload["errors"]:
         lines.append("### Source errors")
         for error in payload["errors"]:
-            lines.append(f"- **{error['source']}**: {error['message']}")
+            label = error["source"] + (f"/{error['kind']}" if error.get("kind") else "")
+            lines.append(f"- **{label}**: {error['message']}")
         lines.append("")
 
     lines.append("Open each candidate page and confirm the licence before use. Results are candidates, not clearances.")
@@ -499,6 +543,11 @@ def parse_sources(value: str) -> list[str]:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+        except (AttributeError, ValueError, OSError):
+            pass
     parser = argparse.ArgumentParser(
         prog="scout.py",
         description="Search open media sources without API keys (Wikimedia Commons, Openverse, Internet Archive, NASA).",
