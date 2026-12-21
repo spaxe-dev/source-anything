@@ -3,18 +3,21 @@
 # SPDX-License-Identifier: Apache-2.0
 """sa.py - proactive find, inspect and download toolkit for Source Anything.
 
-Self-contained (Python 3.9+ standard library, no browser automation):
+Self-contained (Python 3.9+ standard library; no browser automation by default):
 
   find      Search YouTube + keyless open archives, grouped by shot angles.
             Optionally download the best candidates and write provenance.
   download  Download direct media, yt-dlp-supported sites, or media embedded
             in a web page (Open Graph, JSON-LD, <video>, player configs, iframes).
+            --render opts into the optional Playwright/Obscura browser fallback.
   inspect   Show embedded/direct media candidates on a page without downloading.
   doctor    Check Python, yt-dlp and ffmpeg availability.
 
 yt-dlp is the only external program used for sites that need it. If it is not
 installed, sa.py can fetch the official release binary into the user cache.
 ffmpeg is optional; it enables merged 1080p downloads and --section clipping.
+--render is optional and never needed for normal use; see
+references/optional-browser.md and browser_fetch.py.
 
 Source Anything is a sourcing tool only. It grants no licence to any footage.
 The user is responsible for determining and obtaining any permissions and for
@@ -45,6 +48,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import browser_fetch  # noqa: E402  (optional render backend; imports no third-party packages at module load)
 import embed  # noqa: E402  (local module next to this script)
 import scout  # noqa: E402
 
@@ -1157,16 +1161,45 @@ def download_embedded_page(
     max_mb: int = 0,
     allow_install: bool = True,
     timeout: int = 900,
+    render: bool = False,
+    render_backend: Optional[str] = None,
 ) -> list[dict]:
-    """Fetch a page, extract embedded media candidates, and download up to `limit`."""
-    final_page, html_text = embed.fetch_html(page_url)
-    extracted = embed.extract_embedded(html_text, final_page)
+    """Fetch (or optionally render) a page, extract embedded media, and download up to `limit`."""
+    render_hint = (
+        "re-run with --render (optional Playwright: pip install playwright && playwright install chromium, "
+        "or Obscura via OBSCURA_BIN; see references/optional-browser.md)"
+    )
+    if render:
+        rendered = browser_fetch.render_page(page_url, backend=render_backend)
+        final_page = rendered.get("final_url") or page_url
+        extracted = rendered
+    else:
+        final_page, html_text = embed.fetch_html(page_url)
+        extracted = embed.extract_embedded(html_text, final_page)
     candidates = extracted.get("candidates") or []
     if not candidates:
+        if render:
+            raise RuntimeError(
+                "rendered page exposed no direct media, stream or player iframe "
+                "(the player may be DRM-protected or MSE-only; Source Anything does not bypass DRM)"
+            )
+        if extracted.get("needs_render"):
+            raise RuntimeError(
+                "no static media found: the player needs a JavaScript render (blob:/MediaSource); " + render_hint
+            )
         raise RuntimeError(
             "no direct media, stream or player iframe found in the page HTML "
-            "(the player may need JavaScript; try a direct URL or another source)"
+            f"(the player may need JavaScript; {render_hint}, or try a direct URL or another source)"
         )
+    playable = [candidate for candidate in candidates if candidate.get("kind") != "render"]
+    if not playable:
+        reasons = "; ".join(extracted.get("render_reasons") or []) or "blob:/MediaSource player"
+        if render:
+            raise RuntimeError(
+                f"rendered page still exposed no direct media or stream ({reasons}); "
+                "the player may be DRM-protected or MSE-only — Source Anything does not bypass DRM"
+            )
+        raise RuntimeError(f"the page player needs a JavaScript render ({reasons}); " + render_hint)
     page_title = extracted.get("title") or urllib.parse.urlsplit(final_page).hostname or "embedded-media"
     license_url = extracted.get("license_url")
     license_str = DETECTED_LICENSE if license_url else None
@@ -1178,7 +1211,7 @@ def download_embedded_page(
     ytdlp: Optional[str] = None
     ytdlp_resolved = False
 
-    for candidate in candidates:
+    for candidate in playable:
         if len(records) >= limit:
             break
         kind = candidate.get("kind")
@@ -1188,6 +1221,13 @@ def download_embedded_page(
             continue
         try:
             if kind == "direct" and not section:
+                extra = {
+                    "embedded_source": source_label,
+                    "embedded_on": final_page,
+                    "page_title": page_title,
+                }
+                if render:
+                    extra["rendered"] = True
                 record = download_direct(
                     candidate_url,
                     target_dir,
@@ -1200,11 +1240,8 @@ def download_embedded_page(
                     license_url=license_url,
                     max_mb=max_mb,
                     method="embedded-direct",
-                    extra={
-                        "embedded_source": source_label,
-                        "embedded_on": final_page,
-                        "page_title": page_title,
-                    },
+                    extra=extra,
+                    require_extension=False,
                 )
             else:
                 if not ytdlp_resolved:
@@ -1229,6 +1266,8 @@ def download_embedded_page(
                 record["entry"]["embedded_on"] = final_page
                 record["entry"]["embedded_url"] = candidate_url
                 record["entry"]["page_title"] = page_title
+                if render:
+                    record["entry"]["rendered"] = True
                 if license_url:
                     if not record["entry"].get("license_url"):
                         record["entry"]["license_url"] = license_url
@@ -1286,6 +1325,8 @@ def download_any(
     limit: int = 1,
     allow_install: bool = True,
     timeout: int = 900,
+    render: bool = False,
+    render_backend: Optional[str] = None,
 ) -> list[dict]:
     """Download from a direct URL, a yt-dlp-supported site, or embedded page media."""
     url = _encode_url(url)
@@ -1293,6 +1334,22 @@ def download_any(
     if parts.scheme not in ("http", "https") or not parts.netloc:
         raise ValueError("URL must start with http:// or https://")
     section = normalize_section(section)
+
+    if render and not _looks_media(url):
+        # Explicit --render: go straight to the optional browser renderer for
+        # page URLs (direct media and stream URLs do not need a browser).
+        return download_embedded_page(
+            url,
+            out_dir,
+            limit=limit,
+            section=section,
+            max_height=max_height,
+            max_mb=max_mb,
+            allow_install=allow_install,
+            timeout=timeout,
+            render=True,
+            render_backend=render_backend,
+        )
 
     if embedded and not _looks_media(url):
         # In pure embedded mode only HTML pages are expected here; direct media
@@ -1396,6 +1453,8 @@ def download_any(
             max_mb=max_mb,
             allow_install=allow_install,
             timeout=timeout,
+            render=render,
+            render_backend=render_backend,
         )
     except embed.NotHtmlError:
         # The URL was actually a direct media endpoint without a media extension.
@@ -1849,7 +1908,12 @@ def ytdlp_probe(ytdlp: str, url: str, timeout: int = 45) -> dict:
     }
 
 
-def inspect_urls(urls: list[str], probe_ytdlp: bool = True) -> list[dict]:
+def inspect_urls(
+    urls: list[str],
+    probe_ytdlp: bool = True,
+    render: bool = False,
+    render_backend: Optional[str] = None,
+) -> list[dict]:
     ytdlp = find_ytdlp(allow_install=False) if probe_ytdlp else None
     reports: list[dict] = []
     for url in urls:
@@ -1879,6 +1943,27 @@ def inspect_urls(urls: list[str], probe_ytdlp: bool = True) -> list[dict]:
             report["candidates"] = [
                 {"url": url, "kind": "stream", "source": "url", "priority": 0, "extension": Path(parts.path).suffix.lower()}
             ]
+        elif render:
+            try:
+                rendered = browser_fetch.render_page(url, backend=render_backend)
+                report["final_url"] = rendered.get("final_url") or url
+                report["title"] = rendered.get("title")
+                report["license_url"] = rendered.get("license_url")
+                report["candidates"] = rendered.get("candidates") or []
+                report["rendered"] = True
+                report["render_backend"] = rendered.get("render_backend")
+                if not report["candidates"]:
+                    report["note"] = (
+                        "Rendered page exposed no direct media, stream or player iframe "
+                        "(the player may be DRM-protected or MSE-only); Source Anything does not bypass DRM."
+                    )
+                elif rendered.get("needs_render"):
+                    report["note"] = (
+                        "Rendered page still only exposes blob:/MediaSource playback "
+                        "(possibly DRM-protected); Source Anything does not bypass DRM."
+                    )
+            except Exception as exc:  # noqa: BLE001
+                report["error"] = str(exc)[:600]
         else:
             try:
                 final_url, html_text = embed.fetch_html(url)
@@ -1887,10 +1972,24 @@ def inspect_urls(urls: list[str], probe_ytdlp: bool = True) -> list[dict]:
                 report["title"] = extracted.get("title")
                 report["license_url"] = extracted.get("license_url")
                 report["candidates"] = extracted.get("candidates") or []
+                kinds = {item.get("kind") for item in report["candidates"]}
+                if extracted.get("needs_render"):
+                    report["needs_render"] = True
                 if not report["candidates"]:
+                    if extracted.get("needs_render"):
+                        report["note"] = (
+                            "Player uses blob:/MediaSource (JavaScript-only); re-run with --render "
+                            "(optional Playwright/Obscura) to capture media URLs."
+                        )
+                    else:
+                        report["note"] = (
+                            "No media found in the page HTML (the player may be JavaScript-only); "
+                            "retry with --render (optional Playwright/Obscura) or check whether yt-dlp supports this URL."
+                        )
+                elif "direct" not in kinds and "stream" not in kinds and extracted.get("needs_render"):
                     report["note"] = (
-                        "No media found in the page HTML (the player may be JavaScript-only); "
-                        "yt-dlp may still support this URL."
+                        "Static extraction only found player metadata; the page also uses blob:/MediaSource "
+                        "playback, so --render may capture the actual media."
                     )
             except embed.NotHtmlError as exc:
                 report["final_url"] = exc.final_url or url
@@ -1938,6 +2037,9 @@ def render_inspect_markdown(reports: list[dict]) -> str:
         lines.append(f"- URL: {report.get('url')}")
         if report.get("final_url") and report.get("final_url") != report.get("url"):
             lines.append(f"- Final URL: {report['final_url']}")
+        if report.get("rendered"):
+            backend_name = report.get("render_backend") or "optional backend"
+            lines.append(f"- Rendered: yes ({backend_name})")
         if report.get("license_url"):
             lines.append(f"- Licence link detected: {report['license_url']}")
         if report.get("note"):
@@ -2102,12 +2204,14 @@ def cmd_download(args: argparse.Namespace) -> int:
                 max_mb=args.max_mb,
                 limit=args.limit,
                 allow_install=not args.no_install,
+                render=bool(getattr(args, "render", False)),
+                render_backend=getattr(args, "render_backend", None),
             )
             all_records.extend(records)
             for record in records:
                 eprint(f"[sa] saved {record['path']}")
         except Exception as exc:  # noqa: BLE001
-            errors.append({"url": url, "message": str(exc)[:400]})
+            errors.append({"url": url, "message": str(exc)[:600]})
             eprint(f"[sa] failed: {exc}")
     payload: dict = {
         "downloads": all_records,
@@ -2138,7 +2242,11 @@ def cmd_download(args: argparse.Namespace) -> int:
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
-    reports = inspect_urls(args.urls)
+    reports = inspect_urls(
+        args.urls,
+        render=bool(getattr(args, "render", False)),
+        render_backend=getattr(args, "render_backend", None),
+    )
     if args.json:
         print_json({"pages": reports})
     else:
@@ -2187,8 +2295,10 @@ def build_parser() -> argparse.ArgumentParser:
         "  sa.py find \"Lewis Hamilton's best shots\" --pack motorsport --per-angle 3\n"
         "  sa.py find \"cricket world cup final\" --pack cricket --download 1 --download-open 2\n"
         "  sa.py inspect https://example.com/article\n"
+        "  sa.py inspect https://example.com/js-player --render\n"
         "  sa.py download https://www.youtube.com/watch?v=ID --section 00:04:25-00:04:43\n"
         "  sa.py download https://example.com/article --embedded\n"
+        "  sa.py download https://example.com/js-player --render --limit 2\n"
         "  sa.py doctor --install\n"
     )
     parser = argparse.ArgumentParser(
@@ -2196,6 +2306,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Find, inspect and download footage from YouTube, open archives and embedded web players. "
             "Self-contained Python; yt-dlp is auto-provisioned if missing; ffmpeg is optional. "
+            "Static page extraction needs no browser; --render opts into an optional Playwright or Obscura backend. "
             "Source Anything grants no licence — the user is responsible for how downloaded media is used."
         ),
         epilog=epilog,
@@ -2227,18 +2338,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_find.add_argument("--json", action="store_true", help="emit machine-readable JSON (downloads go to stderr)")
     p_find.set_defaults(func=cmd_find)
 
+    render_backend_help = (
+        "optional backend for --render: auto (default/env), playwright or obscura "
+        f"(default: {browser_fetch.RENDER_BACKEND_ENV} or auto)"
+    )
     p_download = sub.add_parser(
         "download",
         help="download direct media, yt-dlp-supported URLs, or media embedded in a page",
-        description="Download footage. Auto mode handles direct files, yt-dlp-supported sites and embedded-page fallback.",
+        description=(
+            "Download footage. Auto mode handles direct files, yt-dlp-supported sites and embedded-page fallback. "
+            "--render uses an optional Playwright/Obscura browser for JavaScript-only players."
+        ),
     )
     p_download.add_argument("urls", nargs="+", metavar="URL", help="page or direct media URL")
     p_download.add_argument("--out", default="downloads", help="output directory (default: downloads)")
     p_download.add_argument("--embedded", action="store_true", help="parse the page HTML for embedded media instead of letting yt-dlp handle the page URL first")
+    p_download.add_argument("--render", action="store_true", help="render the page with an optional browser backend (Playwright or Obscura) before extracting media; never required for normal use")
+    p_download.add_argument("--render-backend", choices=browser_fetch.BACKENDS, default=None, metavar="NAME", help=render_backend_help)
     p_download.add_argument("--section", metavar="START-END", help="download only this time range (needs ffmpeg), e.g. 00:04:25-00:04:43")
     p_download.add_argument("--max-height", type=int, default=1080, metavar="P", help="max video height for yt-dlp downloads (default: 1080)")
     p_download.add_argument("--max-mb", type=int, default=0, metavar="N", help="max file size in MB for direct downloads; 0 = unlimited (default: 0)")
-    p_download.add_argument("--limit", type=int, default=1, metavar="N", help="with --embedded, download up to N embedded candidates (default: 1)")
+    p_download.add_argument("--limit", type=int, default=1, metavar="N", help="with --embedded or --render, download up to N embedded candidates (default: 1)")
     p_download.add_argument("--no-install", action="store_true", help="do not auto-install yt-dlp if missing")
     p_download.add_argument("--json", action="store_true", help="emit machine-readable JSON (progress goes to stderr)")
     p_download.set_defaults(func=cmd_download)
@@ -2246,9 +2366,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_inspect = sub.add_parser(
         "inspect",
         help="list embedded/direct media candidates on a page without downloading",
-        description="Inspect a page's HTML for embedded/direct media candidates and licence links (no browser automation).",
+        description=(
+            "Inspect a page's embedded/direct media candidates and licence links. Static HTML is parsed by default "
+            "(no browser automation); --render opts into an optional Playwright or Obscura backend for JavaScript-only players."
+        ),
     )
     p_inspect.add_argument("urls", nargs="+", metavar="URL")
+    p_inspect.add_argument("--render", action="store_true", help="render the page with an optional browser backend (Playwright or Obscura) before extracting media; never required for normal use")
+    p_inspect.add_argument("--render-backend", choices=browser_fetch.BACKENDS, default=None, metavar="NAME", help=render_backend_help)
     p_inspect.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     p_inspect.set_defaults(func=cmd_inspect)
 
