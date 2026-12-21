@@ -1565,28 +1565,15 @@ def _filter_open_results(results: list[dict], subject: str) -> list[dict]:
     """Drop open-source hits whose titles ignore the subject, then rank the rest.
 
     Archive and NASA keyword search match descriptions, which produces noisy
-    candidates (a turboprop model for "Lewis Hamilton"). Requiring most subject
-    tokens in the title keeps the list focused; title precision decides order.
-    scout.py itself stays unfiltered.
+    candidates (a turboprop model for "Lewis Hamilton"). Requiring significant
+    subject tokens in the title keeps the list focused; ordering then comes from
+    ``scout.rank_open_results`` (source reliability plus title/metadata
+    relevance, best across alias/translation variants). Nothing is hidden or
+    blocked on licensing grounds; returned fields are unchanged.
     """
-    subject_tokens = _query_tokens(subject)
-    if not subject_tokens:
+    if not scout.tokenize(subject):
         return results
-    required = max(1, math.ceil(len(subject_tokens) * 0.6))
-    subject_lower = subject.lower()
-    scored: list[tuple[float, int, dict]] = []
-    for position, item in enumerate(results):
-        title = (item.get("title") or "").lower()
-        title_tokens = _query_tokens(title)
-        hits = sum(1 for token in subject_tokens if token in title_tokens)
-        if hits < required:
-            continue
-        coverage = hits / len(subject_tokens)
-        precision = hits / max(1, len(title_tokens))
-        phrase = 1.0 if subject_lower in title else 0.0
-        scored.append((3.0 * coverage + 2.0 * precision + phrase, position, item))
-    scored.sort(key=lambda triple: (-triple[0], triple[1]))
-    return [item for _, _, item in scored]
+    return scout.rank_open_results(results, subject, min_coverage=0.6)
 
 
 def run_find(
