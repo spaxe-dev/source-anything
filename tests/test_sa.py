@@ -1590,5 +1590,336 @@ class StockFindTests(unittest.TestCase):
                 os.chdir(cwd)
 
 
+class OpenArchiveGateTests(unittest.TestCase):
+    @staticmethod
+    def _result(source, title, page_url, media_url, license_text, width=None, height=None, license_url=None, duration=100, **extra):
+        item = {
+            "source": source,
+            "kind": "video",
+            "title": title,
+            "page_url": page_url,
+            "media_url": media_url,
+            "license": license_text,
+            "license_url": license_url,
+            "duration": duration,
+        }
+        if width is not None:
+            item["width"] = width
+        if height is not None:
+            item["height"] = height
+        item.update(extra)
+        return item
+
+    def _fake_download_open(self, picked, picked_kwargs):
+        def fake(result, out_dir, **kwargs):
+            picked.append(result)
+            picked_kwargs.append(kwargs)
+            name = "picked.mp4"
+            entry = {
+                "file": name,
+                "source_url": result.get("page_url"),
+                "direct_url": result.get("media_url"),
+                "title": result.get("title"),
+                "publisher": result.get("provider") or result.get("source"),
+                "creator": result.get("author"),
+                "license": result.get("license"),
+                "license_url": result.get("license_url"),
+                "rights_note": sa.RIGHTS_NOTE,
+                "section": None,
+                "method": "open-direct",
+                "downloaded_at": "2026-12-21T00:00:00Z",
+                "bytes": 10,
+                "open_pick_reason": kwargs.get("pick_reason"),
+            }
+            return {"entry": entry, "path": str(Path(out_dir) / name)}
+
+        return fake
+
+    def test_open_auto_download_applies_min_height_and_picks_hd_public_domain(self) -> None:
+        archive_sd = self._result(
+            "archive", "After theThe San Francisco Earthquake 1906",
+            "https://archive.org/details/afterthe", "https://archive.org/download/afterthe/film.mp4",
+            "CC BY 3.0", 320, 240, "https://creativecommons.org/licenses/by/3.0/", duration=129,
+            size_bytes=10000000,
+        )
+        wikimedia_hd = self._result(
+            "wikimedia", "San Francisco earthquake and fire, April 18, 1906.webm",
+            "https://commons.wikimedia.org/wiki/File:Fire.webm", "https://upload.wikimedia.org/fire.webm",
+            "Public domain", 1920, 1080, duration=757, size_bytes=500000000,
+        )
+        archive_hd = self._result(
+            "archive", "San Francisco earthquake and fire, April 18, 1906",
+            "https://archive.org/details/loc-film", "https://archive.org/download/loc-film/film.mp4",
+            "Public domain. American film first published before 1926. Library of Congress catalog.",
+            1440, 1080, "https://creativecommons.org/publicdomain/mark/1.0/", duration=759,
+            license_spdx="PDM-1.0",
+        )
+        open_payload = {
+            "query": "1906 San Francisco earthquake",
+            "kind": "video",
+            "results": [archive_sd, wikimedia_hd, archive_hd],
+            "errors": [],
+        }
+        picked: list[dict] = []
+        picked_kwargs: list[dict] = []
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            sa.scout, "scout", return_value=open_payload
+        ), mock.patch.object(
+            sa, "download_open_result", side_effect=self._fake_download_open(picked, picked_kwargs)
+        ):
+            payload = sa.run_find(
+                "1906 San Francisco earthquake",
+                sources=["wikimedia", "archive"],
+                kind="video",
+                download_open_n=1,
+                min_height=480,
+                out_dir=str(Path(tmp) / "out"),
+                allow_install=False,
+            )
+        self.assertEqual(len(picked), 1)
+        self.assertEqual(picked[0]["source"], "wikimedia")
+        self.assertEqual((picked[0]["width"], picked[0]["height"]), (1920, 1080))
+        self.assertIn("open licence [public_domain]", picked_kwargs[0]["pick_reason"])
+        self.assertIn("1920x1080", picked_kwargs[0]["pick_reason"])
+        self.assertIn("quality", picked_kwargs[0]["pick_reason"])
+        self.assertEqual(payload["open"]["results"][0]["source"], "wikimedia")
+        self.assertEqual(payload["open"]["results"][0]["license_subtier"], "public_domain")
+        self.assertIn("low-resolution penalty", payload["open"]["results"][-1]["rank_reason"])
+        skip_by_url = {skip.get("url"): skip for skip in payload["download_skips"]}
+        self.assertIn("https://archive.org/details/afterthe", skip_by_url)
+        skip = skip_by_url["https://archive.org/details/afterthe"]
+        self.assertEqual(skip["height"], 240)
+        self.assertTrue(any("below --min-height 480px" in reason for reason in skip["reasons"]))
+        self.assertIn("rank_reason", skip)
+        sd_item = next(item for item in payload["open"]["results"] if item["source"] == "archive" and item.get("height") == 240)
+        self.assertEqual(sd_item["download_skipped"]["reason"], "resolution_limit")
+        markdown = sa.render_find_markdown(payload)
+        self.assertIn("download skipped:", markdown)
+        self.assertIn("Auto-download skips", markdown)
+
+    def test_open_auto_download_allows_unknown_dimensions_with_note(self) -> None:
+        unknown = self._result(
+            "wikimedia", "Lewis Hamilton polo clip",
+            "https://commons.wikimedia.org/wiki/File:Polo.webm", "https://upload.wikimedia.org/polo.webm",
+            "Public domain", duration=30,
+        )
+        open_payload = {"query": "Lewis Hamilton", "kind": "video", "results": [unknown], "errors": []}
+        picked: list[dict] = []
+        picked_kwargs: list[dict] = []
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            sa.scout, "scout", return_value=open_payload
+        ), mock.patch.object(
+            sa, "download_open_result", side_effect=self._fake_download_open(picked, picked_kwargs)
+        ):
+            payload = sa.run_find(
+                "Lewis Hamilton", sources=["wikimedia"], kind="video", download_open_n=1,
+                out_dir=str(Path(tmp) / "out"), allow_install=False,
+            )
+        self.assertEqual(len(picked), 1)
+        self.assertIn("resolution unknown; --min-height could not be verified", picked_kwargs[0]["pick_reason"])
+        self.assertTrue(payload["open"]["download_notes"])
+        self.assertIn("resolution unknown", payload["open"]["results"][0]["download_note"])
+        self.assertIn("resolution unknown", " ".join(payload["downloads"][0]["notes"]))
+        self.assertEqual(payload["verification"]["min_height"], 1080)
+
+    def test_open_min_height_auto_is_480_for_archive_and_1080_for_modern(self) -> None:
+        def open_payload_for(title):
+            return {
+                "query": title,
+                "kind": "video",
+                "results": [self._result(
+                    "archive", title,
+                    "https://archive.org/details/x", "https://archive.org/download/x/f.mp4",
+                    "Public domain", 640, 480, duration=60,
+                )],
+                "errors": [],
+            }
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            sa.scout, "scout", side_effect=lambda *a, **k: open_payload_for("San Francisco 1906 earthquake film")
+            if a and "1906" in str(a[0]) else open_payload_for("Lewis Hamilton polo clip")
+        ), mock.patch.object(sa, "download_open_result") as downloader:
+            archive_payload = sa.run_find(
+                "1906 San Francisco earthquake", sources=["archive"], kind="video",
+                download_open_n=1, dry_run=True, out_dir=str(Path(tmp) / "archive"),
+                allow_install=False,
+            )
+            modern_payload = sa.run_find(
+                "Lewis Hamilton", sources=["archive"], kind="video",
+                download_open_n=1, dry_run=True, out_dir=str(Path(tmp) / "modern"),
+                allow_install=False,
+            )
+        self.assertEqual(archive_payload["verification"]["min_height"], 480)
+        self.assertTrue(archive_payload["verification"]["archive_intent"])
+        self.assertEqual(modern_payload["verification"]["min_height"], 1080)
+        self.assertFalse(modern_payload["verification"]["archive_intent"])
+        self.assertEqual(archive_payload["open"]["min_height"], 480)
+        self.assertEqual(modern_payload["open"]["min_height"], 1080)
+        self.assertEqual(len(archive_payload["plan"]), 1)
+        self.assertEqual(archive_payload["plan"][0]["source"], "archive")
+        self.assertEqual(modern_payload["plan"], [])
+        self.assertTrue(any(
+            "below --min-height 1080px" in reason
+            for skip in modern_payload["download_skips"]
+            for reason in skip.get("reasons") or []
+        ))
+        downloader.assert_not_called()
+
+
+class FindBudgetDryRunTests(unittest.TestCase):
+    def test_dry_run_plans_selections_and_projected_sizes_without_fetching(self) -> None:
+        open_item = {
+            "source": "wikimedia", "kind": "video",
+            "title": "Lewis Hamilton polo clip",
+            "page_url": "https://commons.wikimedia.org/wiki/File:Polo.webm",
+            "media_url": "https://upload.wikimedia.org/polo.webm",
+            "license": "Public domain", "width": 1920, "height": 1080, "duration": 60,
+            "size_bytes": 200 * 1024 * 1024,
+        }
+        raw = [{
+            "id": "dry00000001", "title": "Lewis Hamilton Onboard Pole Lap",
+            "channel": "FORMULA 1", "verified": True,
+            "duration": 60, "views": 100, "width": 1920, "height": 1080,
+            "url": "https://www.youtube.com/watch?v=dry00000001",
+        }]
+        open_payload = {"query": "Lewis Hamilton", "kind": "video", "results": [open_item], "errors": []}
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            with mock.patch.object(sa, "find_ytdlp", return_value="/fake/yt-dlp"), mock.patch.object(
+                sa, "yt_search", return_value=[dict(raw[0])]
+            ), mock.patch.object(sa.scout, "scout", return_value=open_payload), mock.patch.object(
+                sa, "download_via_ytdlp"
+            ) as youtube_downloader, mock.patch.object(sa, "download_open_result") as open_downloader:
+                payload = sa.run_find(
+                    "Lewis Hamilton", angles_arg="onboard",
+                    sources=["youtube", "wikimedia"], kind="video", per_angle=1,
+                    download_n=1, download_open_n=1, dry_run=True,
+                    out_dir=str(out_dir), allow_install=False,
+                )
+            youtube_downloader.assert_not_called()
+            open_downloader.assert_not_called()
+            self.assertFalse(out_dir.exists())
+            self.assertFalse((out_dir / "sources.json").exists())
+        self.assertTrue(payload["dry_run"])
+        self.assertEqual(payload["downloads"], [])
+        self.assertEqual(len(payload["plan"]), 2)
+        sources = {item["source"] for item in payload["plan"]}
+        self.assertEqual(sources, {"youtube", "wikimedia"})
+        open_plan = next(item for item in payload["plan"] if item["source"] == "wikimedia")
+        self.assertEqual(open_plan["projected_bytes"], 200 * 1024 * 1024)
+        youtube_plan = next(item for item in payload["plan"] if item["source"] == "youtube")
+        self.assertGreater(youtube_plan["projected_bytes"], 0)
+        self.assertTrue(payload["budget"]["projected"])
+        self.assertEqual(
+            payload["projected_total_bytes"], 200 * 1024 * 1024 + youtube_plan["projected_bytes"]
+        )
+        json.dumps(payload)
+        markdown = sa.render_find_markdown(payload)
+        self.assertIn("### Dry run — projected downloads (2)", markdown)
+        self.assertIn("Projected total:", markdown)
+        self.assertIn("nothing was downloaded", markdown)
+        self.assertIn("projected 200.0 MB", markdown)
+
+    def test_total_budget_skips_projected_over_budget_candidate_with_bytes(self) -> None:
+        raw = [
+            {
+                "id": "long0000001", "title": "Lewis Hamilton Onboard Pole Lap Long",
+                "channel": "FORMULA 1", "verified": True,
+                "duration": 1800, "views": 100, "width": 1920, "height": 1080,
+                "url": "https://www.youtube.com/watch?v=long0000001",
+            },
+            {
+                "id": "short000002", "title": "Lewis Hamilton Onboard Pole Lap Short",
+                "channel": "FORMULA 1", "verified": True,
+                "duration": 60, "views": 90, "width": 1920, "height": 1080,
+                "url": "https://www.youtube.com/watch?v=short000002",
+            },
+        ]
+        downloaded: list[str] = []
+
+        def fake_download(url, target_dir, **kwargs):
+            downloaded.append(url)
+            name = "short.mp4"
+            return {
+                "entry": {
+                    "file": name,
+                    "source_url": url,
+                    "title": "Lewis Hamilton Onboard Pole Lap Short",
+                    "publisher": "FORMULA 1", "creator": "FORMULA 1",
+                    "license": sa.NO_LICENSE, "license_url": None,
+                    "rights_note": sa.RIGHTS_NOTE, "section": None,
+                    "method": "yt-dlp", "downloaded_at": "2026-12-21T00:00:00Z",
+                    "bytes": 100,
+                },
+                "path": str(Path(target_dir) / name),
+            }
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            sa, "find_ytdlp", return_value="/fake/yt-dlp"
+        ), mock.patch.object(sa, "yt_search", return_value=[dict(item) for item in raw]), mock.patch.object(
+            sa, "download_via_ytdlp", side_effect=fake_download
+        ):
+            payload = sa.run_find(
+                "Lewis Hamilton", angles_arg="onboard", sources=["youtube"], per_angle=2,
+                download_n=2, min_confidence=0.0, total_mb=50,
+                out_dir=str(Path(tmp) / "out"), allow_install=False,
+            )
+        self.assertEqual(downloaded, ["https://www.youtube.com/watch?v=short000002"])
+        self.assertEqual(len(payload["downloads"]), 1)
+        budget_skips = payload["budget"]["skips"]
+        self.assertEqual(len(budget_skips), 1)
+        skip = budget_skips[0]
+        self.assertEqual(skip["reason"], "total_budget")
+        self.assertEqual(skip["limit_type"], "total_mb")
+        self.assertEqual(skip["limit"], 50)
+        self.assertEqual(skip["url"], "https://www.youtube.com/watch?v=long0000001")
+        self.assertGreater(skip["projected_bytes"], 50 * 1024 * 1024)
+        self.assertIn("--total-mb 50", skip["message"])
+        self.assertTrue(any(item.get("reason") == "total_budget" for item in payload["download_skips"]))
+        long_candidate = next(
+            cand for cand in payload["angles"][0]["candidates"] if cand["id"] == "long0000001"
+        )
+        self.assertEqual(long_candidate["download_skipped"]["reason"], "total_budget")
+        self.assertEqual(long_candidate["download_skipped"]["projected_bytes"], skip["projected_bytes"])
+        self.assertEqual(payload["budget"]["total_mb"], 50)
+        self.assertEqual(payload["budget"]["used_bytes"], 100)
+        self.assertIn("projected", sa.render_find_markdown(payload))
+
+    def test_section_collision_suffix_is_a_new_manifest_asset(self) -> None:
+        def entry(name):
+            return {
+                "file": name,
+                "source_url": "https://example.test/video.mp4",
+                "direct_url": "https://example.test/video.mp4",
+                "title": "Section clip",
+                "publisher": "example.test",
+                "creator": "example.test",
+                "license": sa.NO_LICENSE,
+                "license_url": None,
+                "rights_note": sa.RIGHTS_NOTE,
+                "section": "00:00:01-00:00:02",
+                "method": "partial-mp4",
+                "downloaded_at": "2026-12-21T00:00:00Z",
+                "bytes": 10,
+                "angle": None,
+                "shot": None,
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            first_name = "clip [00.00.01-00.00.02].mp4"
+            second_name = "clip [00.00.01-00.00.02] (2).mp4"
+            sa.write_manifest(out, [entry(first_name)])
+            sa.write_manifest(out, [entry(second_name)])
+            manifest = json.loads((out / "sources.json").read_text(encoding="utf-8"))
+            self.assertEqual([asset["file"] for asset in manifest["assets"]], [first_name, second_name])
+            updated = entry(second_name)
+            updated["title"] = "Updated second clip"
+            sa.write_manifest(out, [updated])
+            manifest = json.loads((out / "sources.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(manifest["assets"]), 2)
+            self.assertEqual(manifest["assets"][1]["title"], "Updated second clip")
+
+
 if __name__ == "__main__":
     unittest.main()

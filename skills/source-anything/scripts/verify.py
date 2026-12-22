@@ -51,6 +51,9 @@ PROBE_CACHE_VERSION = 2
 DEFAULT_MIN_CONFIDENCE = 0.6
 GENERIC_MIN_CONFIDENCE = 0.42
 DEFAULT_MIN_HEIGHT = 1080
+ARCHIVE_MIN_HEIGHT = 480
+AUTO_MIN_HEIGHT = "auto"
+ARCHIVE_MAX_YEAR = 1995
 CONFIDENCE_K = 0.6
 CONFIDENCE_CENTER = 0.8
 HARD_MISMATCH_CAP = 0.6
@@ -256,6 +259,7 @@ class Intent:
     core_subject: str = ""
     soft_tokens: list[str] = field(default_factory=list)
     date_tokens: list[str] = field(default_factory=list)
+    archive: bool = False
 
     def summary(self) -> dict:
         return intent_summary(self)
@@ -1306,6 +1310,113 @@ def _classify_subject_request(
     return kind, soft_tokens, date_tokens, remaining
 
 
+_ARCHIVE_PHRASES = (
+    "library of congress",
+    "british pathé",
+    "british pathe",
+    "national archives",
+    "internet archive",
+    "archive.org",
+    "archive footage",
+    "archival footage",
+    "silent film",
+    "silent films",
+    "old footage",
+    "vintage footage",
+    "historical footage",
+    "historic footage",
+    "apollo 11",
+    "apollo xi",
+    "moon landing",
+)
+_ARCHIVE_TOKENS = {
+    "archive", "archives", "archival", "archived", "newsreel", "newsreels",
+    "historical", "historic", "prelinger", "nasa", "nara", "wikimedia",
+}
+_ARCHIVE_SOURCE_PATTERNS = (
+    re.compile(r"\blibrary of congress\b"),
+    re.compile(r"\bnasa\b"),
+    re.compile(r"\bbritish path[eé]\b"),
+    re.compile(r"\bnational archives\b"),
+    re.compile(r"\bnara\b"),
+    re.compile(r"\bap archive\b"),
+    re.compile(r"\bprelinger\b"),
+    re.compile(r"\binternet archive\b"),
+    re.compile(r"\bwikimedia\b"),
+    re.compile(r"\bmiles brothers\b"),
+)
+_ARCHIVE_YEAR_RE = re.compile(r"\b(1[5-9]\d{2})\b")
+_ARCHIVE_DECADE_RE = re.compile(r"\b(1[5-9]\d{2})s\b")
+
+
+def is_archive_request(
+    subject: str,
+    angle: Optional[str] = None,
+    user_words: Optional[str] = None,
+    *,
+    archive: bool = False,
+) -> bool:
+    """True for historical/archive-style requests (intent-sensitive defaults).
+
+    Signals: an explicit archive flag, years/decades at or before 1995,
+    archive/newsreel/historical wording, or named archive institutions
+    (Library of Congress, NASA, British Pathé, NARA, Prelinger, ...).
+    """
+    if archive:
+        return True
+    text = " ".join(
+        part for part in (str(subject or ""), str(angle or ""), str(user_words or "")) if part
+    )
+    normalized = normalize_text(text)
+    if not normalized:
+        return False
+    for match in _ARCHIVE_YEAR_RE.finditer(normalized):
+        if int(match.group(1)) <= ARCHIVE_MAX_YEAR:
+            return True
+    for match in _ARCHIVE_DECADE_RE.finditer(normalized):
+        if int(match.group(1)) <= ARCHIVE_MAX_YEAR:
+            return True
+    for phrase in _ARCHIVE_PHRASES:
+        if re.search(r"\b" + re.escape(phrase) + r"\b", normalized):
+            return True
+    tokens = set(re.findall(r"[a-z0-9]+", normalized))
+    return bool(tokens & _ARCHIVE_TOKENS)
+
+
+def archive_source_match(candidate: Any) -> bool:
+    """True when a candidate's channel/title/uploader names an archive institution."""
+    if not isinstance(candidate, dict):
+        return False
+    parts = [
+        candidate.get("channel"),
+        candidate.get("uploader"),
+        candidate.get("title"),
+        candidate.get("creator"),
+    ]
+    text = normalize_text(" ".join(str(part) for part in parts if part))
+    if not text:
+        return False
+    return any(pattern.search(text) for pattern in _ARCHIVE_SOURCE_PATTERNS)
+
+
+def resolve_min_height(value: Any, *, archive: bool = False) -> int:
+    """Resolve ``--min-height``: ``auto`` -> 480 for archive/historical, else 1080.
+
+    An explicit integer (including 0) always overrides the auto default.
+    """
+    if value is None or (isinstance(value, str) and value.strip().lower() == AUTO_MIN_HEIGHT):
+        return ARCHIVE_MIN_HEIGHT if archive else DEFAULT_MIN_HEIGHT
+    if isinstance(value, bool):
+        raise ValueError("--min-height must be 'auto' or a non-negative integer")
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise ValueError("--min-height must be 'auto' or a non-negative integer") from None
+    if number < 0:
+        raise ValueError("--min-height must be 'auto' or a non-negative integer")
+    return number
+
+
 def parse_intent(
     subject: str,
     angle: Optional[str] = None,
@@ -1313,6 +1424,7 @@ def parse_intent(
     *,
     pack: Optional[str] = None,
     shots: bool = False,
+    archive: bool = False,
 ) -> Intent:
     """Parse subject + angle + optional user words into a structured intent."""
     raw_subject = re.sub(r"\s+", " ", str(subject or "")).strip()
@@ -1443,6 +1555,9 @@ def parse_intent(
 
     # 7. Subject alias phrases (whole subject)
     alias_phrases = _alias_phrases_for(subject_tokens)
+    archive_intent = is_archive_request(
+        subject_display, angle_clean, words, archive=archive
+    )
 
     return Intent(
         raw_subject=raw_subject,
@@ -1472,6 +1587,7 @@ def parse_intent(
         core_subject=core_subject,
         soft_tokens=soft_tokens,
         date_tokens=date_tokens,
+        archive=archive_intent,
     )
 
 
@@ -1496,6 +1612,7 @@ def intent_summary(intent: Intent) -> dict:
         "sport_codes": list(intent.sport_codes),
         "matchup_sides": [list(side) for side in intent.matchup_sides],
         "shots": intent.shots,
+        "archive": bool(intent.archive),
         "duration": {
             "label": intent.duration.label,
             "ideal": [intent.duration.ideal_min, intent.duration.ideal_max],
@@ -2492,6 +2609,7 @@ def quality_info(candidate: dict, intent: Optional[Intent] = None) -> dict:
         "content_type_reasons": list(content.get("reasons") or []),
         "authentic_source": bool(content.get("authentic_source")),
         "authentic_required": bool(content.get("authentic_required")),
+        "archive_source": archive_source_match(candidate),
     }
 
 
@@ -3414,6 +3532,7 @@ def probe_video_resolution(
         "height": None,
         "thumbnail": None,
         "bitrate_kbps": None,
+        "filesize_bytes": None,
         "description": None,
         "channel": None,
         "uploader_id": None,
@@ -3448,9 +3567,9 @@ def probe_video_resolution(
         ):
             restored = dict(base)
             for key in (
-                "width", "height", "thumbnail", "bitrate_kbps", "description",
-                "channel", "uploader_id", "categories", "tags", "channel_is_verified",
-                "resolution_source",
+                "width", "height", "thumbnail", "bitrate_kbps", "filesize_bytes",
+                "description", "channel", "uploader_id", "categories", "tags",
+                "channel_is_verified", "resolution_source",
             ):
                 if key in evidence:
                     restored[key] = evidence.get(key)
@@ -3500,6 +3619,12 @@ def probe_video_resolution(
         base["error"] = detail[:240]
         return base
     width, height, thumbnail, bitrate_kbps = _parse_resolution_from_info(info)
+    filesize_bytes = None
+    for key in ("filesize_approx", "filesize"):
+        raw_size = _to_float(info.get(key))
+        if raw_size and raw_size > 0:
+            filesize_bytes = int(round(raw_size))
+            break
     description = _snippet(info.get("description"), 1200) or None
     channel = _snippet(info.get("channel") or info.get("uploader"), 200) or None
     uploader_id = _snippet(info.get("uploader_id") or info.get("channel_id"), 120) or None
@@ -3521,6 +3646,7 @@ def probe_video_resolution(
         "height": height,
         "thumbnail": thumbnail,
         "bitrate_kbps": bitrate_kbps,
+        "filesize_bytes": filesize_bytes,
         "description": description,
         "channel": channel,
         "uploader_id": uploader_id,
@@ -3535,6 +3661,7 @@ def probe_video_resolution(
         "height": height,
         "thumbnail": thumbnail,
         "bitrate_kbps": bitrate_kbps,
+        "filesize_bytes": filesize_bytes,
         "description": description,
         "channel": channel,
         "uploader_id": uploader_id,

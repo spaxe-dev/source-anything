@@ -1646,5 +1646,100 @@ class StockLaneTests(unittest.TestCase):
         self.assertIn("open tier", markdown)
 
 
+class OpenArchiveResolutionAndLicenceOrderTests(unittest.TestCase):
+    def test_sd_archive_cc_by_cannot_outrank_hd_public_domain_originals(self) -> None:
+        sd_reupload = scout.result(
+            source="archive",
+            kind="video",
+            title="After theThe San Francisco Earthquake 1906",
+            page_url="https://archive.org/details/afterthe",
+            media_url="https://archive.org/download/afterthe/film.mp4",
+            license="CC BY 3.0",
+            license_url="https://creativecommons.org/licenses/by/3.0/",
+            width=320,
+            height=240,
+            duration=129,
+        )
+        wikimedia_hd = scout.result(
+            source="wikimedia",
+            kind="video",
+            title="San Francisco earthquake and fire, April 18, 1906.webm",
+            page_url="https://commons.wikimedia.org/wiki/File:Fire.webm",
+            media_url="https://upload.wikimedia.org/fire.webm",
+            license="Public domain",
+            width=1920,
+            height=1080,
+            duration=757,
+        )
+        archive_pdm_hd = scout.result(
+            source="archive",
+            kind="video",
+            title="San Francisco earthquake and fire, April 18, 1906",
+            page_url="https://archive.org/details/loc-film",
+            media_url="https://archive.org/download/loc-film/film.mp4",
+            license="Public domain. American film first published before 1926. Library of Congress catalog.",
+            license_url="https://creativecommons.org/publicdomain/mark/1.0/",
+            width=1440,
+            height=1080,
+            duration=759,
+        )
+        ranked = scout.rank_open_results(
+            [sd_reupload, archive_pdm_hd, wikimedia_hd], "1906 San Francisco earthquake"
+        )
+        self.assertEqual(
+            [item["page_url"] for item in ranked],
+            [
+                "https://commons.wikimedia.org/wiki/File:Fire.webm",
+                "https://archive.org/details/loc-film",
+                "https://archive.org/details/afterthe",
+            ],
+        )
+        sd_evidence = scout.explain_open_result(sd_reupload, "1906 San Francisco earthquake")
+        hd_evidence = scout.explain_open_result(wikimedia_hd, "1906 San Francisco earthquake")
+        self.assertEqual(hd_evidence["license_tier"], "open")
+        self.assertEqual(hd_evidence["license_subtier"], "public_domain")
+        self.assertEqual(sd_evidence["license_subtier"], "cc_by")
+        self.assertEqual(hd_evidence["resolution_tier"], "1080p")
+        self.assertEqual(sd_evidence["resolution_tier"], "sd")
+        self.assertGreater(sd_evidence["resolution_penalty"], 0.0)
+        self.assertTrue(sd_evidence["archive_reupload"])
+        self.assertIn("1920x1080 (1080p)", hd_evidence["reason"])
+        self.assertIn("quality", hd_evidence["reason"])
+        self.assertIn("low-resolution penalty", sd_evidence["reason"])
+        # The Library of Congress film on Archive is treated as an original, not a reupload.
+        pdm_evidence = scout.explain_open_result(archive_pdm_hd, "1906 San Francisco earthquake")
+        self.assertTrue(pdm_evidence["original_source"])
+        self.assertFalse(pdm_evidence["archive_reupload"])
+
+    def test_licence_subtier_order_public_domain_over_cc_by_over_other_open(self) -> None:
+        pd_item = scout.result(
+            source="wikimedia", kind="video", title="1906 San Francisco earthquake",
+            page_url="https://commons.example/pd", license="Public domain",
+            width=1920, height=1080,
+        )
+        cc_item = scout.result(
+            source="wikimedia", kind="video", title="1906 San Francisco earthquake",
+            page_url="https://commons.example/cc", license="CC BY-SA 4.0",
+            width=1920, height=1080,
+        )
+        stock_like = scout.result(
+            source="wikimedia", kind="video", title="1906 San Francisco earthquake",
+            page_url="https://commons.example/other", license="NASA media usage guidelines",
+            width=1920, height=1080,
+        )
+        ranked = scout.rank_open_results(
+            [stock_like, cc_item, pd_item], "1906 San Francisco earthquake"
+        )
+        self.assertEqual(
+            [item["page_url"] for item in ranked],
+            ["https://commons.example/pd", "https://commons.example/cc", "https://commons.example/other"],
+        )
+        self.assertEqual(scout._item_license_subtier(pd_item), "public_domain")
+        self.assertEqual(scout._item_license_subtier(cc_item), "cc_by")
+        self.assertEqual(scout._item_license_subtier(stock_like), "open_other")
+        # license_tier values stay backward compatible.
+        self.assertEqual([item["license_tier"] for item in ranked], ["open", "open", "open"])
+
+
 if __name__ == "__main__":
     unittest.main()

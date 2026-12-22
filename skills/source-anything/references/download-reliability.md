@@ -11,6 +11,10 @@ How `sa.py download` and `sa.py find --download` fetch files without leaving bro
 | `--max-height N` | `1080` | `1080` | Cap for yt-dlp video selection (clamped to 144–4320). Same default on both commands. |
 | `--max-mb N` | `0` (off) | `0` (off) | Reject files larger than N MB on every path (direct and yt-dlp); remove output and partials. Same default on both commands; `0` = unlimited. |
 | `--max-duration SECONDS` | `0` (off) | `1800` | Reject videos longer than this; remove output and partials. `0` disables the limit. The defaults differ on purpose (see below). |
+| `--total-mb N` | — | `500` | `find` auto-download total budget across YouTube/open/research picks (projected before fetch, actual bytes counted afterwards); `0` = unlimited. Explicit `download` has no total cap and stays unlimited unless `--max-mb`/`--max-duration` is set. |
+| `--min-height P\|auto` | — | `auto` | `find` auto-selection source-height gate (auto = 1080px modern, 480px archive/historical or archive sources); applies to `--download` and `--download-open`; explicit `P` overrides and `0` disables. Explicit `download` is not gated. |
+| `--dry-run` | — | off | `find` plans auto-download selections with projected sizes, pick reasons and skip reasons without downloading media or writing files/manifests. JSON adds `dry_run`, `plan`, `projected_total_bytes`/`projected_total_mb`, `budget`. |
+| `--archive` | — | off | Treat the query as archive/historical for `find` defaults (auto `--min-height` 480px; open ranking original-source preference). |
 | `--section START-END` | off | off | Fetch only a time range. Native partial engines cover progressive MP4/MOV, HLS VOD and static DASH SegmentTemplate; other formats use yt-dlp + ffmpeg. `--max-duration` checks the clip length. |
 | `--source-page URL` | off | — | Provenance page URL for an explicit direct asset: records `origin_page`/`page_title`, fetches page title/licence evidence (Commons File pages use the MediaWiki extmetadata API; other pages use bounded static HTML extraction), and merges page-level signals as secondary evidence without overwriting platform/media primary signals. Exclusive to explicit downloads; it never refuses a download over its licence signal. |
 | `--transcode h264` | off | off | Re-encode a downloaded video to H.264/AAC MP4 when it is not already editor-ready; needs ffmpeg and ffprobe. |
@@ -22,7 +26,7 @@ How `sa.py download` and `sa.py find --download` fetch files without leaving bro
 
 **Why the duration defaults differ.** `find` downloads a batch automatically, so it defaults to an 1800 s guardrail to avoid pulling multi-hour streams unattended. `download` takes an explicit URL, so its duration limit is off (`0`) by default: changing that default would download-then-delete, or reject before download, normal full-length files that a user explicitly asked for. Both commands accept `--max-duration 0` (unlimited) or any explicit value, so you can align them per run: `find ... --max-duration 0` or `download ... --max-duration 1800`. `--max-height` (1080) and `--max-mb` (0 = unlimited) are identical on both commands.
 
-`find` skips YouTube/open/research candidates whose listed duration is already over `--max-duration` and falls through to the next candidate; skipped candidates are reported (see section 11), never silently dropped. `download` takes an explicit URL, so its duration limit is off unless you set it.
+`find` skips YouTube/open/research candidates whose listed duration is already over `--max-duration` and falls through to the next candidate; skipped candidates are reported (see section 11), never silently dropped. `download` takes an explicit URL, so its duration limit is off unless you set it. `find` keeps the 1800 s default for all intents rather than applying intent-sensitive duration defaults: the total byte budget (`--total-mb`, default 500 MB) and per-file projection now guard against multi-hour picks, while `--max-duration 600` (or another explicit value) remains the predictable override for news/event or b-roll batches.
 
 ```bash
 # Editor-ready 1080p YouTube download with a 10 minute guardrail
@@ -77,6 +81,7 @@ When `editor_ready` is `false`, `sa.py` prints a warning to stderr, the markdown
 
 - `write_manifest` reads the existing `<out>/sources.json`, appends the new entry or updates the existing entry for the same `file` (so retries, re-writes and re-downloads never duplicate a file entry, and hand-added fields such as `shot`/`beat`/`attribution` survive), then writes `sources.json` and regenerates `CREDITS.md` atomically (temp file + `os.replace`).
 - A killed, timed-out or failed later URL therefore leaves valid `sources.json`/`CREDITS.md` covering every file that already completed; no 0-byte/partial manifest is left and `CREDITS.md` is regenerated each time.
+- Manifest updates are keyed by `file`. Re-downloading something that maps to the same filename updates that entry in place (hand-added fields survive). A collision-suffixed file is a **new asset**: for example, re-running `download URL --section START-END` when the clip name already exists writes `name (2).mp4` and appends a second manifest asset instead of overwriting or merging with the first section clip. Remove or rename the earlier file if you want the next run to reuse that filename.
 - Existing top-level fields are preserved. `project` defaults to the subject for `find` (or `--project-name`) and to the first downloaded item's readable title for `download`; the output folder basename is only a last-resort fallback. Explicit `--project-name` overrides; otherwise an existing manifest `project` is kept.
 
 ### Filenames
@@ -216,6 +221,12 @@ A failed direct download removes its `.part` file for non-retryable HTTP errors,
 | Both absent | Direct downloads, resume, retries, `--max-mb`, yt-dlp single-file downloads and native `--section` MP4/MOV/HLS aligned clips work. No yt-dlp `--section`, no exact re-encode/DASH mux, no H.264 preference, no codec manifest fields, no direct duration check; yt-dlp `--max-duration` uses metadata/filter only. |
 
 `ffmpeg` and `ffprobe` are never auto-installed. Check what is available with `sa.py doctor --json`.
+
+### `find` total budget and `--dry-run`
+
+`find` auto-downloads (YouTube `--download`, open `--download-open`, research `--download-research`) share a default **500 MB** total budget (`--total-mb N`; `0` disables). Before fetching each selected candidate, `sa.py` projects its size in bytes: declared `size_bytes`/`filesize_bytes` metadata first, then bitrate metadata × duration, then a height-based bitrate estimate × duration (declared 480p ≈ 1000 kbps, 720p ≈ 2500 kbps, 1080p ≈ 4500 kbps, 1440p ≈ 8000 kbps, 2160p ≈ 16000 kbps). If the projection would exceed the remaining budget, the candidate is skipped with `reason: total_budget`, `limit_type: total_mb`, `projected_bytes`, `budget_used_bytes`, `budget_remaining_bytes` and a message in `budget.skips` and `download_skips` (also marked `download_skipped` on the candidate/result). Unknown durations/dimensions are not guessed: they pass with a `download_notes` entry saying the budget could not be projected. After each successful download the actual file bytes are counted so later picks see the real remaining budget. `sa.py download` (explicit URLs) has no total-budget cap and stays unlimited unless you pass `--max-mb`/`--max-duration`.
+
+`find --dry-run` runs the same search, verification, gates, min-height checks, budget projection and pick ordering, but calls no downloader and writes no files, manifest or `CREDITS.md`. JSON carries `dry_run: true`, `plan[]` (source, angle, url, title, `projected_bytes`, `estimated_size_source`, pick reason/notes, height/duration), `projected_total_bytes`, `projected_total_mb` and `budget`; Markdown shows `### Dry run — projected downloads (N)` with each projected size and the budget total. Explicit `download --dry-run` is not defined; use `find --dry-run` to plan batches and inspect URLs before fetching explicitly.
 
 ## 9. Safety caps and limits
 

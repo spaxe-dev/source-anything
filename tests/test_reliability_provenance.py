@@ -695,7 +695,7 @@ class LimitGuidanceAndFindReportingTests(unittest.TestCase):
             ), mock.patch.object(sa, "download_via_ytdlp", return_value=record) as downloader:
                 payload = sa.run_find(
                     "Apollo 11", sources=["youtube"], download_n=1, max_duration=0,
-                    min_confidence=0.0, out_dir=str(out), allow_install=False,
+                    min_confidence=0.0, total_mb=0, out_dir=str(out), allow_install=False,
                 )
             downloader.assert_called_once()
             self.assertEqual(len(payload["downloads"]), 1)

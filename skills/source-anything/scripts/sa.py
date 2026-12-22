@@ -235,6 +235,7 @@ DIRECT_MAX_BACKOFF = 8.0
 DIRECT_MAX_RETRY_AFTER = 30.0
 _RETRYABLE_HTTP_STATUS = {408, 425, 429}
 FIND_DEFAULT_MAX_DURATION = 1800
+FIND_DEFAULT_TOTAL_MB = 500
 DOWNLOAD_DEFAULT_MAX_DURATION = 0
 DEFAULT_MAX_HEIGHT = 1080
 DEFAULT_MAX_MB = 0
@@ -317,6 +318,152 @@ def human_count(value: Any) -> str:
     if number >= 1_000:
         return f"{number / 1_000:.1f}K"
     return str(number)
+
+
+def human_bytes(value: Any) -> str:
+    """Compact byte size label for budget/size summaries."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "?"
+    if number < 0:
+        return "?"
+    if number >= 1024 ** 3:
+        return f"{number / (1024 ** 3):.2f} GB"
+    if number >= 1024 ** 2:
+        return f"{number / (1024 ** 2):.1f} MB"
+    if number >= 1024:
+        return f"{number / 1024:.0f} KB"
+    return f"{int(number)} B"
+
+
+def parse_min_height(value: Any) -> Any:
+    """argparse type for --min-height: 'auto' or a non-negative integer."""
+    if value is None:
+        return verify.AUTO_MIN_HEIGHT
+    text = str(value).strip().lower()
+    if not text or text == verify.AUTO_MIN_HEIGHT:
+        return verify.AUTO_MIN_HEIGHT
+    try:
+        number = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            "--min-height must be 'auto' or a non-negative integer (e.g. 1080, 720, 480, 0)"
+        ) from None
+    if number < 0:
+        raise argparse.ArgumentTypeError("--min-height must be 'auto' or a non-negative integer")
+    return number
+
+
+def _estimate_bitrate_kbps(height: Any, width: Any = None) -> Optional[int]:
+    effective = 0.0
+    try:
+        h = float(height or 0)
+        w = float(width or 0)
+    except (TypeError, ValueError):
+        return None
+    if h > 0:
+        effective = h
+    elif w > 0:
+        effective = w * 9.0 / 16.0
+    if effective <= 0:
+        return None
+    if effective >= 2160:
+        return 16000
+    if effective >= 1440:
+        return 8000
+    if effective >= 1080:
+        return 4500
+    if effective >= 720:
+        return 2500
+    if effective >= 480:
+        return 1000
+    return 600
+
+
+def estimate_size_bytes(
+    *,
+    duration: Any = None,
+    width: Any = None,
+    height: Any = None,
+    bitrate_kbps: Any = None,
+    size_bytes: Any = None,
+    filesize_bytes: Any = None,
+) -> dict:
+    """Project media bytes from declared size/bitrate/duration before fetching.
+
+    Returns ``{"bytes": int | None, "source": str | None}``. Projections are
+    heuristic estimates used only for the find auto-download budget/dry-run;
+    explicit downloads remain unlimited unless --max-mb/--max-duration is set.
+    """
+    for key, value in (("declared size metadata", size_bytes), ("yt-dlp filesize metadata", filesize_bytes)):
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if number > 0:
+            return {"bytes": int(round(number)), "source": key}
+    try:
+        seconds = float(duration)
+    except (TypeError, ValueError):
+        seconds = 0.0
+    if seconds <= 0:
+        return {"bytes": None, "source": None}
+    try:
+        kbps = float(bitrate_kbps)
+    except (TypeError, ValueError):
+        kbps = 0.0
+    if kbps > 0:
+        return {
+            "bytes": int(round(kbps * 1000.0 / 8.0 * seconds)),
+            "source": f"duration {seconds:g}s x {kbps:g} kbps metadata",
+        }
+    estimated_kbps = _estimate_bitrate_kbps(height, width)
+    if not estimated_kbps:
+        return {"bytes": None, "source": None}
+    return {
+        "bytes": int(round(estimated_kbps * 1000.0 / 8.0 * seconds)),
+        "source": f"duration {seconds:g}s x {estimated_kbps} kbps height estimate",
+    }
+
+
+def _candidate_size_estimate(candidate: dict) -> dict:
+    quality = candidate.get("quality") if isinstance(candidate.get("quality"), dict) else {}
+    resolution = quality.get("resolution") if isinstance(quality.get("resolution"), dict) else {}
+    return estimate_size_bytes(
+        duration=candidate.get("duration"),
+        width=resolution.get("width") or candidate.get("width"),
+        height=resolution.get("height") or candidate.get("height"),
+        bitrate_kbps=candidate.get("bitrate_kbps"),
+        size_bytes=candidate.get("size_bytes"),
+        filesize_bytes=candidate.get("filesize_bytes"),
+    )
+
+
+def _open_result_size_estimate(result: dict) -> dict:
+    return estimate_size_bytes(
+        duration=result.get("duration"),
+        width=result.get("width"),
+        height=result.get("height"),
+        bitrate_kbps=result.get("bitrate_kbps"),
+        size_bytes=result.get("size_bytes"),
+    )
+
+
+def _research_size_estimate(candidate: dict) -> dict:
+    return estimate_size_bytes(
+        duration=candidate.get("duration"),
+        width=candidate.get("width"),
+        height=candidate.get("height"),
+        size_bytes=candidate.get("size_bytes") or candidate.get("size") or candidate.get("content_length"),
+    )
+
+
+def _resolution_gate_reason(label: str, min_height: int) -> str:
+    reason = f"resolution {label} below --min-height {int(min_height)}px"
+    if int(min_height) > verify.ARCHIVE_MIN_HEIGHT:
+        reason += "; use --min-height 480 (or 720) for archive footage"
+    return reason
 
 
 def print_json(payload: Any) -> None:
@@ -1230,7 +1377,7 @@ def _auto_download_gate(
                 label = resolution.get("label") or (
                     f"{width}x{int(height)}" if width else f"{int(height)}p"
                 )
-                reasons.append(f"resolution {label} below --min-height {int(min_height)}p")
+                reasons.append(_resolution_gate_reason(label, int(min_height)))
         else:
             notes.append("resolution unknown; --min-height could not be verified")
     if intent is not None:
@@ -1375,6 +1522,9 @@ def _probe_finalist_resolutions(
         bitrate = probe.get("bitrate_kbps")
         if isinstance(bitrate, (int, float)) and not isinstance(bitrate, bool) and bitrate > 0:
             candidate["bitrate_kbps"] = round(float(bitrate), 1)
+        filesize = probe.get("filesize_bytes")
+        if isinstance(filesize, (int, float)) and not isinstance(filesize, bool) and filesize > 0:
+            candidate["filesize_bytes"] = int(round(float(filesize)))
         description = probe.get("description")
         if isinstance(description, str) and description.strip() and not candidate.get("description"):
             candidate["description"] = description.strip()[:1200]
@@ -1460,6 +1610,7 @@ def _rank_by_angles(
     pack: Optional[str] = None,
     shots: bool = False,
     user_words: Optional[str] = None,
+    archive: bool = False,
 ) -> tuple[list[dict], dict[Optional[str], verify.Intent]]:
     """Verify every candidate against its angle intent, then fill angle slots.
 
@@ -1470,7 +1621,9 @@ def _rank_by_angles(
     intents: dict[Optional[str], verify.Intent] = {}
     verified: list[tuple[Optional[str], dict, dict]] = []
     for angle in angles_effective:
-        intent = verify.parse_intent(subject, angle, user_words, pack=pack, shots=shots)
+        intent = verify.parse_intent(
+            subject, angle, user_words, pack=pack, shots=shots, archive=archive
+        )
         intents[angle] = intent
         for entry in raw_by_angle.get(angle) or []:
             verified.append((angle, entry, verify.verify_candidate(entry, intent)))
@@ -4441,9 +4594,18 @@ def _annotate_open_results(results: list[dict], subject: str) -> list[dict]:
             item["license_tier"] = evidence.get("license_tier")
         if not item.get("license_spdx"):
             item["license_spdx"] = evidence.get("license_spdx")
+        item["license_subtier"] = evidence.get("license_subtier")
+        item["resolution_tier"] = evidence.get("resolution_tier")
+        item["resolution_penalty"] = evidence.get("resolution_penalty")
+        item["original_source"] = evidence.get("original_source")
+        item["archive_reupload"] = evidence.get("archive_reupload")
         item["rank_score"] = evidence.get("score")
         item["rank_reason"] = evidence.get("reason")
         item["downloadable"] = open_result_has_usable_media(item)
+        size = _open_result_size_estimate(item)
+        if size.get("bytes") is not None:
+            item["estimated_bytes"] = size["bytes"]
+            item["estimated_size_source"] = size.get("source")
     return results
 
 
@@ -4587,7 +4749,7 @@ def run_find(
     max_height: int = DEFAULT_MAX_HEIGHT,
     max_mb: int = DEFAULT_MAX_MB,
     min_confidence: Optional[float] = None,
-    min_height: int = verify.DEFAULT_MIN_HEIGHT,
+    min_height: Any = verify.AUTO_MIN_HEIGHT,
     allow_install: bool = True,
     timeout: int = 900,
     transcode: Optional[str] = None,
@@ -4601,6 +4763,9 @@ def run_find(
     download_commentary: bool = False,
     entity_override: Optional[str] = None,
     probe_probable_official: bool = False,
+    archive: bool = False,
+    total_mb: int = FIND_DEFAULT_TOTAL_MB,
+    dry_run: bool = False,
 ) -> dict:
     scout.load_project_env()
     subject, auto_shots = split_best_shots_subject(subject_arg)
@@ -4635,10 +4800,20 @@ def run_find(
             min_confidence = max(0.0, min(1.0, float(min_confidence)))
         except (TypeError, ValueError):
             min_confidence = None
+    archive = bool(archive)
+    dry_run = bool(dry_run)
     try:
-        min_height = max(0, int(min_height))
+        total_mb = max(0, int(total_mb or 0))
     except (TypeError, ValueError):
-        min_height = verify.DEFAULT_MIN_HEIGHT
+        total_mb = FIND_DEFAULT_TOTAL_MB
+    min_height_auto = (
+        min_height is None
+        or (isinstance(min_height, str) and min_height.strip().lower() == verify.AUTO_MIN_HEIGHT)
+    )
+    if min_height_auto:
+        min_height_explicit: Optional[int] = None
+    else:
+        min_height_explicit = verify.resolve_min_height(min_height, archive=False)
     research_limit = max(1, min(50, int(research_limit)))
 
     stock_info = scout.stock_guidance(subject)
@@ -4752,7 +4927,24 @@ def run_find(
         pack=pack_name,
         shots=shots_intent,
         user_words=user_words,
+        archive=archive,
     )
+    archive_intent = bool(archive or any(intent.archive for intent in intents.values()))
+    if min_height_explicit is not None:
+        effective_min_height = min_height_explicit
+    else:
+        effective_min_height = (
+            verify.ARCHIVE_MIN_HEIGHT if archive_intent else verify.DEFAULT_MIN_HEIGHT
+        )
+
+    def _gate_min_height_for(candidate: dict) -> int:
+        if min_height_explicit is not None:
+            return min_height_explicit
+        if archive_intent:
+            return verify.ARCHIVE_MIN_HEIGHT
+        if verify.archive_source_match(candidate):
+            return verify.ARCHIVE_MIN_HEIGHT
+        return verify.DEFAULT_MIN_HEIGHT
     probe_stats = {"probed": 0, "resolved": 0, "failed": 0, "cached": 0}
     if do_youtube and ytdlp:
         probe_stats = _probe_finalist_resolutions(
@@ -4776,20 +4968,33 @@ def run_find(
     for angle, angle_obj in zip(angles_effective, angle_payloads):
         intent = intents.get(angle)
         for candidate in angle_obj.get("candidates") or []:
+            gate_min_height = _gate_min_height_for(candidate)
             gate = _auto_download_gate(
                 candidate,
                 min_confidence=min_confidence,
-                min_height=min_height,
+                min_height=gate_min_height,
                 max_duration=max_duration,
                 intent=intent,
                 download_commentary=bool(download_commentary),
             )
+            notes = list(gate["notes"])
+            if (
+                min_height_auto
+                and not archive_intent
+                and gate_min_height == verify.ARCHIVE_MIN_HEIGHT
+                and verify.DEFAULT_MIN_HEIGHT != verify.ARCHIVE_MIN_HEIGHT
+            ):
+                notes.append(
+                    "archive source; --min-height auto resolved to "
+                    f"{verify.ARCHIVE_MIN_HEIGHT}px"
+                )
             candidate["auto_download"] = {
                 "eligible": gate["allowed"],
                 "reasons": gate["reasons"],
-                "notes": gate["notes"],
+                "notes": notes,
                 "min_confidence": gate["min_confidence"],
-                "min_height": min_height,
+                "min_height": gate_min_height,
+                "min_height_mode": "auto" if min_height_auto else "explicit",
                 "download_commentary": bool(download_commentary),
                 "authentic_required": gate.get("authentic_required", False),
                 "authentic_source": gate.get("authentic_source", False),
@@ -4797,6 +5002,9 @@ def run_find(
                 "thumbnail": gate.get("thumbnail"),
                 "needs_visual_review": True,
             }
+            size = _candidate_size_estimate(candidate)
+            candidate["estimated_bytes"] = size.get("bytes")
+            candidate["estimated_size_source"] = size.get("source")
 
     base_intent = intents[angles_effective[0]].summary() if angles_effective else None
     payload: dict = {
@@ -4820,6 +5028,12 @@ def run_find(
             "resolution_resolved": probe_stats.get("resolved", 0),
             "resolution_probe_failures": probe_stats.get("failed", 0),
             "download_commentary": bool(download_commentary),
+            "min_height": effective_min_height,
+            "min_height_requested": min_height if isinstance(min_height, (str, int)) else verify.AUTO_MIN_HEIGHT,
+            "min_height_mode": "auto" if min_height_auto else "explicit",
+            "archive_intent": archive_intent,
+            "total_mb": total_mb,
+            "dry_run": dry_run,
             "intent": base_intent,
         },
     }
@@ -4829,6 +5043,20 @@ def run_find(
         payload["research"] = research_payload
         errors.extend(_group_research_errors(research_payload.get("errors") or []))
 
+    if dry_run:
+        payload["dry_run"] = True
+        payload["plan"] = []
+        payload["projected_total_bytes"] = 0
+        payload["projected_total_mb"] = 0.0
+        payload["budget"] = {
+            "total_mb": total_mb,
+            "total_bytes": total_mb * 1024 * 1024 if total_mb > 0 else 0,
+            "used_bytes": 0,
+            "remaining_bytes": total_mb * 1024 * 1024 if total_mb > 0 else None,
+            "unlimited": total_mb <= 0,
+            "projected": True,
+            "skipped": [],
+        }
     if download_n <= 0 and download_open_n <= 0 and download_research_n <= 0:
         return payload
 
@@ -4842,10 +5070,89 @@ def run_find(
     download_errors: list[dict] = []
     download_skips: list[dict] = []
     limit_skips: list[dict] = []
+    total_bytes = total_mb * 1024 * 1024 if total_mb > 0 else 0
+    budget_used = {"bytes": 0}
+    budget_skips: list[dict] = []
+    plan: list[dict] = []
+    download_notes: list[dict] = []
     clean_project = _one_line(project_name, 120)
     find_project = clean_project or subject
     replace_project = bool(clean_project)
     manifest_error_recorded = False
+
+    def _record_note(source: str, angle: str, url: Any, title: Any, note: str) -> None:
+        download_notes.append(
+            {
+                "source": source,
+                "angle": angle,
+                "url": url,
+                "title": _one_line(title, 120),
+                "note": note,
+            }
+        )
+
+    def _check_total_budget(
+        projected_bytes: Optional[int],
+        *,
+        source: str,
+        angle: str,
+        url: Any,
+        title: Any,
+        extra: Optional[dict] = None,
+    ) -> Optional[dict]:
+        if not total_bytes or projected_bytes is None:
+            return None
+        used = budget_used["bytes"]
+        if used + int(projected_bytes) <= total_bytes:
+            return None
+        remaining = max(0, total_bytes - used)
+        message = (
+            f"projected size {human_bytes(projected_bytes)} would exceed remaining --total-mb {total_mb} "
+            f"budget ({human_bytes(remaining)} remaining; {human_bytes(used)} already selected); "
+            "raise --total-mb (or 0 for unlimited) or pass --max-duration/--max-mb"
+        )
+        entry = {
+            "source": source,
+            "angle": angle,
+            "url": url,
+            "title": _one_line(title, 120),
+            "reason": "total_budget",
+            "limit_type": "total_mb",
+            "limit": total_mb,
+            "projected_bytes": int(projected_bytes),
+            "budget_used_bytes": used,
+            "budget_remaining_bytes": remaining,
+            "message": message,
+        }
+        if extra:
+            entry.update(extra)
+        budget_skips.append(entry)
+        return entry
+
+    def _plan_entry(
+        *,
+        source: str,
+        angle: str,
+        url: Any,
+        title: Any,
+        projected_bytes: Optional[int],
+        estimated_source: Optional[str],
+        extra: Optional[dict] = None,
+    ) -> dict:
+        entry = {
+            "source": source,
+            "angle": angle,
+            "url": url,
+            "title": _one_line(title, 120),
+            "projected_bytes": projected_bytes,
+            "estimated_size_source": estimated_source,
+        }
+        if extra:
+            entry.update(extra)
+        plan.append(entry)
+        if projected_bytes is not None:
+            budget_used["bytes"] += int(projected_bytes)
+        return entry
 
     def persist_entry(entry: dict) -> None:
         """Write/append the manifest and regenerate CREDITS after every successful download."""
@@ -4884,15 +5191,16 @@ def run_find(
                         {"source": "youtube", "angle": angle_obj["name"], "message": "no candidates to download"}
                     )
                     continue
-                skipped_long = 0
                 skipped_gate = 0
+                resolution_only_high_conf = 0
+                resolution_fallbacks: list[tuple[dict, int]] = []
+                selected: list[tuple[dict, int]] = []
                 for candidate in angle_obj["candidates"]:
-                    if obtained >= download_n:
-                        break
+                    gate_min_height = _gate_min_height_for(candidate)
                     gate = _auto_download_gate(
                         candidate,
                         min_confidence=min_confidence,
-                        min_height=min_height,
+                        min_height=gate_min_height,
                         max_duration=max_duration,
                         intent=intent,
                         download_commentary=bool(download_commentary),
@@ -4919,7 +5227,6 @@ def run_find(
                             }
                         )
                         if any("exceeds --max-duration" in reason for reason in gate_reasons):
-                            skipped_long += 1
                             duration = candidate.get("duration")
                             if isinstance(duration, (int, float)) and not isinstance(duration, bool):
                                 skip = _duration_skip_error(
@@ -4938,6 +5245,117 @@ def run_find(
                                 }
                                 limit_skips.append(skip)
                                 download_errors.append(skip)
+                        resolution_only = bool(gate_reasons) and all(
+                            "below --min-height" in reason for reason in gate_reasons
+                        )
+                        confidence = candidate.get("confidence")
+                        if (
+                            resolution_only
+                            and min_height_auto
+                            and isinstance(confidence, (int, float))
+                            and not isinstance(confidence, bool)
+                            and confidence >= max(0.85, float(verify.min_confidence_for_intent(intent, min_confidence) or 0.0))
+                        ):
+                            resolution_only_high_conf += 1
+                            if bool(candidate.get("verified")) or verify.archive_source_match(candidate):
+                                resolution_fallbacks.append((candidate, gate_min_height))
+                        continue
+                    selected.append((candidate, gate_min_height))
+                fallback_candidate: Optional[dict] = None
+                if not selected and resolution_fallbacks:
+                    fallback_candidate, fallback_min_height = sorted(
+                        resolution_fallbacks,
+                        key=lambda pair: (
+                            verify.archive_source_match(pair[0]),
+                            float(pair[0].get("confidence") or 0.0),
+                            float(pair[0].get("score") or 0.0),
+                        ),
+                        reverse=True,
+                    )[0]
+                    selected.append((fallback_candidate, fallback_min_height))
+                    auto = fallback_candidate.get("auto_download")
+                    if isinstance(auto, dict):
+                        auto["fallback_selected"] = True
+                        auto["fallback_reason"] = (
+                            "all high-confidence candidates were skipped only on resolution; "
+                            "selected as auto fallback (use --min-height 480 (or 720) for archive footage)"
+                        )
+                    _record_note(
+                        "youtube",
+                        angle_obj["name"],
+                        fallback_candidate.get("url"),
+                        fallback_candidate.get("title"),
+                        "auto fallback selected the highest-confidence candidate skipped only on resolution; "
+                        "use --min-height 480 (or 720) for archive footage",
+                    )
+                for candidate, _gate_min_height in selected:
+                    if obtained >= download_n:
+                        break
+                    size = _candidate_size_estimate(candidate)
+                    projected = size.get("bytes")
+                    estimated_source = size.get("source")
+                    candidate["estimated_bytes"] = projected
+                    candidate["estimated_size_source"] = estimated_source
+                    if projected is None:
+                        _record_note(
+                            "youtube",
+                            angle_obj["name"],
+                            candidate.get("url"),
+                            candidate.get("title"),
+                            "size unknown; --total-mb budget could not be projected",
+                        )
+                    resolution = (candidate.get("quality") or {}).get("resolution") or {}
+                    budget_skip = _check_total_budget(
+                        projected,
+                        source="youtube",
+                        angle=angle_obj["name"],
+                        url=candidate.get("url"),
+                        title=candidate.get("title"),
+                        extra={
+                            "confidence": candidate.get("confidence"),
+                            "height": resolution.get("height"),
+                        },
+                    )
+                    if budget_skip:
+                        skip_message = budget_skip["message"]
+                        candidate["download_skipped"] = {
+                            "reason": "total_budget",
+                            "limit": total_mb,
+                            "projected_bytes": projected,
+                            "message": skip_message,
+                        }
+                        download_skips.append(
+                            {
+                                "source": "youtube",
+                                "angle": angle_obj["name"],
+                                "url": candidate.get("url"),
+                                "title": candidate.get("title"),
+                                "confidence": candidate.get("confidence"),
+                                "height": resolution.get("height"),
+                                "flags": list((candidate.get("quality") or {}).get("flags") or []),
+                                "reasons": [skip_message],
+                                "reason": "total_budget",
+                                "projected_bytes": projected,
+                                "budget_remaining_bytes": budget_skip["budget_remaining_bytes"],
+                            }
+                        )
+                        continue
+                    if dry_run:
+                        _plan_entry(
+                            source="youtube",
+                            angle=angle_obj["name"],
+                            url=candidate.get("url"),
+                            title=candidate.get("title"),
+                            projected_bytes=projected,
+                            estimated_source=estimated_source,
+                            extra={
+                                "confidence": candidate.get("confidence"),
+                                "height": resolution.get("height"),
+                                "duration": candidate.get("duration"),
+                                "fallback": candidate is fallback_candidate,
+                            },
+                        )
+                        obtained += 1
                         continue
                     try:
                         record = download_via_ytdlp(
@@ -4974,6 +5392,13 @@ def run_find(
                         record["content_type"] = entry.get("content_type")
                         record["authentic_source"] = entry.get("authentic_source")
                         persist_entry(entry)
+                        actual_bytes = record.get("entry", {}).get("bytes")
+                        if not isinstance(actual_bytes, (int, float)) or isinstance(actual_bytes, bool) or actual_bytes < 0:
+                            try:
+                                actual_bytes = Path(record.get("path") or "").stat().st_size
+                            except OSError:
+                                actual_bytes = projected or 0
+                        budget_used["bytes"] += int(actual_bytes or 0)
                         download_log.append({"angle": angle_obj["name"], **record})
                         obtained += 1
                     except Exception as exc:  # noqa: BLE001
@@ -4996,7 +5421,34 @@ def run_find(
                                 "message": error["message"],
                             }
                         download_errors.append(error)
-                if skipped_gate and obtained == 0:
+                budget_skipped_here = [
+                    entry for entry in budget_skips
+                    if entry.get("source") == "youtube" and entry.get("angle") == angle_obj["name"]
+                ]
+                if obtained == 0 and budget_skipped_here and not dry_run:
+                    download_errors.append(
+                        {
+                            "source": "youtube",
+                            "angle": angle_obj["name"],
+                            "message": (
+                                f"no candidates downloaded: {len(budget_skipped_here)} skipped by --total-mb "
+                                f"{total_mb} budget (see budget.skips and download_skips)"
+                            ),
+                        }
+                    )
+                if resolution_only_high_conf and obtained == 0 and not dry_run:
+                    download_errors.append(
+                        {
+                            "source": "youtube",
+                            "angle": angle_obj["name"],
+                            "message": (
+                                f"all {resolution_only_high_conf} high-confidence candidate(s) were skipped only on "
+                                f"resolution (--min-height); use --min-height 480 (or 720) for archive footage "
+                                "or pass --min-height auto"
+                            ),
+                        }
+                    )
+                elif skipped_gate and obtained == 0 and not dry_run and not budget_skipped_here:
                     download_errors.append(
                         {
                             "source": "youtube",
@@ -5013,6 +5465,8 @@ def run_find(
         results = open_payload.get("results") or []
         usable = [item for item in results if open_result_has_usable_media(item)]
         skipped_unusable = len(results) - len(usable)
+        skipped_resolution = 0
+        open_notes: list[dict] = []
         if skipped_unusable:
             open_payload["skipped_unusable"] = skipped_unusable
         if not results:
@@ -5021,32 +5475,172 @@ def run_find(
             download_errors.append(
                 {"source": "open", "message": "no open-source candidates with usable media to download"}
             )
+        # Resolution gate is evaluated for every usable open result so skipped
+        # SD items are reported even when a higher-ranked HD pick fills the slot.
+        open_min_height = int(effective_min_height) if effective_min_height else 0
+        eligible_usable: list[dict] = []
+        for result in usable:
+            open_angle = f"open:{result.get('source')}"
+            open_url = result.get("page_url") or result.get("media_url")
+            result_height = result.get("height")
+            result_width = result.get("width")
+            if open_min_height > 0:
+                if isinstance(result_height, (int, float)) and not isinstance(result_height, bool) and result_height > 0:
+                    if int(result_height) < open_min_height:
+                        if result_width:
+                            label = f"{int(result_width)}x{int(result_height)}"
+                        else:
+                            label = f"{int(result_height)}p"
+                        reason = _resolution_gate_reason(label, open_min_height)
+                        skip_message = (
+                            f"skipped \"{_one_line(result.get('title'), 120)}\": {reason}"
+                        )
+                        result["download_skipped"] = {
+                            "reason": "resolution_limit",
+                            "min_height": open_min_height,
+                            "height": int(result_height),
+                            "width": int(result_width) if isinstance(result_width, (int, float)) and result_width > 0 else None,
+                            "message": skip_message,
+                        }
+                        download_skips.append(
+                            {
+                                "source": result.get("source") or "open",
+                                "open_source": result.get("source"),
+                                "angle": open_angle,
+                                "url": open_url,
+                                "title": result.get("title"),
+                                "width": result.get("width"),
+                                "height": result_height,
+                                "reasons": [reason],
+                                "rank_reason": result.get("rank_reason"),
+                                "notes": [
+                                    f"below --min-height {open_min_height}px delivery gate; "
+                                    "item stays listed for explicit download"
+                                ],
+                                "reason": "resolution_limit",
+                                "message": skip_message,
+                            }
+                        )
+                        skipped_resolution += 1
+                        continue
+                else:
+                    resolution_note = "resolution unknown; --min-height could not be verified"
+                    result["download_note"] = resolution_note
+                    open_notes.append(
+                        {
+                            "source": result.get("source"),
+                            "url": open_url,
+                            "title": _one_line(result.get("title"), 120),
+                            "note": resolution_note,
+                        }
+                    )
+                    _record_note(
+                        result.get("source") or "open",
+                        open_angle,
+                        open_url,
+                        result.get("title"),
+                        resolution_note,
+                    )
+            eligible_usable.append(result)
         # Known/conditional licences are tried before unknown-licence fallbacks;
         # explicit downloads through `sa.py download` remain unrestricted.
         preferred = [
-            item for item in usable if str(item.get("license_tier") or "").lower() != "unknown"
+            item for item in eligible_usable if str(item.get("license_tier") or "").lower() != "unknown"
         ]
-        fallback = [item for item in usable if str(item.get("license_tier") or "").lower() == "unknown"]
+        fallback = [item for item in eligible_usable if str(item.get("license_tier") or "").lower() == "unknown"]
         for result in preferred + fallback:
             if obtained >= download_open_n:
                 break
+            open_angle = f"open:{result.get('source')}"
+            open_url = result.get("page_url") or result.get("media_url")
+            result_height = result.get("height")
+            result_width = result.get("width")
+            resolution_note = result.get("download_note")
             result_duration = result.get("duration")
             if max_duration and isinstance(result_duration, (int, float)) and result_duration > max_duration:
                 skip = _duration_skip_error(
                     source=result.get("source") or "open",
-                    angle=f"open:{result.get('source')}",
-                    url=result.get("page_url") or result.get("media_url"),
+                    angle=open_angle,
+                    url=open_url,
                     title=result.get("title"),
                     duration=result_duration,
                     max_duration=max_duration,
                 )
+                result["download_skipped"] = {
+                    "reason": "duration_limit",
+                    "limit": max_duration,
+                    "duration": result_duration,
+                    "message": skip["message"],
+                }
                 limit_skips.append(skip)
                 download_errors.append(skip)
                 continue
-            try:
-                pick_reason = result.get("rank_reason") or scout.explain_open_result(result, subject).get(
-                    "reason"
+            size = _open_result_size_estimate(result)
+            projected = size.get("bytes")
+            estimated_source = size.get("source")
+            if projected is None:
+                _record_note(
+                    result.get("source") or "open",
+                    open_angle,
+                    open_url,
+                    result.get("title"),
+                    "size unknown; --total-mb budget could not be projected",
                 )
+            budget_skip = _check_total_budget(
+                projected,
+                source=result.get("source") or "open",
+                angle=open_angle,
+                url=open_url,
+                title=result.get("title"),
+                extra={"height": result_height, "width": result_width},
+            )
+            if budget_skip:
+                skip_message = budget_skip["message"]
+                result["download_skipped"] = {
+                    "reason": "total_budget",
+                    "limit": total_mb,
+                    "projected_bytes": projected,
+                    "message": skip_message,
+                }
+                download_skips.append(
+                    {
+                        "source": result.get("source") or "open",
+                        "open_source": result.get("source"),
+                        "angle": open_angle,
+                        "url": open_url,
+                        "title": result.get("title"),
+                        "height": result_height,
+                        "reasons": [skip_message],
+                        "reason": "total_budget",
+                        "projected_bytes": projected,
+                        "budget_remaining_bytes": budget_skip["budget_remaining_bytes"],
+                    }
+                )
+                continue
+            pick_reason = result.get("rank_reason") or scout.explain_open_result(result, subject).get(
+                "reason"
+            )
+            if resolution_note and resolution_note not in str(pick_reason):
+                pick_reason = f"{pick_reason}; {resolution_note}"
+            if dry_run:
+                _plan_entry(
+                    source=result.get("source") or "open",
+                    angle=open_angle,
+                    url=open_url,
+                    title=result.get("title"),
+                    projected_bytes=projected,
+                    estimated_source=estimated_source,
+                    extra={
+                        "height": result_height,
+                        "width": result_width,
+                        "duration": result_duration,
+                        "pick_reason": pick_reason,
+                        "notes": [resolution_note] if resolution_note else [],
+                    },
+                )
+                obtained += 1
+                continue
+            try:
                 record = download_open_result(
                     result,
                     target_dir,
@@ -5058,17 +5652,25 @@ def run_find(
                     transcode=transcode,
                     pick_reason=pick_reason,
                 )
-                record["entry"]["angle"] = f"open:{result.get('source')}"
+                record["entry"]["angle"] = open_angle
                 persist_entry(record["entry"])
-                download_log.append(
-                    {"angle": f"open:{result.get('source')}", "pick_reason": pick_reason, **record}
-                )
+                actual_bytes = record.get("entry", {}).get("bytes")
+                if not isinstance(actual_bytes, (int, float)) or isinstance(actual_bytes, bool) or actual_bytes < 0:
+                    try:
+                        actual_bytes = Path(record.get("path") or "").stat().st_size
+                    except OSError:
+                        actual_bytes = projected or 0
+                budget_used["bytes"] += int(actual_bytes or 0)
+                log_item = {"angle": open_angle, "pick_reason": pick_reason, **record}
+                if resolution_note:
+                    log_item["notes"] = [resolution_note]
+                download_log.append(log_item)
                 obtained += 1
             except Exception as exc:  # noqa: BLE001
                 error = {
                     "source": result.get("source") or "open",
-                    "angle": f"open:{result.get('source')}",
-                    "url": result.get("page_url"),
+                    "angle": open_angle,
+                    "url": open_url,
                     "title": _one_line(result.get("title"), 120),
                     "message": _summarize_exception(exc, 380),
                 }
@@ -5077,6 +5679,36 @@ def run_find(
                     error.update(limit_error)
                     limit_skips.append(dict(error))
                 download_errors.append(error)
+        if open_notes:
+            open_payload["download_notes"] = open_notes
+        open_payload["min_height"] = int(effective_min_height)
+        if skipped_resolution:
+            open_payload["skipped_resolution"] = skipped_resolution
+            if obtained == 0 and not dry_run:
+                download_errors.append(
+                    {
+                        "source": "open",
+                        "message": (
+                            f"no open-source candidates downloaded: {skipped_resolution} skipped by "
+                            f"--min-height {int(effective_min_height)}px (see download_skips)"
+                        ),
+                    }
+                )
+        if obtained == 0 and not dry_run:
+            open_budget_skips = [
+                entry for entry in budget_skips
+                if entry.get("source") not in ("youtube", "research")
+            ]
+            if open_budget_skips:
+                download_errors.append(
+                    {
+                        "source": "open",
+                        "message": (
+                            f"no open-source candidates downloaded: {len(open_budget_skips)} skipped by "
+                            f"--total-mb {total_mb} budget (see budget.skips and download_skips)"
+                        ),
+                    }
+                )
 
     def _research_auto_download_candidate(candidate: dict) -> bool:
         if not isinstance(candidate, dict):
@@ -5135,6 +5767,68 @@ def run_find(
             ) or _one_line(candidate.get("page_title") or candidate.get("origin_title"), 200) or None
             readable_title = _resolve_research_title(candidate, origin_title, entity_name)
             candidate_publisher = _readable_publisher(origin_page, candidate.get("url"))
+            size = _research_size_estimate(candidate)
+            projected = size.get("bytes")
+            estimated_source = size.get("source")
+            if projected is None:
+                _record_note(
+                    "research",
+                    "research",
+                    candidate.get("url"),
+                    readable_title,
+                    "size unknown; --total-mb budget could not be projected",
+                )
+            budget_skip = _check_total_budget(
+                projected,
+                source="research",
+                angle="research",
+                url=candidate.get("url"),
+                title=readable_title,
+                extra={
+                    "kind": candidate.get("kind"),
+                    "confidence": candidate.get("confidence"),
+                    "duration": candidate.get("duration"),
+                },
+            )
+            if budget_skip:
+                skip_message = budget_skip["message"]
+                candidate["download_skipped"] = {
+                    "reason": "total_budget",
+                    "limit": total_mb,
+                    "projected_bytes": projected,
+                    "message": skip_message,
+                }
+                download_skips.append(
+                    {
+                        "source": "research",
+                        "angle": "research",
+                        "url": candidate.get("url"),
+                        "title": readable_title,
+                        "kind": candidate.get("kind"),
+                        "confidence": candidate.get("confidence"),
+                        "reasons": [skip_message],
+                        "reason": "total_budget",
+                        "projected_bytes": projected,
+                        "budget_remaining_bytes": budget_skip["budget_remaining_bytes"],
+                    }
+                )
+                continue
+            if dry_run:
+                _plan_entry(
+                    source="research",
+                    angle="research",
+                    url=candidate.get("url"),
+                    title=readable_title,
+                    projected_bytes=projected,
+                    estimated_source=estimated_source,
+                    extra={
+                        "kind": candidate.get("kind"),
+                        "confidence": candidate.get("confidence"),
+                        "duration": candidate.get("duration"),
+                    },
+                )
+                obtained += 1
+                continue
             try:
                 records = download_any(
                     candidate["url"],
@@ -5190,6 +5884,13 @@ def run_find(
                     "official": candidate.get("official"),
                 }
                 persist_entry(entry)
+                actual_bytes = entry.get("bytes")
+                if not isinstance(actual_bytes, (int, float)) or isinstance(actual_bytes, bool) or actual_bytes < 0:
+                    try:
+                        actual_bytes = Path(record.get("path") or "").stat().st_size
+                    except OSError:
+                        actual_bytes = 0
+                budget_used["bytes"] += int(actual_bytes or 0)
                 download_log.append(
                     {
                         "angle": "research",
@@ -5223,6 +5924,21 @@ def run_find(
             "research": download_research_n,
         },
     }
+    payload["download_notes"] = download_notes
+    payload["budget"] = {
+        "total_mb": total_mb,
+        "total_bytes": total_bytes,
+        "used_bytes": budget_used["bytes"],
+        "remaining_bytes": max(0, total_bytes - budget_used["bytes"]) if total_bytes else None,
+        "unlimited": total_bytes <= 0,
+        "projected": dry_run,
+        "skips": budget_skips,
+    }
+    if dry_run:
+        payload["dry_run"] = True
+        payload["plan"] = plan
+        payload["projected_total_bytes"] = budget_used["bytes"]
+        payload["projected_total_mb"] = round(budget_used["bytes"] / (1024 * 1024), 2)
     if limit_skips:
         payload["limit_skips"] = limit_skips
     return payload
@@ -5844,6 +6560,12 @@ def render_find_markdown(payload: dict) -> str:
                     lines.append(f"   rank: {_one_line(item.get('rank_reason'), 240)}")
                 if item.get("downloadable") is False:
                     lines.append("   auto-download: skipped (no usable media; open the page or pass a direct file URL)")
+                if item.get("download_note"):
+                    lines.append(f"   auto-download note: {_one_line(item.get('download_note'), 200)}")
+                if isinstance(item.get("download_skipped"), dict):
+                    lines.append(
+                        f"   download skipped: {_one_line(item['download_skipped'].get('message') or item['download_skipped'].get('reason'), 240)}"
+                    )
             lines.append("")
     skip_records = payload.get("download_skips") or []
     if skip_records:
@@ -5858,6 +6580,8 @@ def render_find_markdown(payload: dict) -> str:
                 bits.append(f"height {skip.get('height')}p")
             if skip.get("flags"):
                 bits.append("flags: " + ", ".join(str(flag) for flag in skip["flags"]))
+            if skip.get("projected_bytes"):
+                bits.append(f"projected {human_bytes(skip.get('projected_bytes'))}")
             reasons = "; ".join(str(reason) for reason in (skip.get("reasons") or []))
             lines.append(f"- {' · '.join(bits)} — {reasons}")
             if skip.get("url"):
@@ -5869,6 +6593,50 @@ def render_find_markdown(payload: dict) -> str:
         lines.append(stock.get("note") or "")
         lines.append("")
         lines.append(f"Prompt: {stock['prompt']}")
+        lines.append("")
+    plan = payload.get("plan") or []
+    if payload.get("dry_run"):
+        lines.append(f"### Dry run — projected downloads ({len(plan)})")
+        lines.append("")
+        if plan:
+            for item in plan:
+                projected = item.get("projected_bytes")
+                size_text = (
+                    f"projected {human_bytes(projected)}"
+                    if isinstance(projected, (int, float))
+                    else "size unknown"
+                )
+                bits = [
+                    f"[{item.get('angle') or 'general'}]",
+                    _one_line(item.get("title") or "Untitled"),
+                    size_text,
+                ]
+                if item.get("estimated_size_source"):
+                    bits.append(f"estimate: {item.get('estimated_size_source')}")
+                if item.get("pick_reason"):
+                    bits.append(f"picked: {_one_line(item.get('pick_reason'), 200)}")
+                lines.append(f"- {' · '.join(bits)}")
+                if item.get("url"):
+                    lines.append(f"  {item['url']}")
+        else:
+            lines.append("_No auto-download selections planned._")
+        budget = payload.get("budget") or {}
+        total_mb = budget.get("total_mb")
+        total_text = (
+            "unlimited" if not total_mb else f"{total_mb} MB budget"
+        )
+        lines.append("")
+        lines.append(
+            f"Projected total: {human_bytes(payload.get('projected_total_bytes') or 0)} ({total_text}; "
+            f"nothing was downloaded and no files were written)."
+        )
+        lines.append("")
+    budget = payload.get("budget") or {}
+    if isinstance(budget, dict) and budget.get("skips") and not payload.get("dry_run"):
+        lines.append(
+            f"Budget: used {human_bytes(budget.get('used_bytes') or 0)} of "
+            f"{budget.get('total_mb')} MB; {len(budget.get('skips') or [])} candidate(s) skipped (see download_skips)."
+        )
         lines.append("")
     downloads = payload.get("downloads") or []
     download_summary = payload.get("download_summary") or {}
@@ -5936,7 +6704,7 @@ def cmd_find(args: argparse.Namespace) -> int:
             max_height=args.max_height,
             max_mb=args.max_mb,
             min_confidence=getattr(args, "min_confidence", None),
-            min_height=getattr(args, "min_height", verify.DEFAULT_MIN_HEIGHT),
+            min_height=getattr(args, "min_height", verify.AUTO_MIN_HEIGHT),
             allow_install=not args.no_install,
             transcode=getattr(args, "transcode", None),
             deep=bool(getattr(args, "deep", False)),
@@ -5948,6 +6716,9 @@ def cmd_find(args: argparse.Namespace) -> int:
             download_commentary=bool(getattr(args, "download_commentary", False)),
             entity_override=getattr(args, "entity_override", None),
             probe_probable_official=bool(getattr(args, "probe_probable_official", False)),
+            archive=bool(getattr(args, "archive", False)),
+            total_mb=getattr(args, "total_mb", FIND_DEFAULT_TOTAL_MB),
+            dry_run=bool(getattr(args, "dry_run", False)),
         )
     except ValueError as exc:
         eprint(f"[sa] {_summarize_exception(exc, 400)}")
@@ -6228,8 +6999,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_find.add_argument("--project-name", metavar="TEXT", default=None, help="top-level project name in sources.json (default: derived from the subject; an existing manifest project is kept)")
     p_find.add_argument("--max-height", type=int, default=DEFAULT_MAX_HEIGHT, metavar="P", help="max video height for yt-dlp downloads (default: 1080; same for download)")
     p_find.add_argument("--max-mb", type=int, default=DEFAULT_MAX_MB, metavar="N", help="max file size in MB for downloads (direct and yt-dlp); 0 = unlimited (default: 0; same for download)")
+    p_find.add_argument("--total-mb", type=int, default=FIND_DEFAULT_TOTAL_MB, metavar="N", help="total size budget in MB across find auto-downloads (projected before fetching, actual bytes counted); over-budget candidates are skipped with projected bytes; 0 = unlimited (default: 500; explicit `download` remains unlimited)")
+    p_find.add_argument("--dry-run", action="store_true", help="plan find auto-download selections, projected sizes and skip reasons without downloading media or writing files")
+    p_find.add_argument("--archive", action="store_true", help="treat the request as historical/archive footage: auto --min-height defaults to 480 and open ranking prefers originals over reuploads")
     p_find.add_argument("--min-confidence", type=float, default=None, metavar="X", help="minimum confidence (0-1) for --download auto-selection; lower candidates stay listed but are skipped; 0 disables (default: auto — 0.60 entity/news/sport, 0.42 generic/b-roll; explicit value overrides)")
-    p_find.add_argument("--min-height", type=int, default=verify.DEFAULT_MIN_HEIGHT, metavar="P", help="minimum source height for --download auto-selection; lower-resolution candidates stay listed but are skipped; 0 disables (default: 1080)")
+    p_find.add_argument("--min-height", type=parse_min_height, default=verify.AUTO_MIN_HEIGHT, metavar="P|auto", help="source-height gate for --download and --download-open auto-selection (known heights below stay listed but are skipped by --download/--download-open; unknown heights pass with a note); 'auto' = 1080px for modern requests, 480px for historical/archive requests (years <= 1995, archive terms, --archive) or archive-institution sources; explicit P overrides, 0 disables (default: auto)")
     p_find.add_argument("--transcode", choices=("h264",), default=None, help="transcode downloads that are not H.264/AAC MP4 with ffmpeg (off by default; needs ffmpeg and ffprobe)")
     p_find.add_argument("--no-install", action="store_true", help="do not auto-install yt-dlp if missing")
     p_find.add_argument("--deep", action="store_true", help="deep-verify finalists: inspect chapters and captions with yt-dlp (metadata only) for matching moments; slower")
