@@ -3604,6 +3604,307 @@
         "manifest_license_rights_basis": "underlying-work"
       },
       "note": "hand-authored mock CLI observation for offline regression; live values come from --check-fixtures"
+    },
+    "quality-kerch-commentary-vs-agency": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "errors": [],
+      "observed": {
+        "subject": "Kerch Bridge strike December 2026",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "candidates": [
+        {
+          "title": "Ukraine strikes Crimea bridge again",
+          "snippet": "Verified news agency report from FRANCE 24 English on the strike on the Crimean bridge",
+          "source": "youtube",
+          "kind": "video",
+          "url": "https://example.invalid/youtube/kerch-france24",
+          "channel": "FRANCE 24 English",
+          "angle": "explosions",
+          "confidence": 0.865,
+          "height": 1080,
+          "width": 1920,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        },
+        {
+          "title": "Kerch bridge ATTACKED again! What happened?",
+          "snippet": "Commentary and analysis with maps and presenter shots; no raw footage",
+          "source": "youtube",
+          "kind": "video",
+          "url": "https://example.invalid/youtube/kerch-kyiv-insights",
+          "channel": "Kyiv Insights",
+          "angle": "explosions",
+          "confidence": 0.94,
+          "height": 1080,
+          "width": 1920,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        },
+        {
+          "title": "Update from Ukraine | Kerch Bridge rail halted",
+          "snippet": "OSINT analysis and commentary on the bridge damage",
+          "source": "youtube",
+          "kind": "video",
+          "url": "https://example.invalid/youtube/kerch-denys",
+          "channel": "Denys Davydov",
+          "angle": "explosions",
+          "confidence": 0.818,
+          "height": 1080,
+          "width": 1920,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        }
+      ]
+    },
+    "quality-apollo-kids-vs-archive": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "errors": [],
+      "observed": {
+        "subject": "Apollo 11 moon landing archive footage",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "candidates": [
+        {
+          "title": "Apollo 11: Moon Landing raw archive footage",
+          "snippet": "Associated Press pool footage of the Apollo 11 moonwalk and lunar surface",
+          "source": "youtube",
+          "kind": "video",
+          "url": "https://example.invalid/youtube/apollo-11-ap-raw",
+          "channel": "Associated Press",
+          "angle": "general",
+          "confidence": 0.959,
+          "height": 1080,
+          "width": 1920,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        },
+        {
+          "title": "Apollo 11 Moon Landing for Kids | Peekaboo Kidz",
+          "snippet": "Kids edutainment cartoon animation explaining the Apollo 11 moon landing",
+          "source": "youtube",
+          "kind": "video",
+          "url": "https://example.invalid/youtube/apollo-11-peekaboo-kids",
+          "channel": "Peekaboo Kidz",
+          "angle": "general",
+          "confidence": 0.97,
+          "height": 1080,
+          "width": 1920,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        },
+        {
+          "title": "NASA Apollo 11 Moonwalk Montage",
+          "snippet": "NASA Johnson restored archive montage of the Apollo 11 moonwalk",
+          "source": "archive",
+          "kind": "video",
+          "url": "https://example.invalid/archive/apollo-11-nasa-moonwalk",
+          "channel": "NASA Johnson",
+          "angle": null,
+          "confidence": 0.944,
+          "height": 720,
+          "width": 1280,
+          "license": "Public domain",
+          "license_scope": "media-level",
+          "license_confidence": "high",
+          "license_source": "open-source:archive"
+        }
+      ]
+    },
+    "archive-loc-1906-640x480": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "errors": [],
+      "observed": {
+        "subject": "1906 San Francisco earthquake Library of Congress film",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": null
+      },
+      "candidates": [
+        {
+          "title": "San Francisco earthquake and fire, April 18, 1906",
+          "snippet": "Library of Congress restored film of San Francisco after the 1906 earthquake; 640x480 archive print",
+          "source": "archive",
+          "kind": "video",
+          "url": "https://example.invalid/archive/loc-sf-1906-film",
+          "channel": "Library of Congress",
+          "angle": null,
+          "confidence": 0.97,
+          "height": 480,
+          "width": 640,
+          "license": "Public domain",
+          "license_scope": "media-level",
+          "license_confidence": "high",
+          "license_source": "open-source:archive"
+        },
+        {
+          "title": "San Francisco Earthquake 1906 newsreel compilation",
+          "snippet": "Compiled Library of Congress archive footage of the 1906 earthquake",
+          "source": "youtube",
+          "kind": "video",
+          "url": "https://example.invalid/youtube/sf-1906-loc-compilation",
+          "channel": "Archival Films",
+          "angle": "general",
+          "confidence": 0.86,
+          "height": 1080,
+          "width": 1920,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        }
+      ]
+    },
+    "open-quality-sf-1906-resolution": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "errors": [],
+      "observed": {
+        "subject": "San Francisco 1906 earthquake open archive film",
+        "pack": null,
+        "angle_names": [
+          "general"
+        ],
+        "sources": [
+          "wikimedia",
+          "archive"
+        ]
+      },
+      "candidates": [
+        {
+          "title": "San Francisco earthquake and fire, April 18, 1906",
+          "snippet": "Public domain Library of Congress film of San Francisco after the 1906 earthquake; 1920x1080 HD original",
+          "source": "wikimedia",
+          "kind": "video",
+          "url": "https://example.invalid/wikimedia/sf-1906-hd-pd",
+          "channel": "Library of Congress",
+          "angle": null,
+          "confidence": 0.88,
+          "height": 1080,
+          "width": 1920,
+          "license": "Public domain",
+          "license_scope": "media-level",
+          "license_confidence": "high",
+          "license_source": "open-source:wikimedia"
+        },
+        {
+          "title": "San Francisco 1906 Earthquake restoration",
+          "snippet": "Public Domain Mark 1.0 restored scan of the 1906 earthquake aftermath; 1440x1080",
+          "source": "archive",
+          "kind": "video",
+          "url": "https://example.invalid/archive/sf-1906-pdm-hd",
+          "channel": "Internet Archive",
+          "angle": null,
+          "confidence": 0.84,
+          "height": 1080,
+          "width": 1440,
+          "license": "Public Domain Mark 1.0",
+          "license_spdx": "PDM-1.0",
+          "license_scope": "media-level",
+          "license_confidence": "medium",
+          "license_source": "open-source:archive"
+        },
+        {
+          "title": "After the San Francisco Earthquake 1906",
+          "snippet": "CC BY 3.0 reupload of a 320x240 SD copy of the 1906 earthquake film",
+          "source": "archive",
+          "kind": "video",
+          "url": "https://example.invalid/archive/sf-1906-sd-ccby",
+          "channel": "Archive reupload",
+          "angle": null,
+          "confidence": 0.8,
+          "height": 240,
+          "width": 320,
+          "license": "CC BY 3.0",
+          "license_spdx": "CC-BY-3.0",
+          "license_scope": "media-level",
+          "license_confidence": "medium",
+          "license_source": "open-source:archive"
+        }
+      ]
+    },
+    "quality-broll-rainy-neon-4k": {
+      "status": "ok",
+      "exit_code": 0,
+      "latency_ms": null,
+      "errors": [],
+      "observed": {
+        "subject": "rainy city street at night b-roll",
+        "pack": null,
+        "angle_names": [
+          "rain",
+          "neon"
+        ],
+        "sources": null
+      },
+      "candidates": [
+        {
+          "title": "Rainy Night City Street — Neon Reflections 4K",
+          "snippet": "Clean 4K b-roll loop of a rainy city street at night with neon reflections",
+          "source": "youtube",
+          "kind": "video",
+          "url": "https://example.invalid/youtube/rainy-city-street-4k-loop",
+          "channel": "Stock Loops",
+          "angle": "rain",
+          "confidence": 0.58,
+          "height": 2160,
+          "width": 3840,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        },
+        {
+          "title": "4K Free Stock Footage — Rainy City Street",
+          "snippet": "Misleading 720p upscale with end card; mislabelled 4K stock footage",
+          "source": "youtube",
+          "kind": "video",
+          "url": "https://example.invalid/youtube/rainy-city-720p-upscale",
+          "channel": "Free Stock Clips",
+          "angle": "neon",
+          "confidence": 0.5,
+          "height": 720,
+          "width": 1280,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        },
+        {
+          "title": "DPH Neon Rain Walk — Cinematic Night City",
+          "snippet": "Neon rain walk through the city at night",
+          "source": "youtube",
+          "kind": "video",
+          "url": "https://example.invalid/youtube/dph-neon-rain-walk",
+          "channel": "DPH",
+          "angle": "neon",
+          "confidence": 0.589,
+          "height": 1080,
+          "width": 1920,
+          "license": "standard YouTube licence / not detected",
+          "license_scope": "platform-metadata",
+          "license_source": "yt-dlp"
+        }
+      ]
     }
   }
 }
