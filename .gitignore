@@ -7,3 +7,4 @@ skills-lock.json
 footage/
 downloads/
 *.part
+.env

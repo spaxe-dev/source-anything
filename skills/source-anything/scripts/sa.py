@@ -130,6 +130,18 @@ PACKS: dict[str, list[str]] = {
         "interview",
         "crowd",
     ],
+    "broll": [
+        "city street",
+        "rain",
+        "neon",
+        "night",
+        "crowd",
+        "hands",
+        "aerial",
+        "traffic",
+        "slow motion",
+        "coffee",
+    ],
 }
 RIGHTS_NOTE = (
     "Licence signal recorded only; Source Anything grants no licence. The user is "
@@ -1164,7 +1176,7 @@ def _apply_verification(entry: dict, result: dict, intent: Optional[verify.Inten
     item["confidence"] = result["confidence"]
     item["signals"] = result["signals"]
     item["quality"] = verify.quality_info(item, intent)
-    item["auto_download"] = _auto_download_gate(item)
+    item["auto_download"] = _auto_download_gate(item, intent=intent)
 
     return item
 
@@ -1172,27 +1184,36 @@ def _apply_verification(entry: dict, result: dict, intent: Optional[verify.Inten
 def _auto_download_gate(
     candidate: dict,
     *,
-    min_confidence: float = verify.DEFAULT_MIN_CONFIDENCE,
+    min_confidence: Optional[float] = None,
     min_height: int = verify.DEFAULT_MIN_HEIGHT,
     max_duration: int = 0,
+    intent: Optional[verify.Intent] = None,
 ) -> dict:
     """Decide whether a candidate may be auto-selected by find --download.
 
-    Gates only auto-download in ``find``; candidates stay listed and explicit
-    ``sa.py download URL`` remains allowed.
+    ``min_confidence=None`` uses the intent-specific default from
+    ``verify.min_confidence_for_intent`` (0.60 for entity/news/sport, 0.42 for
+    generic/b-roll); an explicit value overrides it. Quality/low-value gates
+    still apply. Candidates stay listed and explicit ``sa.py download URL``
+    remains allowed.
     """
     reasons: list[str] = []
     notes: list[str] = []
+    effective_min_confidence = verify.min_confidence_for_intent(intent, min_confidence)
     confidence = candidate.get("confidence")
-    if min_confidence and float(min_confidence) > 0:
+    if effective_min_confidence and float(effective_min_confidence) > 0:
         if isinstance(confidence, (int, float)) and not isinstance(confidence, bool):
-            if float(confidence) < float(min_confidence):
-                reasons.append(f"confidence {float(confidence):.2f} below --min-confidence {float(min_confidence):.2f}")
+            if float(confidence) < float(effective_min_confidence):
+                reasons.append(
+                    f"confidence {float(confidence):.2f} below --min-confidence {float(effective_min_confidence):.2f}"
+                )
         else:
-            reasons.append(f"confidence unavailable below --min-confidence {float(min_confidence):.2f}")
+            reasons.append(
+                f"confidence unavailable below --min-confidence {float(effective_min_confidence):.2f}"
+            )
     quality = candidate.get("quality")
     if not isinstance(quality, dict):
-        quality = verify.quality_info(candidate)
+        quality = verify.quality_info(candidate, intent)
     resolution = quality.get("resolution") or {}
     height = resolution.get("height")
     if min_height and int(min_height) > 0:
@@ -1207,18 +1228,26 @@ def _auto_download_gate(
             notes.append("resolution unknown; --min-height could not be verified")
     flags = quality.get("flags") or []
     blocking = [flag for flag in flags if flag in verify.BLOCKING_QUALITY_FLAGS]
-    if blocking:
+    low_value_blocking = [flag for flag in blocking if flag != "misleading_resolution"]
+    if low_value_blocking:
         details: list[str] = []
         for item in quality.get("flag_details") or []:
-            if isinstance(item, dict) and item.get("code") in blocking:
+            if isinstance(item, dict) and item.get("code") in low_value_blocking:
                 code = item.get("code")
                 matched = item.get("matched")
                 details.append(f"{code} ('{_one_line(matched, 32)}')" if matched else str(code))
         if not details:
-            details = [str(flag) for flag in blocking]
+            details = [str(flag) for flag in low_value_blocking]
         reasons.append(
             "low-value title/channel flag: " + ", ".join(details)
             + "; check frames or fetch explicitly with `sa.py download URL`"
+        )
+    if "misleading_resolution" in blocking:
+        claimed = resolution.get("claimed") or "a higher resolution"
+        shown = resolution.get("label") or (f"{int(height)}p" if height else "lower resolution")
+        reasons.append(
+            f"misleading resolution claim: title claims {claimed} but metadata reports {shown}; "
+            "check frames or fetch explicitly with `sa.py download URL`"
         )
     duration = candidate.get("duration")
     if max_duration and isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration > max_duration:
@@ -1227,7 +1256,7 @@ def _auto_download_gate(
         "allowed": not reasons,
         "reasons": reasons,
         "notes": notes,
-        "min_confidence": float(min_confidence),
+        "min_confidence": float(effective_min_confidence),
         "min_height": int(min_height),
     }
 
@@ -4119,7 +4148,7 @@ def run_find(
     out_dir: Optional[str] = None,
     max_height: int = DEFAULT_MAX_HEIGHT,
     max_mb: int = DEFAULT_MAX_MB,
-    min_confidence: float = verify.DEFAULT_MIN_CONFIDENCE,
+    min_confidence: Optional[float] = None,
     min_height: int = verify.DEFAULT_MIN_HEIGHT,
     allow_install: bool = True,
     timeout: int = 900,
@@ -4132,6 +4161,7 @@ def run_find(
     download_research_n: int = 0,
     project_name: Optional[str] = None,
 ) -> dict:
+    scout.load_project_env()
     subject, auto_shots = split_best_shots_subject(subject_arg)
     if auto_shots and not pack and not angles_arg and not shots:
         shots = True
@@ -4159,10 +4189,11 @@ def run_find(
     download_open_n = max(0, min(20, int(download_open_n)))
     download_research_n = max(0, min(20, int(download_research_n or 0)))
     max_duration = max(0, int(max_duration or 0))
-    try:
-        min_confidence = max(0.0, min(1.0, float(min_confidence)))
-    except (TypeError, ValueError):
-        min_confidence = verify.DEFAULT_MIN_CONFIDENCE
+    if min_confidence is not None:
+        try:
+            min_confidence = max(0.0, min(1.0, float(min_confidence)))
+        except (TypeError, ValueError):
+            min_confidence = None
     try:
         min_height = max(0, int(min_height))
     except (TypeError, ValueError):
@@ -4187,7 +4218,8 @@ def run_find(
                 "message": (
                     "stock source(s) not configured: "
                     + ", ".join(missing_labels)
-                    + "; keyless automated coverage is lanes 2 and 4. See stock.prompt for a ready stock-search prompt."
+                    + "; set the key in the environment or a project .env, or run `sa.py doctor --check-stock`. "
+                    "Keyless automated coverage is lanes 2 and 4. See stock.prompt for a ready stock-search prompt."
                 ),
             }
         )
@@ -4265,7 +4297,7 @@ def run_find(
                     "provider": None,
                 }
 
-    shots_intent = bool(auto_shots or pack_name == "generic")
+    shots_intent = bool(auto_shots or pack_name in ("generic", "broll"))
     angle_payloads, intents = _rank_by_angles(
         raw_by_angle,
         angles_effective,
@@ -4295,19 +4327,21 @@ def run_find(
 
     # Annotate every finalist with auto-download eligibility and reasons
     # (candidates are never hidden; gates only affect --download selection).
-    for angle_obj in angle_payloads:
+    for angle, angle_obj in zip(angles_effective, angle_payloads):
+        intent = intents.get(angle)
         for candidate in angle_obj.get("candidates") or []:
             gate = _auto_download_gate(
                 candidate,
                 min_confidence=min_confidence,
                 min_height=min_height,
                 max_duration=max_duration,
+                intent=intent,
             )
             candidate["auto_download"] = {
                 "eligible": gate["allowed"],
                 "reasons": gate["reasons"],
                 "notes": gate["notes"],
-                "min_confidence": min_confidence,
+                "min_confidence": gate["min_confidence"],
                 "min_height": min_height,
             }
 
@@ -4388,7 +4422,8 @@ def run_find(
         elif not ytdlp:
             download_errors.append({"source": "youtube", "message": "download skipped: yt-dlp is not available"})
         else:
-            for angle_obj in angle_payloads:
+            for angle, angle_obj in zip(angles_effective, angle_payloads):
+                intent = intents.get(angle)
                 obtained = 0
                 if not angle_obj["candidates"]:
                     download_errors.append(
@@ -4405,6 +4440,7 @@ def run_find(
                         min_confidence=min_confidence,
                         min_height=min_height,
                         max_duration=max_duration,
+                        intent=intent,
                     )
                     if not gate["allowed"]:
                         skipped_gate += 1
@@ -5370,7 +5406,7 @@ def cmd_find(args: argparse.Namespace) -> int:
             out_dir=args.out,
             max_height=args.max_height,
             max_mb=args.max_mb,
-            min_confidence=getattr(args, "min_confidence", verify.DEFAULT_MIN_CONFIDENCE),
+            min_confidence=getattr(args, "min_confidence", None),
             min_height=getattr(args, "min_height", verify.DEFAULT_MIN_HEIGHT),
             allow_install=not args.no_install,
             transcode=getattr(args, "transcode", None),
@@ -5515,6 +5551,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
+    env_info = scout.load_project_env()
     ytdlp = find_ytdlp(allow_install=bool(args.install))
     ffmpeg = find_ffmpeg()
     ffprobe = shutil.which("ffprobe")
@@ -5527,6 +5564,27 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "ffprobe": {"path": ffprobe},
         "auto_install_disabled": _env_disables_install(),
     }
+    stock_payload: Optional[dict] = None
+    if bool(getattr(args, "check_stock", False)):
+        guidance = scout.stock_guidance()
+        providers: dict = {}
+        for name, meta in scout.STOCK_PROVIDERS.items():
+            providers[name] = {
+                "configured": scout.stock_configured(name),
+                "env": list(meta["env"]),
+                "kinds": list(meta["kinds"]),
+                "license": meta["license"],
+            }
+        # Names/booleans only: API key values are never placed in the payload.
+        stock_payload = {
+            "configured": list(guidance.get("configured") or []),
+            "missing": list(guidance.get("unconfigured") or []),
+            "providers": providers,
+            "env_file": env_info,
+            "note": guidance.get("note"),
+            "prompt": guidance.get("prompt"),
+        }
+        payload["stock"] = stock_payload
     if args.json:
         print_json(payload)
         return 0
@@ -5539,6 +5597,26 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         f"- ffprobe: {ffprobe or 'not found'}",
         f"- Auto-install disabled: {'yes' if payload['auto_install_disabled'] else 'no'}",
     ]
+    if stock_payload is not None:
+        lines.append("")
+        lines.append("### Stock lane (lane 3)")
+        lines.append("")
+        for name, meta in scout.STOCK_PROVIDERS.items():
+            configured = name in stock_payload["configured"]
+            env_names = " or ".join(meta.get("env") or ())
+            status = "configured" if configured else "missing"
+            hint = "" if configured else f" — set {env_names} in the environment or project .env"
+            lines.append(f"- {meta.get('label', name)}: {status}{hint}")
+        if env_info.get("exists"):
+            loaded = env_info.get("loaded") or []
+            loaded_text = ", ".join(loaded) if loaded else "no new keys (environment values win)"
+            lines.append(f"- Project .env: {env_info.get('path')} (loaded: {loaded_text})")
+        else:
+            lines.append("- Project .env: not found in the current directory (optional)")
+        if stock_payload.get("note"):
+            lines.append(f"- {stock_payload['note']}")
+        lines.append("")
+        lines.append(f"Prompt: {stock_payload.get('prompt')}")
     print("\n".join(lines))
     return 0
 
@@ -5553,6 +5631,7 @@ def build_parser() -> argparse.ArgumentParser:
         "  sa.py find \"Lewis Hamilton\" --pack motorsport --deep --per-angle 2\n"
         "  sa.py find \"Lewis Hamilton's best shots\" --pack motorsport --per-angle 3\n"
         "  sa.py find \"cricket world cup final\" --pack cricket --download 1 --download-open 2\n"
+        "  sa.py find \"rainy city street at night\" --pack broll --download 2\n"
         "  sa.py research \"Lewis Hamilton\" --limit 12\n"
         "  sa.py find \"Apollo 11\" --research\n"
         "  sa.py find \"Apollo 11\" --research --download 2\n"
@@ -5563,6 +5642,7 @@ def build_parser() -> argparse.ArgumentParser:
         "  sa.py download https://example.com/article --embedded\n"
         "  sa.py download https://example.com/js-player --render --limit 2\n"
         "  sa.py doctor --install\n"
+        "  sa.py doctor --check-stock\n"
     )
     parser = argparse.ArgumentParser(
         prog="sa.py",
@@ -5599,7 +5679,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_find.add_argument("--project-name", metavar="TEXT", default=None, help="top-level project name in sources.json (default: derived from the subject; an existing manifest project is kept)")
     p_find.add_argument("--max-height", type=int, default=DEFAULT_MAX_HEIGHT, metavar="P", help="max video height for yt-dlp downloads (default: 1080; same for download)")
     p_find.add_argument("--max-mb", type=int, default=DEFAULT_MAX_MB, metavar="N", help="max file size in MB for downloads (direct and yt-dlp); 0 = unlimited (default: 0; same for download)")
-    p_find.add_argument("--min-confidence", type=float, default=verify.DEFAULT_MIN_CONFIDENCE, metavar="X", help="minimum confidence (0-1) for --download auto-selection; lower candidates stay listed but are skipped; 0 disables (default: 0.60)")
+    p_find.add_argument("--min-confidence", type=float, default=None, metavar="X", help="minimum confidence (0-1) for --download auto-selection; lower candidates stay listed but are skipped; 0 disables (default: auto — 0.60 entity/news/sport, 0.42 generic/b-roll; explicit value overrides)")
     p_find.add_argument("--min-height", type=int, default=verify.DEFAULT_MIN_HEIGHT, metavar="P", help="minimum source height for --download auto-selection; lower-resolution candidates stay listed but are skipped; 0 disables (default: 1080)")
     p_find.add_argument("--transcode", choices=("h264",), default=None, help="transcode downloads that are not H.264/AAC MP4 with ffmpeg (off by default; needs ffmpeg and ffprobe)")
     p_find.add_argument("--no-install", action="store_true", help="do not auto-install yt-dlp if missing")
@@ -5665,8 +5745,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_inspect.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     p_inspect.set_defaults(func=cmd_inspect)
 
-    p_doctor = sub.add_parser("doctor", help="check Python, yt-dlp and ffmpeg availability", description="Check the local toolchain.")
+    p_doctor = sub.add_parser("doctor", help="check Python, yt-dlp, ffmpeg and optional stock keys", description="Check the local toolchain and optional stock-key setup.")
     p_doctor.add_argument("--install", action="store_true", help="install yt-dlp into the cache if it is missing")
+    p_doctor.add_argument("--check-stock", action="store_true", help="check optional stock provider keys (environment or project .env) and print the keyless stock-search prompt")
     p_doctor.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     p_doctor.set_defaults(func=cmd_doctor)
     return parser

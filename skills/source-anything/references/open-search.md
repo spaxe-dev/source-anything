@@ -33,6 +33,10 @@ PEXELS_API_KEY=... python3 skills/source-anything/scripts/sa.py find "rainy city
   --sources stock --kind video --open-limit 5 --json
 PEXELS_API_KEY=... python3 skills/source-anything/scripts/scout.py "rainy city street" \
   --source pexels --kind video --json
+
+# Stock key setup: keys can live in the environment or a project .env (values never printed)
+python3 skills/source-anything/scripts/sa.py doctor --check-stock
+python3 skills/source-anything/scripts/sa.py doctor --check-stock --json
 ```
 
 | Flag | Default | Behaviour |
@@ -48,7 +52,7 @@ PEXELS_API_KEY=... python3 skills/source-anything/scripts/scout.py "rainy city s
 | `--lang` / `--expand-langs L[,L]` | off | Opt-in Wikipedia langlink expansion (max 4 codes); see section 4. |
 | `--json` | off | Machine-readable payload, including enriched candidate evidence and the `stock` guidance block. |
 
-`scout.py` exits 1 only when there are errors and no results; partial results with errors still exit 0. In `sa.py find`, `--sources` additionally accepts `stock`/`pexels`/`pixabay`/`unsplash`; default `all` automatically adds stock providers whose keys are configured. Unconfigured requested stock providers are reported at top level under `errors` with the needed env var and the ready stock prompt.
+`scout.py` exits 1 only when there are errors and no results; partial results with errors still exit 0. In `sa.py find`, `--sources` additionally accepts `stock`/`pexels`/`pixabay`/`unsplash`; default `all` automatically adds stock providers whose keys are configured (environment or project `.env`). Unconfigured requested stock providers are reported at top level under `errors` with the needed env var, a project `.env` / `doctor --check-stock` hint and the ready stock prompt; keyless coverage stays lanes 2 and 4.
 
 ## 2. Query planning and merge
 
@@ -115,7 +119,9 @@ Keyless automated coverage is **lanes 2 and 4** (Wikimedia/Openverse/Archive/NAS
 - **Unsplash** (`UNSPLASH_ACCESS_KEY`, fallback `UNSPLASH_API_KEY`) — official photo search only, with author/page attribution fields.
 - **Mixkit / Coverr** — no public search API integrated; the CLI exposes site search URLs and an agent prompt instead. Do not scrape around auth or bot protections.
 
-Missing keys never break keyless mode: default `scout --source all` stays keyless; explicit `--source stock`/provider names, or `find --sources stock` without the key, produce a clear top-level error with the env var. Every `scout` and `find` payload includes a `stock` block (`configured`, `unconfigured`, `providers` with search URLs, `keyless_automated_lanes`, `note`, `prompt`). The Markdown output prints a “Stock lane (lane 3)” section with the prompt: visual query slots (subject + setting + shot type + light/mood), site search URLs, and citation/licence caveats (item page URL, creator, licence name/URL, restrictions; verify and record signals; not clearance). Provider tests mock HTTP; no key is logged or placed in results.
+**Key setup (environment or project `.env`).** `scout.stock_api_key` and `sa.py find` read the optional keys from the process environment, falling back to a project `.env` in the current directory. The stdlib parser accepts `KEY=VALUE`, optional `export `, quoting and `#` comments, but only imports the known stock key names (`PEXELS_API_KEY`, `PIXABAY_API_KEY`, `UNSPLASH_ACCESS_KEY`, `UNSPLASH_API_KEY`), so a `.env` cannot inject unrelated variables. Existing environment values always win (`load_project_env` never overrides them), key values are never printed or placed in payloads, and `.env` is listed in `.gitignore`. `sa.py doctor --check-stock` shows configured/missing providers (names and booleans only), whether a project `.env` was found and which key names it loaded, plus the keyless stock-search prompt; `--json` includes the same under `stock`. There is still no keyless stock video API: keyless automated coverage is Wikimedia/Openverse/Archive/NASA and YouTube.
+
+Missing keys never break keyless mode: default `scout --source all` stays keyless; explicit `--source stock`/provider names, or `find --sources stock` without the key, produce a clear top-level error with the env var and `.env`/`doctor --check-stock` hint. Every `scout` and `find` payload includes a `stock` block (`configured`, `unconfigured`, `providers` with search URLs, `keyless_automated_lanes`, `note`, `prompt`). The Markdown output prints a “Stock lane (lane 3)” section with the prompt: visual query slots (subject + setting + shot type + light/mood), site search URLs, and citation/licence caveats (item page URL, creator, licence name/URL, restrictions; verify and record signals; not clearance). Provider tests mock HTTP; no key is logged or placed in results.
 
 ### Multilingual and alias expansion
 

@@ -1231,7 +1231,7 @@ class FindIntegrationTests(unittest.TestCase):
     def test_cli_find_flags_are_wired_to_run_find(self) -> None:
         parser = sa.build_parser()
         defaults = parser.parse_args(["find", "Lewis Hamilton"])
-        self.assertAlmostEqual(defaults.min_confidence, 0.6)
+        self.assertIsNone(defaults.min_confidence)
         self.assertEqual(defaults.min_height, 1080)
         args = parser.parse_args(
             [
@@ -1320,6 +1320,77 @@ class IntentClassificationTests(unittest.TestCase):
         sport_pack = verify.parse_intent("football strike December 2026", "goals", pack="football")
         self.assertEqual(sport_pack.kind, "entity")
         self.assertIn("strike", sport_pack.subject_tokens)
+
+    def test_broll_angle_stemming_lemmas_and_generic_soft_hints(self) -> None:
+        intent = verify.parse_intent("rainy city street at night b-roll", "rain")
+        self.assertEqual(intent.kind, "generic")
+        # rain / rainy / raining match the same angle via lemma canonicalisation.
+        for title in ("Rainy Night City Street Loop", "Raining Night City Street", "Rain Night City Street"):
+            result = verify.verify_candidate(
+                make_candidate(title, id="stem", channel="Stock Loops", verified=True,
+                               duration=45, width=3840, height=2160),
+                intent,
+            )
+            self.assertIn("angle_match", codes(result), title)
+            self.assertNotIn("angle_missing", codes(result), title)
+        # neon / neon-lit / neon lights match each other.
+        neon = verify.parse_intent("city street at night", "neon", pack="broll")
+        self.assertEqual(neon.kind, "generic")
+        for title in ("Neon City Street", "Neon-Lit City Street", "Neon Lights City Street"):
+            result = verify.verify_candidate(
+                make_candidate(title, id="neon", channel="Stock", duration=30, width=1920, height=1080),
+                neon,
+            )
+            self.assertIn("angle_match", codes(result), title)
+        neon_lit = verify.parse_intent("city street at night b-roll", "neon-lit")
+        lit_result = verify.verify_candidate(
+            make_candidate("Neon Lights City Street", id="lit", channel="Stock", duration=30,
+                           width=1920, height=1080),
+            neon_lit,
+        )
+        self.assertIn("angle_match", codes(lit_result))
+
+        # Generic missing angle is a soft hint when the subject is fully covered.
+        soft = verify.verify_candidate(
+            make_candidate("Rainy Night City Street Loop", id="soft", channel="Stock", verified=True,
+                           duration=45, width=3840, height=2160),
+            verify.parse_intent("rainy city street at night b-roll", "neon"),
+        )
+        soft_missing = next(s for s in soft["signals"] if s["code"] == "angle_missing")
+        self.assertAlmostEqual(soft_missing["weight"], -0.3)
+        # Entity requests keep the strict angle penalty.
+        entity = verify.parse_intent("Lewis Hamilton", "onboard")
+        entity_result = verify.verify_candidate(
+            make_candidate("Lewis Hamilton Full Interview", id="ent", channel="FORMULA 1",
+                           verified=True, duration=180),
+            entity,
+        )
+        entity_missing = next(s for s in entity_result["signals"] if s["code"] == "angle_missing")
+        self.assertAlmostEqual(entity_missing["weight"], -1.8)
+
+        # Explicit --words constraints stay hard even on generic b-roll requests.
+        constrained = verify.parse_intent("rainy city street b-roll", "rain", "neon")
+        self.assertIn("neon", constrained.subject_tokens)
+        missing_word = verify.verify_candidate(
+            make_candidate("Rainy City Street Loop", id="word", channel="Stock", verified=True,
+                           duration=45, width=3840, height=2160),
+            constrained,
+        )
+        present_word = verify.verify_candidate(
+            make_candidate("Rainy Neon City Street Loop", id="word2", channel="Stock", verified=True,
+                           duration=45, width=3840, height=2160),
+            constrained,
+        )
+        self.assertNotIn("subject_full", codes(missing_word))
+        self.assertIn("subject_partial", codes(missing_word))
+        self.assertIn("subject_full", codes(present_word))
+        self.assertGreater(present_word["confidence"], missing_word["confidence"] + 0.2)
+
+        # A pure generic presentation request leaves no hard subject tokens.
+        pure = verify.parse_intent("b-roll", "rain")
+        self.assertEqual(pure.kind, "generic")
+        self.assertEqual(pure.subject_tokens, [])
+        self.assertIn("b", pure.soft_tokens)
 
     def test_explicit_words_stay_hard_while_subject_event_words_are_soft(self) -> None:
         explicit = verify.parse_intent("Tel Aviv", None, "protests, 2026")
@@ -2015,6 +2086,118 @@ class FindQualityGateTests(unittest.TestCase):
         self.assertFalse(lowconf_gate["allowed"])
         self.assertTrue(any("confidence 0.30 below --min-confidence 0.60" in reason for reason in lowconf_gate["reasons"]))
 
+    def test_generic_broll_floor_selects_clean_4k_and_blocks_low_value(self) -> None:
+        # Intent-specific floor: generic/b-roll defaults to 0.42, entity/news keeps 0.60.
+        generic = verify.parse_intent("rainy city street at night b-roll", "rain")
+        entity = verify.parse_intent("Lewis Hamilton", "onboard")
+        self.assertAlmostEqual(verify.min_confidence_for_intent(generic), 0.42)
+        self.assertAlmostEqual(verify.min_confidence_for_intent(entity), 0.6)
+        self.assertAlmostEqual(verify.min_confidence_for_intent(generic, 0.6), 0.6)
+        self.assertAlmostEqual(verify.min_confidence_for_intent(entity, 0.3), 0.3)
+
+        # The 4K "Rainy" loop qualifies for the "rain" angle and is download-eligible.
+        loop = make_candidate(
+            "Rainy Night City Street | 4K Relaxing Loop", id="clean4k0001",
+            channel="Stock Loops", verified=True, duration=45, width=3840, height=2160,
+        )
+        loop_result = verify.verify_candidate(loop, generic)
+        self.assertIn("angle_match", codes(loop_result))
+        self.assertGreaterEqual(loop_result["confidence"], 0.85)
+        loop_item = {**loop, "confidence": loop_result["confidence"],
+                     "quality": verify.quality_info(loop, generic)}
+        gate = sa._auto_download_gate(loop_item, intent=generic)
+        self.assertTrue(gate["allowed"])
+        self.assertAlmostEqual(gate["min_confidence"], 0.42)
+
+        # Misleading 4K (really 720p) is blocked even with a relaxed height gate.
+        fake_4k = make_candidate(
+            "4K Free Stock Footage Rainy City Street", id="fake4k00001",
+            channel="Stock", duration=45, width=1280, height=720,
+        )
+        fake_result = verify.verify_candidate(fake_4k, generic)
+        fake_quality = verify.quality_info(fake_4k, generic)
+        self.assertIn("misleading_resolution", fake_quality["flags"])
+        fake_gate = sa._auto_download_gate(
+            {**fake_4k, "confidence": fake_result["confidence"], "quality": fake_quality},
+            intent=generic, min_height=720,
+        )
+        self.assertFalse(fake_gate["allowed"])
+        self.assertTrue(any("misleading resolution claim" in r for r in fake_gate["reasons"]))
+
+        # DPH-style 0.589 candidate clears the generic floor but not explicit 0.60/entity.
+        dph = make_candidate(
+            "Neon Rain Walk in the City at Night", id="dphwalk0001", channel="DPH",
+            duration=45, width=1920, height=1080,
+        )
+        dph_item = {**dph, "confidence": 0.589, "quality": verify.quality_info(dph, generic)}
+        self.assertTrue(sa._auto_download_gate(dph_item, intent=generic, min_height=1080)["allowed"])
+        explicit = sa._auto_download_gate(dph_item, intent=generic, min_confidence=0.6, min_height=1080)
+        self.assertFalse(explicit["allowed"])
+        self.assertTrue(any("below --min-confidence 0.60" in r for r in explicit["reasons"]))
+        entity_gate = sa._auto_download_gate(dph_item, intent=entity, min_height=1080)
+        self.assertFalse(entity_gate["allowed"])
+        self.assertTrue(any("below --min-confidence 0.60" in r for r in entity_gate["reasons"]))
+
+    def test_run_find_generic_broll_downloads_loop_and_skips_blocked_candidates(self) -> None:
+        raw = [
+            {
+                "id": "clean4k0001", "title": "Rainy Night City Street | 4K Relaxing Loop",
+                "channel": "Stock Loops", "verified": True, "duration": 45, "views": 100,
+                "width": 3840, "height": 2160,
+                "url": "https://www.youtube.com/watch?v=clean4k0001",
+            },
+            {
+                "id": "fake4k00001", "title": "4K Free Stock Footage Rainy City Street",
+                "channel": "Stock", "verified": False, "duration": 45, "views": 50,
+                "width": 1280, "height": 720,
+                "url": "https://www.youtube.com/watch?v=fake4k00001",
+            },
+            {
+                "id": "endcard0001", "title": "Rain | B-Roll #2 | Like & Share | Stay Tuned",
+                "channel": "Clips", "verified": False, "duration": 45, "views": 50,
+                "width": 3840, "height": 2160,
+                "url": "https://www.youtube.com/watch?v=endcard0001",
+            },
+            {
+                "id": "dphwalk0001", "title": "Neon Rain Walk in the City at Night",
+                "channel": "DPH", "verified": False, "duration": 45, "views": 50,
+                "width": 1920, "height": 1080,
+                "url": "https://www.youtube.com/watch?v=dphwalk0001",
+            },
+        ]
+        out_dir = self.root / "broll-out"
+        downloaded: list[str] = []
+
+        def fake_download(url, target_dir, **kwargs):
+            candidate = next(item for item in raw if item["url"] == url)
+            downloaded.append(url)
+            return self._fake_record(Path(target_dir), candidate)
+
+        with mock.patch.object(sa, "find_ytdlp", return_value="/fake/yt-dlp"), mock.patch.object(
+            sa, "yt_search", return_value=[dict(item) for item in raw]
+        ), mock.patch.object(sa, "download_via_ytdlp", side_effect=fake_download):
+            payload = sa.run_find(
+                "rainy city street at night b-roll", angles_arg="rain,neon", per_angle=5,
+                sources=["youtube"], allow_install=False, download_n=1, out_dir=str(out_dir),
+            )
+        self.assertEqual(payload["angles"][0]["name"], "rain")
+        self.assertEqual(downloaded, ["https://www.youtube.com/watch?v=clean4k0001"])
+        rain_candidates = payload["angles"][0]["candidates"]
+        by_id = {item["id"]: item for item in rain_candidates}
+        self.assertTrue(by_id["clean4k0001"]["auto_download"]["eligible"])
+        self.assertAlmostEqual(by_id["clean4k0001"]["auto_download"]["min_confidence"], 0.42)
+        self.assertFalse(by_id["fake4k00001"]["auto_download"]["eligible"])
+        self.assertFalse(by_id["endcard0001"]["auto_download"]["eligible"])
+        self.assertIn("misleading_resolution", by_id["fake4k00001"]["quality"]["flags"])
+        self.assertIn("end_card", by_id["endcard0001"]["quality"]["flags"])
+        self.assertTrue(any(
+            "low-value title/channel flag" in reason
+            for reason in by_id["endcard0001"]["auto_download"]["reasons"]
+        ))
+        self.assertTrue(any(
+            "misleading resolution claim" in reason
+            for reason in by_id["fake4k00001"]["auto_download"]["reasons"]
+        ))
     def test_probe_failure_leaves_resolution_unknown_and_still_downloads(self) -> None:
         raw = [{
             "id": "good0000001", "title": "Lewis Hamilton Onboard Pole Lap",

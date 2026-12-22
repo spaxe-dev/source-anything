@@ -37,6 +37,7 @@ import urllib.request
 from collections import Counter
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Any, Optional
 
 import licensing
@@ -1403,12 +1404,108 @@ def search_nasa(query: str, kind: str, limit: int, timeout: int, retries: int = 
 # Optional stock/creator lane (official APIs, optional env keys)
 # --------------------------------------------------------------------------
 
+STOCK_ENV_KEYS = tuple(sorted({name for meta in STOCK_PROVIDERS.values() for name in meta["env"]}))
+
+
+def parse_dotenv(text: str) -> dict[str, str]:
+    """Parse a simple project .env file (KEY=VALUE, optional export/quotes).
+
+    Stdlib-only and deliberately small: blank lines and ``#`` comments are
+    ignored, keys must look like environment names, and values may be single-
+    or double-quoted. Values are returned for the caller only; callers must
+    never print or persist them.
+    """
+    values: dict[str, str] = {}
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        if "=" not in line:
+            continue
+        key, raw_value = line.split("=", 1)
+        key = key.strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            continue
+        value = raw_value.strip()
+        stripped = False
+        if value and value[0] in ("'", '"'):
+            quote = value[0]
+            end = value.find(quote, 1)
+            if end != -1:
+                remainder = value[end + 1:].strip()
+                if not remainder or remainder.startswith("#"):
+                    inner = value[1:end]
+                    if quote == '"':
+                        inner = (
+                            inner.replace("\\n", "\n")
+                            .replace("\\r", "\r")
+                            .replace("\\t", "\t")
+                            .replace('\\"', '"')
+                            .replace("\\\\", "\\")
+                        )
+                    value = inner
+                    stripped = True
+        if not stripped:
+            value = re.split(r"\s+#", value, maxsplit=1)[0].strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def load_project_env(
+    env_file: Optional[Any] = None,
+    environ: Optional[dict] = None,
+) -> dict:
+    """Load optional stock API keys from a project .env into the environment.
+
+    Only the known stock-provider key names are imported, so a .env file cannot
+    inject unrelated environment variables. Existing environment variables are
+    never overridden. Returns metadata with file path, whether it exists and
+    the *names* of keys loaded (never key values).
+    """
+    target = os.environ if environ is None else environ
+    if env_file is None:
+        path = Path.cwd() / ".env"
+    else:
+        path = Path(str(env_file)).expanduser()
+    info: dict = {"path": str(path), "exists": path.is_file(), "loaded": [], "error": None}
+    if not info["exists"]:
+        return info
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        info["error"] = f"{type(exc).__name__}: {exc}"
+        return info
+    parsed = parse_dotenv(text)
+    for name in STOCK_ENV_KEYS:
+        value = str(parsed.get(name) or "").strip()
+        if not value:
+            continue
+        if str(target.get(name) or "").strip():
+            continue  # never override an already-set environment value
+        target[name] = value
+        info["loaded"].append(name)
+    return info
+
+
 def stock_api_key(provider: str, env: Optional[dict] = None) -> Optional[str]:
-    """Return the configured API key for a stock provider, or None."""
+    """Return the configured API key for a stock provider, or None.
+
+    With ``env=None``, process environment variables win and missing stock keys
+    are filled from a project ``.env`` in the current directory. Passing an
+    explicit mapping uses that mapping only (useful for deterministic tests).
+    """
     meta = STOCK_PROVIDERS.get(str(provider or "").strip().lower())
     if not meta:
         return None
-    environ = os.environ if env is None else env
+    if env is None:
+        load_project_env()
+        environ = os.environ
+    else:
+        environ = env
     for name in meta["env"]:
         value = str(environ.get(name) or "").strip()
         if value:
@@ -1428,8 +1525,9 @@ def _stock_missing_message(provider: str) -> str:
     meta = STOCK_PROVIDERS.get(provider) or {"label": provider, "env": ()}
     env_names = " or ".join(meta.get("env") or ())
     return (
-        f"{meta.get('label', provider)} API key not configured: set {env_names} to enable the optional "
-        f"{provider} stock source (keyless automated coverage is lanes 2 and 4; see the stock prompt)"
+        f"{meta.get('label', provider)} API key not configured: set {env_names} in the environment or a project "
+        f".env to enable the optional {provider} stock source; run `sa.py doctor --check-stock` to check providers. "
+        f"Keyless automated coverage is lanes 2 and 4; see the stock prompt"
     )
 
 
@@ -1473,7 +1571,11 @@ def stock_guidance(query: Any = None, env: Optional[dict] = None) -> dict:
     callers see that automated coverage is lanes 2/4 and agents get a concrete
     stock-search prompt with citation and licence caveats.
     """
-    environ = os.environ if env is None else env
+    if env is None:
+        load_project_env()
+        environ = os.environ
+    else:
+        environ = env
     configured = configured_stock_sources(environ)
     unconfigured = [provider for provider in STOCK_SOURCES if provider not in configured]
     providers: dict = {}
@@ -1505,7 +1607,10 @@ def stock_guidance(query: Any = None, env: Optional[dict] = None) -> dict:
         "Automated keyless coverage is lanes 2 and 4; this is a lane 3 stock lead. "
         f"Suggested site searches — {'; '.join(links)}. "
         "Optional API-backed CLI sources: Pexels and Pixabay (video + images) when PEXELS_API_KEY / PIXABAY_API_KEY are set, "
-        "and Unsplash (images only) when UNSPLASH_ACCESS_KEY is set. Mixkit and Coverr have no public search API: search their sites directly. "
+        "and Unsplash (images only) when UNSPLASH_ACCESS_KEY or UNSPLASH_API_KEY is set. "
+        "Keys are read from the environment and a project .env in the current directory (environment values win; only these stock key names are loaded). "
+        "Run `sa.py doctor --check-stock` to see which providers are configured. "
+        "Mixkit and Coverr have no public search API: search their sites directly. "
         "For every chosen clip, cite the item page URL, creator/photographer, licence name and licence URL "
         "(Pexels License, Pixabay Content License, Mixkit License, Coverr License, Unsplash License), and note restrictions "
         "(attribution, no resale, identifiable people/brands). Verify the licence on the item page before use and record the signal "
@@ -1514,8 +1619,9 @@ def stock_guidance(query: Any = None, env: Optional[dict] = None) -> dict:
     note = (
         "Automated keyless coverage is lanes 2 and 4: open/archive sources (Wikimedia Commons, Openverse, Internet Archive, NASA) "
         "and platform/community search (YouTube via sa.py find). Lane 3 stock libraries are optional: Pexels, Pixabay and Unsplash "
-        "run only when their free API keys are set; Mixkit and Coverr remain agent/site-search leads. "
-        "No keys, auth or rate limits are bypassed."
+        "run only when their free API keys are set in the environment or a project .env (existing environment values win); "
+        "run `sa.py doctor --check-stock` to check configured/missing providers. Mixkit and Coverr remain agent/site-search leads. "
+        "No keys, auth or rate limits are bypassed; key values are never printed."
     )
     return {
         "configured": configured,
