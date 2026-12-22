@@ -1,10 +1,10 @@
 # Source Anything evals report - offline fixture baseline
 
 - **Mode:** Offline fixture mode: candidates are hand-authored mock results for scorer/harness regression; they are NOT a measurement of live retrieval quality.
-- **Generated (UTC):** 2026-12-21T22:09:34Z
-- **Code commit:** `f3ea7cf` (clean)
+- **Generated (UTC):** 2026-12-22T02:41:11Z
+- **Code commit:** `6d5eafe` (clean)
 - **Environment:** Python 3.14.10 on Linux 7.3.8-arch1-1 (x86_64)
-- **Dataset:** 82 cases in `evals/cases.jsonl` (sha256 `01f239d70bb2`)
+- **Dataset:** 87 cases in `evals/cases.jsonl` (sha256 `08d8099be40b`)
 - **Scorer:** `heuristic-keyword-v1`
 - **Fixture note:** Hand-authored mock/simulated candidate results for offline scorer regression. These are NOT live measurements and do NOT represent real retrieval quality; all URLs use example.invalid and no media is included.
 
@@ -12,24 +12,24 @@
 
 | Metric | Value | Definition |
 |---|---|---|
-| Top-3 usable rate | 95.7% (67/70) | Find cases with at least one usable candidate in the top 3 |
-| Wrong-entity rate (top 3) | 13.5% (10/74) | Find + no-result cases with any forbidden wrong-entity candidate in the top 3 |
+| Top-3 usable rate | 96.0% (72/75) | Find cases with at least one usable candidate in the top 3 |
+| Wrong-entity rate (top 3) | 12.7% (10/79) | Find + no-result cases with any forbidden wrong-entity candidate in the top 3 |
 | No-result / graceful-failure rate | 75.0% (3/4) | No-result cases that exit 0 with no usable and no wrong-entity candidate in the top 3 |
 | Research guard pass rate | 66.7% (2/3) | Research cases whose resolved entity and downloadable research candidates match the subject and avoid forbidden wrong entities |
-| Licence-order pass rate | 50.0% (1/2) | Open-licence ordering cases where an open/CC candidate outranks unknown/platform candidates and sits on top |
-| Quality gate pass rate | 100.0% (3/3) | Quality-constrained cases whose top pick is not below min_height or matched by a quality-forbidden term |
-| Confidence gate pass rate | 100.0% (2/2) | Auto-download gate cases where the simulated gate allows/blocks as expected at min_confidence |
-| Behaviour pass rate | 96.3% (79/82) | Evaluated cases matching expected CLI behaviour (pack/angles/sources, embedded extraction, download provenance) plus research/licence/quality/confidence guards |
+| Licence-order pass rate | 66.7% (2/3) | Open-licence ordering cases where an open/CC candidate outranks unknown/platform candidates and sits on top |
+| Quality gate pass rate | 100.0% (8/8) | Quality-constrained cases whose top pick is not below min_height or matched by a quality-forbidden term |
+| Confidence gate pass rate | 100.0% (3/3) | Auto-download gate cases where the simulated gate allows/blocks as expected at min_confidence |
+| Behaviour pass rate | 96.5% (84/87) | Evaluated cases matching expected CLI behaviour (pack/angles/sources, embedded extraction, download provenance) plus research/licence/quality/confidence guards |
 | Source error count | 1 across 1 case(s) | Sum of CLI-reported error entries (plus runner timeouts/crashes); not averaged |
 | Latency (ms) | n/a | Offline fixture mode carries no timing; live mode measures wall-clock per case |
-| Evaluated / skipped / errored | 82 / 0 / 0 of 82 cases | Skipped cases are excluded from rate denominators |
+| Evaluated / skipped / errored | 87 / 0 / 0 of 87 cases | Skipped cases are excluded from rate denominators |
 
 ## By category
 
 | Category | Evaluated | Top-3 usable (find) | Wrong-entity cases | No-result graceful | Behaviour pass |
 |---|---|---|---|---|---|
 | american-football | 4 | 4/4 | 0 | n/a | 4/4 |
-| archives | 5 | 4/5 | 0 | n/a | 5/5 |
+| archives | 6 | 5/6 | 0 | n/a | 6/6 |
 | basketball | 3 | 3/3 | 0 | n/a | 3/3 |
 | confidence-gate | 2 | 2/2 | 0 | n/a | 2/2 |
 | cricket | 4 | 4/4 | 1 | n/a | 4/4 |
@@ -42,11 +42,11 @@
 | niche-sport | 6 | 6/6 | 0 | n/a | 6/6 |
 | no-result | 4 | n/a | 1 | 3/4 | 3/4 |
 | non-english | 6 | 6/6 | 2 | n/a | 6/6 |
-| open-licensing | 2 | 2/2 | 0 | n/a | 1/2 |
+| open-licensing | 3 | 3/3 | 0 | n/a | 2/3 |
 | people | 4 | 4/4 | 1 | n/a | 4/4 |
 | places | 5 | 4/5 | 1 | n/a | 5/5 |
 | products | 4 | 4/4 | 0 | n/a | 4/4 |
-| quality-filter | 2 | 2/2 | 0 | n/a | 2/2 |
+| quality-filter | 5 | 5/5 | 0 | n/a | 5/5 |
 | research-guard | 3 | 2/3 | 1 | n/a | 2/3 |
 | rugby | 4 | 4/4 | 1 | n/a | 4/4 |
 
@@ -97,6 +97,11 @@
 - `quality-apollo-11-low-res`: quality: pass
 - `confidence-gate-kerch-low-confidence`: confidence gate: pass
 - `confidence-gate-paris-protests-verified`: quality: pass; confidence gate: pass
+- `quality-kerch-commentary-vs-agency`: quality: pass
+- `quality-apollo-kids-vs-archive`: quality: pass
+- `archive-loc-1906-640x480`: quality: pass
+- `open-quality-sf-1906-resolution`: licence order: top=open -> pass; quality: pass
+- `quality-broll-rainy-neon-4k`: quality: pass; confidence gate: pass
 
 ## How to read this
 
