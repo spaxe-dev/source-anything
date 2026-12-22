@@ -46,8 +46,8 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 VERIFY_VERSION = 1
-DEEP_CACHE_VERSION = 1
-PROBE_CACHE_VERSION = 1
+DEEP_CACHE_VERSION = 2
+PROBE_CACHE_VERSION = 2
 DEFAULT_MIN_CONFIDENCE = 0.6
 DEFAULT_MIN_HEIGHT = 1080
 CONFIDENCE_K = 0.6
@@ -459,10 +459,11 @@ def _nfkc_name(raw: str) -> str:
 
 _RAW_EVENT_GROUPS: dict[str, list[str]] = {
     "strike": [
-        "strike", "strikes", "airstrike", "airstrikes", "air strike", "air strikes",
-        "missile strike", "missile strikes", "drone strike", "drone strikes", "shelling",
-        "bombing", "bombings", "bombardment", "attack", "attacks", "explosion", "explosions",
-        "blast", "blasts", "hit", "hits", "damage", "damaged", "struck",
+        "strike", "strikes", "striking", "struck", "airstrike", "airstrikes", "air strike", "air strikes",
+        "missile strike", "missile strikes", "drone strike", "drone strikes", "shelling", "shelled",
+        "bombing", "bombings", "bombardment", "bombed", "attack", "attacks", "attacked", "attacking",
+        "explosion", "explosions", "explode", "explodes", "exploded", "exploding",
+        "blast", "blasts", "hit", "hits", "hitting", "damage", "damaged", "damaging", "struck",
     ],
     "protest": [
         "protest", "protests", "protester", "protesters", "demonstration", "demonstrations",
@@ -798,6 +799,28 @@ for _raw_angle, _raw_terms in _RAW_ANGLE_SYNONYMS.items():
             _seen.append(_seq)
     ANGLE_SYNONYMS[_norm] = _seen
     ANGLE_QUERY_TERMS[_norm] = [_raw_angle] + [t for t in _raw_terms if _phrase_key(t) != _norm]
+
+_EVENT_SYNONYM_ANGLE_GROUPS = {"strike", "protest"}
+
+
+def _event_angle_variants(primary: list[str]) -> list[list[str]]:
+    """Event-term synonyms used for angle matching (strike/attack/explosion, protest/clash...)."""
+    if not primary:
+        return []
+    variants: list[list[str]] = []
+    for index, tok in enumerate(primary):
+        for group in EVENT_TOKEN_GROUPS.get(tok) or []:
+            if group not in _EVENT_SYNONYM_ANGLE_GROUPS:
+                continue
+            for seq in EVENT_GROUP_SEQUENCES.get(group) or []:
+                if not seq:
+                    continue
+                candidate = list(seq) if len(primary) == 1 else (
+                    primary[:index] + list(seq) + primary[index + 1:]
+                )
+                if candidate and candidate != primary and candidate not in variants:
+                    variants.append(candidate)
+    return variants
 
 _LONG_ANGLE_KEYS = {
     _phrase_key(k) for k in ("interview", "press conference", "behind the scenes", "mic'd up")
@@ -1299,11 +1322,22 @@ def parse_intent(
     angle_configured = bool(angle_clean)
     if angle_configured:
         variants = ANGLE_SYNONYMS.get(angle_key)
+        primary = _sing_phrase(angle_clean)
         if variants is None:
-            primary = _sing_phrase(angle_clean)
             variants = [primary] if primary else []
-        angle_variants = [list(v) for v in variants if v]
+            variants = list(variants) + _event_angle_variants(primary)
+        else:
+            variants = list(variants) + _event_angle_variants(primary)
+        angle_variants = []
+        for v in variants:
+            v_seq = list(v)
+            if v_seq and v_seq not in angle_variants:
+                angle_variants.append(v_seq)
         angle_query_terms = list(ANGLE_QUERY_TERMS.get(angle_key, [angle_clean]))
+        for seq in angle_variants:
+            phrase = " ".join(seq)
+            if phrase and phrase not in angle_query_terms:
+                angle_query_terms.append(phrase)
     else:
         angle_variants = []
         angle_query_terms = []
@@ -1541,6 +1575,12 @@ _NEWS_AGENCY_NAMES: list[str] = [
     "Middle East Eye", "The New Arab", "Middle East Monitor", "Al-Monitor",
     "CNA", "Channel NewsAsia", "The Straits Times", "Nikkei Asia",
     "Rest of World", "MIT Technology Review", "IEEE Spectrum",
+    # Expanded agency/outlet names (wire services, public broadcasters, archives-as-outlets).
+    "AP Archive", "AP News", "Reuters Archive", "AFP News", "Getty Images", "Getty Archive",
+    "PA Media", "Press Association", "PA", "Getty", "BBC News", "BBC World News", "BBC Archive",
+    "DW News", "DW Documentary", "DW", "France 24 English", "France 24",
+    "Guardian News", "The Guardian", "Guardian", "Sky News", "Sky News Australia", "Sky",
+    "Al Jazeera English", "WION",
 ]
 _NEWS_AGENCY_SEQS: list[tuple[list[str], str]] = []
 for _name in _NEWS_AGENCY_NAMES:
@@ -1549,6 +1589,28 @@ for _name in _NEWS_AGENCY_NAMES:
         _NEWS_AGENCY_SEQS.append((_seq, _name))
 _NEWS_AGENCY_SEQS.sort(key=lambda item: -len(item[0]))
 
+# Known archives, public institutions and official footage holders.
+_ARCHIVE_INSTITUTION_NAMES: list[str] = [
+    "Library of Congress", "Library of Congress Archives", "LOC",
+    "NASA Johnson", "NASA Johnson Space Center", "NASA Goddard", "NASA Marshall",
+    "NASA Kennedy", "NASA Ames", "NASA Langley", "NASA Glenn", "NASA JPL",
+    "Jet Propulsion Laboratory", "NASA",
+    "NARA", "US National Archives", "U.S. National Archives", "National Archives",
+    "British Pathé", "British Pathe", "Pathé",
+    "AP Archive", "Associated Press Archive", "Reuters Archive", "Getty Images", "Getty Archive",
+    "BBC Archive", "Smithsonian", "Smithsonian Channel", "Internet Archive",
+    "Prelinger Archives", "Prelinger", "BFI", "British Film Institute",
+    "National Film Board", "National Film Board of Canada", "DVIDS",
+    "Defense Visual Information Distribution Service", "White House", "The White House",
+    "Huntley Film Archives", "CriticalPast", "United Nations", "NATO", "European Commission",
+]
+_ARCHIVE_INSTITUTION_SEQS: list[tuple[list[str], str]] = []
+for _name in _ARCHIVE_INSTITUTION_NAMES:
+    _seq = _sing_phrase(_name)
+    if _seq:
+        _ARCHIVE_INSTITUTION_SEQS.append((_seq, _name))
+_ARCHIVE_INSTITUTION_SEQS.sort(key=lambda item: -len(item[0]))
+
 
 def _match_news_agency(channel: str) -> Optional[str]:
     tokens = text_tokens(channel)
@@ -1556,6 +1618,17 @@ def _match_news_agency(channel: str) -> Optional[str]:
         return None
     channel_sing = _sing_seq(tokens)
     for seq, name in _NEWS_AGENCY_SEQS:
+        if _seq_in(seq, channel_sing):
+            return name
+    return None
+
+
+def _match_archive_institution(channel: str) -> Optional[str]:
+    tokens = text_tokens(channel)
+    if not tokens:
+        return None
+    channel_sing = _sing_seq(tokens)
+    for seq, name in _ARCHIVE_INSTITUTION_SEQS:
         if _seq_in(seq, channel_sing):
             return name
     return None
@@ -1686,6 +1759,14 @@ LOW_VALUE_TITLE_FLAGS: dict[str, tuple[str, re.Pattern[str]]] = {
         "commentary/talking-head style title, not raw footage",
         re.compile(r"\b(?:commentary|commentaries|talking[- ]head|talking heads|opinion|panel discussion)\b", re.I),
     ),
+    "commentary_family": (
+        "commentary/OSINT/analysis style title, not raw footage",
+        re.compile(
+            r"\b(?:update from|live update from|frontline|geopolitics|military update|war update|"
+            r"situation report|sitrep|osint|insights?|analysis)\b",
+            re.I,
+        ),
+    ),
     "reaction": (
         "reaction video title, not raw footage",
         re.compile(r"\b(?:reaction|reactions|reacts|reacting|react to|watch[- ]?along)\b", re.I),
@@ -1715,7 +1796,15 @@ LOW_VALUE_TITLE_FLAGS: dict[str, tuple[str, re.Pattern[str]]] = {
         ),
     ),
 }
-BLOCKING_QUALITY_FLAGS = frozenset(LOW_VALUE_TITLE_FLAGS) | {"channel_commentary", "channel_reaction", "channel_explainer", "channel_infographic"}
+COMMENTARY_QUALITY_FLAGS = frozenset({
+    "commentary", "channel_commentary", "commentary_family", "deep_commentary",
+    "explainer", "channel_explainer",
+})
+BLOCKING_QUALITY_FLAGS = (
+    frozenset(LOW_VALUE_TITLE_FLAGS)
+    | {"channel_commentary", "channel_reaction", "channel_explainer", "channel_infographic"}
+    | {"deep_commentary", "kids_edutainment"}
+)
 _CHANNEL_FLAG_CODES = {
     "commentary": "channel_commentary",
     "reaction": "channel_reaction",
@@ -1725,13 +1814,340 @@ _CHANNEL_FLAG_CODES = {
 _CHANNEL_LOW_VALUE_RE = re.compile(
     r"\b(?:commentary|explainer|explains|explained|reaction|reacts|reacting|infographic|infographics)\b", re.I
 )
-_DESCRIPTION_COMMENTARY_RE = re.compile(
-    r"(?:\bin this (?:video|episode|stream)\b|\bin today's (?:video|episode)\b|"
-    r"\bi(?:'m| am)? (?:going to )?(?:break down|analy[sz]e|discuss|explain|review|look at)\b|"
-    r"\blet'?s (?:break down|discuss|look at|dive into)\b|\bmy (?:analysis|take|breakdown)\b|"
-    r"\bwelcome back to\b|\bjoin (?:this|the) channel\b)",
+_CHANNEL_COMMENTARY_FAMILY_RE = re.compile(
+    r"\b(?:insights?|frontline|update from|explains?|explained|analysis|analyses|geopolitics|"
+    r"military update|war update|situation report|sitrep|war room|osint|intel|commentary|"
+    r"deep dive|breakdown|conflict monitor|conflict monitoring|map room)\b",
     re.I,
 )
+_DESCRIPTION_COMMENTARY_RE = re.compile(
+    r"(?:\bin this (?:video|episode|stream|update)\b|\bin today'?s (?:video|episode|update)\b|"
+    r"\bi(?:'m| am)? (?:going to )?(?:break down|analy[sz]e|discuss|explain|review|look at|show you)\b|"
+    r"\blet'?s (?:break down|discuss|look at|dive into|get into)\b|\bmy (?:analysis|take|breakdown|thoughts)\b|"
+    r"\bi (?:think|believe)\b|\bin my opinion\b|\bpersonally\b|\bjoin me\b|"
+    r"\bwelcome back\b|\bjoin (?:this|the) channel\b|\blike and subscribe\b|"
+    r"\bsmash that like\b|\bcomment below\b|\blet me know\b|\bwhat do you think\b|"
+    r"\bsupport the channel\b|\bpatreon\b)",
+    re.I,
+)
+_DEEP_STRONG_COMMENTARY_RE = re.compile(
+    r"\b(?:in this (?:video|episode|stream|update)|in today'?s (?:video|episode|update)|"
+    r"welcome back|let me (?:explain|break|tell you)|let'?s (?:break down|dive into|get into|look at)|"
+    r"my (?:analysis|take|breakdown)|i(?:'m| am) (?:going to )?(?:break down|analy[sz]e|discuss|explain)|"
+    r"join (?:this|the) channel|like and subscribe|smash that like|hit the bell|comment below|"
+    r"let me know (?:what|your)|what do you think|support the channel|patreon)\b",
+    re.I,
+)
+_DEEP_OPINION_RE = re.compile(r"\b(?:i think|i believe|in my opinion|personally|as always)\b", re.I)
+
+_STOCK_TEXT_RE = re.compile(
+    r"\b(?:stock footage|free stock|royalty[- ]free|no copyright footage|stock video|stock clip|"
+    r"b-?roll|broll)\b",
+    re.I,
+)
+_STOCK_CHANNEL_RE = re.compile(
+    r"\b(?:pexels|pixabay|videvo|storyblocks|artgrid|shutterstock|envato|videezy|mixkit|coverr)\b",
+    re.I,
+)
+_KIDS_CHANNEL_RE = re.compile(
+    r"\b(?:kids?|kidz|children'?s?|nursery|rhymes?|toons?|cartoon(?:s)?|animation|animated|"
+    r"peekaboo|cocomelon|storybots|preschool|toddler|babies|baby|edutainment|ted[- ]?ed|kurzgesagt)\b",
+    re.I,
+)
+_KIDS_TEXT_RE = re.compile(
+    r"\b(?:for kids|kids? (?:video|learning|song|story|cartoon)|children'?s (?:video|song|story|animation)|"
+    r"nursery rhymes?|preschool|toddler|edutainment|peekaboo|dr\.? binocs|storybots|cocomelon|cartoon|"
+    r"animated (?:story|video|film|series)|animation for kids|fun facts for kids)\b",
+    re.I,
+)
+_KIDS_STRONG_TAGS = {
+    "kids", "kid", "kidz", "children", "children's", "cartoon", "cartoons", "animation",
+    "animated", "nursery rhymes", "nursery", "rhymes", "edutainment", "preschool",
+    "toddler", "peekaboo kidz", "dr binocs", "cocomelon", "storybots", "ted ed",
+    "learning video", "educational video", "science for kids", "fun facts for kids",
+}
+_KIDS_EDU_TAGS = {
+    "education", "educational", "learning", "learn", "explainer", "e-learning",
+    "fun facts", "science", "history for kids",
+}
+_KIDS_CATEGORY_STRONG = {"kids", "children", "animation"}
+_KIDS_CATEGORY_MEDIUM = {"film & animation", "film animation", "education"}
+_OFFICIAL_INSTITUTION_RE = re.compile(
+    r"\b(?:official|ministry|department|gov(?:ernment)?|embassy|consulate|parliament|congress|senate|"
+    r"city of|state of|county of|police|sheriff|fire department|defen[cs]e|armed forces|military|army|"
+    r"navy|air force|space force|white house|kremlin|nato|united nations|european commission|"
+    r"european union|agency|authority|bureau|commission|council|office)\b",
+    re.I,
+)
+_NEWS_NAME_WORD_TOKENS = {
+    "news", "press", "journal", "times", "post", "herald", "tribune", "broadcast",
+    "broadcasting", "television", "wire", "media", "network", "gazette", "chronicle",
+    "observer", "desk",
+}
+_HISTORY_ARCHIVE_RE = re.compile(
+    r"\b(?:archive|archives|archival|historical|history|newsreel|newsreels|vintage|retro|"
+    r"silent film|early film|old footage|19\d0s)\b",
+    re.I,
+)
+_HISTORICAL_SUBJECT_HINTS = (
+    "apollo 11", "apollo xi", "moon landing", "moonwalk", "world war i", "world war ii", "ww2", "wwii",
+)
+GENERIC_CHAPTER_WORDS = {
+    "introduction", "intro", "welcome", "conclusion", "outro", "recap", "summary",
+    "overview", "closing", "ending", "start", "beginning", "final", "thoughts",
+    "thanks", "watching", "wrap", "up", "end", "chapter", "section",
+}
+
+
+def intent_is_history_archive(intent: Optional[Intent]) -> bool:
+    """True for historical/archive-style requests (old year, archive wording, known history topics)."""
+    if intent is None:
+        return False
+    if any(int(year) <= 2015 for year in (intent.years or []) if str(year).isdigit()):
+        return True
+    text = normalize_text(" ".join(part for part in (
+        getattr(intent, "raw_subject", ""), getattr(intent, "combined", ""), getattr(intent, "subject", ""),
+    ) if part))
+    if _HISTORY_ARCHIVE_RE.search(text):
+        return True
+    if re.search(r"\b(?:19[0-9]{2}|19[0-9]0s)\b", text):
+        return True
+    return any(hint in text for hint in _HISTORICAL_SUBJECT_HINTS)
+
+
+def _intent_wants_kids(intent: Optional[Intent]) -> bool:
+    if intent is None:
+        return False
+    text = normalize_text(" ".join(part for part in (
+        getattr(intent, "raw_subject", ""), getattr(intent, "combined", ""), getattr(intent, "subject", ""),
+    ) if part))
+    return bool(re.search(
+        r"\b(?:kids?|kidz|children|cartoon|cartoons|animation|animated|nursery|rhymes?|"
+        r"edutainment|preschool|toddler|peekaboo|learning video)\b",
+        text,
+    ))
+
+
+def _intent_is_factual(intent: Optional[Intent]) -> bool:
+    if intent is None:
+        return False
+    return bool(intent.kind == "event" or intent.domain == "news" or intent_is_history_archive(intent))
+
+
+def _intent_commentary_sensitive(intent: Optional[Intent]) -> bool:
+    if intent is None:
+        return False
+    return bool(intent.kind == "event" or intent.domain == "news" or intent_is_history_archive(intent))
+
+
+def _matched_in_subject(matched: str, intent: Optional[Intent]) -> bool:
+    if intent is None:
+        return False
+    matched_tokens = {_singular(tok) for tok in text_tokens(matched)}
+    if not matched_tokens:
+        return False
+    subject_tokens = set(_sing_phrase(intent.subject)) | set(_sing_phrase(intent.combined))
+    return matched_tokens <= subject_tokens
+
+
+def _kids_evidence(
+    title: str,
+    channel: str,
+    description: str,
+    categories: list[str],
+    tags: list[str],
+    intent: Optional[Intent],
+) -> dict:
+    reasons: list[str] = []
+    strong = False
+    medium = 0
+    factual = _intent_is_factual(intent)
+    cats_lower = {str(cat).strip().lower() for cat in categories if str(cat).strip()}
+    tags_lower = {str(tag).strip().lower() for tag in tags if str(tag).strip()}
+    if channel and _KIDS_CHANNEL_RE.search(channel):
+        strong = True
+        reasons.append(f"channel '{_snippet(channel, 40)}' looks like kids/edutainment/animation")
+    if cats_lower & _KIDS_CATEGORY_STRONG:
+        strong = True
+        reasons.append("yt-dlp category: " + ", ".join(sorted(cats_lower & _KIDS_CATEGORY_STRONG)))
+    if tags_lower & _KIDS_STRONG_TAGS:
+        strong = True
+        reasons.append("kids/animation tags: " + ", ".join(sorted(tags_lower & _KIDS_STRONG_TAGS)[:4]))
+    if title and _KIDS_TEXT_RE.search(title):
+        strong = True
+        reasons.append("title mentions kids/edutainment/animation")
+    if description and _KIDS_TEXT_RE.search(description[:1200]):
+        strong = True
+        reasons.append("description mentions kids/edutainment/animation")
+    cat_medium = cats_lower & _KIDS_CATEGORY_MEDIUM
+    if cat_medium:
+        if factual:
+            strong = True
+            reasons.append("yt-dlp category on a factual/history query: " + ", ".join(sorted(cat_medium)))
+        else:
+            medium += 1
+            reasons.append("yt-dlp category: " + ", ".join(sorted(cat_medium)))
+    if tags_lower & _KIDS_EDU_TAGS:
+        medium += 1
+        reasons.append("educational/edutainment tags: " + ", ".join(sorted(tags_lower & _KIDS_EDU_TAGS)[:4]))
+    return {"is_kids": bool(strong or medium >= 2), "reasons": reasons}
+
+
+def classify_content(candidate: dict, intent: Optional[Intent] = None) -> dict:
+    """Classify a candidate's source/content type from metadata.
+
+    Categories: news_agency, archive_institution, kids_edutainment,
+    commentary_analysis, stock, other. This is a sourcing preference signal,
+    not a licence or permission judgement.
+    """
+    title = str(candidate.get("title") or "")
+    channel = str(candidate.get("channel") or candidate.get("uploader") or "")
+    description = str(candidate.get("description") or "")
+    uploader_id = str(candidate.get("uploader_id") or "")
+    raw_categories = candidate.get("categories") or []
+    raw_tags = candidate.get("tags") or []
+    categories = [str(item)[:80] for item in raw_categories if isinstance(item, str) and item.strip()][:12]
+    tags = [str(item)[:80] for item in raw_tags if isinstance(item, str) and item.strip()][:30]
+    verified = bool(candidate.get("verified") or candidate.get("channel_is_verified"))
+    authentic_required = bool(intent is not None and (intent.kind == "event" or intent.domain == "news"))
+    wants_kids = _intent_wants_kids(intent)
+    factual = _intent_is_factual(intent)
+    reasons: list[str] = []
+
+    archive = _match_archive_institution(channel)
+    if archive:
+        reasons.append(f"known archive/institution channel: {archive}")
+        return {
+            "content_type": "archive_institution",
+            "label": "archive/institution",
+            "authentic_source": True,
+            "authentic_required": authentic_required,
+            "reasons": reasons,
+            "wants_kids": wants_kids,
+            "factual": factual,
+        }
+    agency = _match_news_agency(channel)
+    if agency:
+        reasons.append(f"known news agency/outlet channel: {agency}")
+        return {
+            "content_type": "news_agency",
+            "label": "news/agency",
+            "authentic_source": True,
+            "authentic_required": authentic_required,
+            "reasons": reasons,
+            "wants_kids": wants_kids,
+            "factual": factual,
+        }
+
+    kids = _kids_evidence(title, channel, description, categories, tags, intent)
+    if kids["is_kids"]:
+        return {
+            "content_type": "kids_edutainment",
+            "label": "kids/edutainment/animation",
+            "authentic_source": False,
+            "authentic_required": authentic_required,
+            "reasons": kids["reasons"],
+            "wants_kids": wants_kids,
+            "factual": factual,
+        }
+
+    commentary_reasons: list[str] = []
+    if _CHANNEL_LOW_VALUE_RE.search(channel) or _CHANNEL_COMMENTARY_FAMILY_RE.search(channel):
+        commentary_reasons.append(f"channel name suggests commentary/OSINT/analysis: '{_snippet(channel, 50)}'")
+    title_family = LOW_VALUE_TITLE_FLAGS["commentary_family"][1].search(title)
+    if title_family:
+        commentary_reasons.append(f"title commentary-family wording: '{title_family.group(0)}'")
+    for code in ("commentary", "explainer", "reaction", "infographic"):
+        _, pattern = LOW_VALUE_TITLE_FLAGS[code]
+        match = pattern.search(title)
+        if match:
+            commentary_reasons.append(f"title {code} wording: '{match.group(0)}'")
+            break
+    if description and _intent_commentary_sensitive(intent) and _DESCRIPTION_COMMENTARY_RE.search(description[:1200]):
+        commentary_reasons.append("first-person commentary/opinion wording in description")
+    deep = candidate.get("deep") if isinstance(candidate.get("deep"), dict) else {}
+    if deep and isinstance(deep.get("low_value_flags"), list) and deep.get("low_value_flags"):
+        commentary_reasons.append("commentary/opinion wording in chapters/subtitles")
+    if commentary_reasons:
+        return {
+            "content_type": "commentary_analysis",
+            "label": "commentary/OSINT/analysis",
+            "authentic_source": False,
+            "authentic_required": authentic_required,
+            "reasons": commentary_reasons,
+            "wants_kids": wants_kids,
+            "factual": factual,
+        }
+
+    if _STOCK_CHANNEL_RE.search(channel) or _STOCK_TEXT_RE.search(title) or _STOCK_TEXT_RE.search(description[:800]):
+        reasons.append("stock/b-roll wording in channel, title or description")
+        return {
+            "content_type": "stock",
+            "label": "stock",
+            "authentic_source": False,
+            "authentic_required": authentic_required,
+            "reasons": reasons,
+            "wants_kids": wants_kids,
+            "factual": factual,
+        }
+
+    if verified:
+        subject_sing = _sing_seq(intent.subject_tokens) if intent is not None else []
+        official_name = _official_channel_name(channel, intent, subject_sing) if intent is not None else None
+        channel_tokens = {_singular(tok) for tok in text_tokens(channel)}
+        if _OFFICIAL_INSTITUTION_RE.search(channel) or (official_name and factual):
+            reasons.append(
+                f"verified official channel: {official_name or _snippet(channel, 50)}"
+            )
+            return {
+                "content_type": "archive_institution",
+                "label": "official institution",
+                "authentic_source": True,
+                "authentic_required": authentic_required,
+                "reasons": reasons,
+                "wants_kids": wants_kids,
+                "factual": factual,
+            }
+        categories_lower = {str(cat).strip().lower() for cat in categories if str(cat).strip()}
+        if channel_tokens & _NEWS_NAME_WORD_TOKENS or "news & politics" in categories_lower:
+            reasons.append(f"verified news channel: {_snippet(channel, 50)}")
+            return {
+                "content_type": "news_agency",
+                "label": "verified news channel",
+                "authentic_source": True,
+                "authentic_required": authentic_required,
+                "reasons": reasons,
+                "wants_kids": wants_kids,
+                "factual": factual,
+            }
+
+    return {
+        "content_type": "other",
+        "label": "other",
+        "authentic_source": False,
+        "authentic_required": authentic_required,
+        "reasons": reasons,
+        "wants_kids": wants_kids,
+        "factual": factual,
+    }
+
+
+def is_generic_chapter_title(title: Any) -> bool:
+    """True for generic chapter labels (Introduction, Intro, Welcome, Conclusion, Outro, Recap...)."""
+    raw = re.sub(r"^[\s\d.:#\-–—]+", "", str(title or "").strip())
+    if not raw:
+        return True
+    normalized = normalize_text(raw)
+    if re.match(
+        r"^(?:introduction|intro|welcome(?:\s+back)?|conclusion|outro|recap|summary|overview|"
+        r"closing|ending|final thoughts|wrap\s*up|thanks for watching)(?:\b|$)",
+        normalized,
+    ):
+        return True
+    tokens = [_singular(tok) for tok in text_tokens(normalized)]
+    if not tokens:
+        return True
+    return all(tok in GENERIC_CHAPTER_WORDS for tok in tokens)
 
 _RESOLUTION_CLAIM_RE = re.compile(r"(?<![a-z0-9])(8k|4k|2160p|1440p|1080p|720p)(?![a-z])", re.I)
 _RESOLUTION_CLAIM_RE_FULLHD = re.compile(r"\bfull hd\b", re.I)
@@ -1820,11 +2236,18 @@ def _intent_subject_tokens(intent: Optional[Intent]) -> set[str]:
     return {_singular(tok) for tok in intent.subject_tokens}
 
 
-def detect_low_value_flags(candidate: dict, intent: Optional[Intent] = None) -> list[dict]:
-    """Flag commentary/explainer/card/end-card style titles and channels."""
+def detect_low_value_flags(
+    candidate: dict,
+    intent: Optional[Intent] = None,
+    *,
+    content: Optional[dict] = None,
+) -> list[dict]:
+    """Flag commentary/explainer/card/end-card/kids style titles, channels and metadata."""
     title = str(candidate.get("title") or "")
     channel = str(candidate.get("channel") or candidate.get("uploader") or "")
+    description = str(candidate.get("description") or "")
     subject_sing = _intent_subject_tokens(intent)
+    content = content if isinstance(content, dict) else classify_content(candidate, intent)
     flags: list[dict] = []
     for code, (label, pattern) in LOW_VALUE_TITLE_FLAGS.items():
         match = pattern.search(title)
@@ -1834,6 +2257,8 @@ def detect_low_value_flags(candidate: dict, intent: Optional[Intent] = None) -> 
         matched_tokens = {_singular(tok) for tok in text_tokens(matched_text)}
         if subject_sing and matched_tokens and matched_tokens <= subject_sing:
             # The user explicitly asked for this concept (e.g. "explained").
+            continue
+        if code == "commentary_family" and content.get("authentic_source"):
             continue
         flags.append({
             "code": code,
@@ -1859,7 +2284,60 @@ def detect_low_value_flags(candidate: dict, intent: Optional[Intent] = None) -> 
                 "matched": channel_match.group(0),
                 "where": "channel",
             })
-    # Multiple title flags can describe the same title; dedupe codes.
+    if not content.get("authentic_source"):
+        family_match = _CHANNEL_COMMENTARY_FAMILY_RE.search(channel)
+        if family_match and not _matched_in_subject(family_match.group(0), intent):
+            flags.append({
+                "code": "channel_commentary",
+                "label": (
+                    "channel name suggests commentary/OSINT/analysis content "
+                    f"('{family_match.group(0)}')"
+                ),
+                "matched": family_match.group(0),
+                "where": "channel",
+            })
+        if (
+            description
+            and intent is not None
+            and _intent_commentary_sensitive(intent)
+            and _DESCRIPTION_COMMENTARY_RE.search(description[:1200])
+        ):
+            match = _DESCRIPTION_COMMENTARY_RE.search(description[:1200])
+            flags.append({
+                "code": "commentary",
+                "label": "first-person commentary/opinion wording in the description, not raw news footage",
+                "matched": match.group(0) if match else "",
+                "where": "description",
+            })
+    if (
+        content.get("content_type") == "kids_edutainment"
+        and not content.get("wants_kids")
+        and (intent is None or content.get("factual"))
+    ):
+        reasons = content.get("reasons") or []
+        flags.append({
+            "code": "kids_edutainment",
+            "label": "kids/edutainment/animation content, not raw factual footage",
+            "matched": _snippet(reasons[0] if reasons else "kids/edutainment metadata", 60),
+            "where": "metadata",
+        })
+    if (
+        not content.get("authentic_source")
+        and intent is not None
+        and _intent_commentary_sensitive(intent)
+    ):
+        deep = candidate.get("deep") if isinstance(candidate.get("deep"), dict) else {}
+        for item in (deep.get("low_value_flags") or candidate.get("deep_low_value_flags") or []):
+            if not isinstance(item, dict):
+                continue
+            code = str(item.get("code") or "deep_commentary")
+            flags.append({
+                "code": code,
+                "label": str(item.get("label") or "first-person/opinion commentary wording in chapters/subtitles"),
+                "matched": item.get("matched") or "",
+                "where": str(item.get("where") or "transcript"),
+            })
+    # Multiple flags can describe the same issue; dedupe codes.
     seen: set[str] = set()
     unique: list[dict] = []
     for flag in flags:
@@ -1867,35 +2345,15 @@ def detect_low_value_flags(candidate: dict, intent: Optional[Intent] = None) -> 
             continue
         seen.add(flag["code"])
         unique.append(flag)
-    if intent is not None and (intent.kind == "event" or intent.domain == "news"):
-        description = str(candidate.get("description") or "")
-        trusted_channel = bool(
-            candidate.get("verified")
-            or _match_news_agency(channel)
-            or _brand_channel_name(channel)
-        )
-        if (
-            description
-            and not trusted_channel
-            and "commentary" not in seen
-            and "channel_commentary" not in seen
-        ):
-            match = _DESCRIPTION_COMMENTARY_RE.search(description[:1200])
-            if match:
-                unique.append({
-                    "code": "commentary",
-                    "label": "first-person commentary/explainer wording in the description, not raw news footage",
-                    "matched": match.group(0),
-                    "where": "description",
-                })
     return unique
 
 
 def quality_info(candidate: dict, intent: Optional[Intent] = None) -> dict:
-    """JSON-friendly resolution and title-quality metadata for a candidate."""
+    """JSON-friendly resolution, content-type and title-quality metadata for a candidate."""
     res = resolution_from_candidate(candidate)
     width, height, source = res["width"], res["height"], res["source"]
-    flags = detect_low_value_flags(candidate, intent)
+    content = classify_content(candidate, intent)
+    flags = detect_low_value_flags(candidate, intent, content=content)
     claim = title_resolution_claim(candidate.get("title") or "")
     misleading = bool(claim and height and height < claim["height"])
     if misleading:
@@ -1942,6 +2400,12 @@ def quality_info(candidate: dict, intent: Optional[Intent] = None) -> dict:
         "flag_details": flags,
         "flag_labels": [flag["label"] for flag in flags],
         "thumbnail": candidate.get("thumbnail") or None,
+        "needs_visual_review": True,
+        "content_type": content["content_type"],
+        "content_type_label": content["label"],
+        "content_type_reasons": list(content.get("reasons") or []),
+        "authentic_source": bool(content.get("authentic_source")),
+        "authentic_required": bool(content.get("authentic_required")),
     }
 
 
@@ -2297,10 +2761,11 @@ def _evaluate_soft_terms(
     channel_sing: list[str],
     desc_sing: list[str],
     add,
-) -> None:
-    """Score event/issue and month/date terms softly (bonus, never a hard gate)."""
+) -> int:
+    """Score event/issue and month/date terms softly; returns title event-group matches."""
     if intent.kind != "event":
-        return
+        return 0
+    matched_title_groups = 0
     soft_tokens = list(intent.soft_tokens)
     if soft_tokens:
         matched_groups: dict[str, tuple[str, str]] = {}
@@ -2334,6 +2799,7 @@ def _evaluate_soft_terms(
                 -0.35,
             )
         else:
+            matched_title_groups = sum(1 for _, (_, where) in matched_groups.items() if where == "title")
             ordered = list(matched_groups.items())
             total_weight = 0.0
             for index, (group, (phrase, where)) in enumerate(ordered):
@@ -2366,6 +2832,7 @@ def _evaluate_soft_terms(
                 "month/date term not shown in title, channel or description (soft for news/event requests)",
                 0.0,
             )
+    return matched_title_groups
 
 
 def _matchup_signals(intent: Intent, title_sing: list[str], channel_sing: list[str], add) -> None:
@@ -2384,7 +2851,16 @@ def _matchup_signals(intent: Intent, title_sing: list[str], channel_sing: list[s
         add("wrong_matchup", f"only one side of the matchup appears; missing '{' '.join(missing)}'", -2.8)
 
 
-def _evaluate_angle(intent: Intent, title_sing: list[str], desc_sing: list[str], add) -> None:
+def _evaluate_angle(
+    intent: Intent,
+    title_sing: list[str],
+    desc_sing: list[str],
+    add,
+    *,
+    subject_confident: bool = False,
+    event_title_match: bool = False,
+    trusted_source: bool = False,
+) -> None:
     if not intent.angle_configured:
         return
     angle_label = intent.angle or "angle"
@@ -2399,7 +2875,24 @@ def _evaluate_angle(intent: Intent, title_sing: list[str], desc_sing: list[str],
         if desc_sing and _seq_in(variant, desc_sing):
             add("angle_in_description", f"angle terms for '{angle_label}' appear only in the description", 0.3)
             return
-    add("angle_missing", f"title has no '{angle_label}' terms", -1.8)
+    # Verified agencies/archives often title stories by the event itself
+    # ("Ukraine strikes Crimea bridge again") rather than the requested shot
+    # angle. Soften the missing-angle penalty there and when the full subject
+    # plus a tight event-term match already anchor the candidate.
+    if trusted_source:
+        add(
+            "angle_missing",
+            f"title has no '{angle_label}' terms (softened for a known news agency/archive/official channel)",
+            -0.3,
+        )
+    elif subject_confident and event_title_match:
+        add(
+            "angle_missing",
+            f"title has no '{angle_label}' terms (softened: subject and event term already match)",
+            -0.5,
+        )
+    else:
+        add("angle_missing", f"title has no '{angle_label}' terms", -1.8)
 
 
 def _evaluate_duration(intent: Intent, candidate: dict, title_raw: str, title_tokens: list[str], url: str, add) -> None:
@@ -2470,6 +2963,15 @@ def verify_candidate(candidate: dict, intent: Intent) -> dict:
     def add(code: str, label: str, weight: float) -> None:
         signals.append({"code": code, "label": label, "weight": round(float(weight), 2)})
 
+    content = classify_content(candidate, intent)
+    verified = bool(candidate.get("verified") or candidate.get("channel_is_verified"))
+    channel_fan = any(tok in _FAN_CHANNEL_TOKENS for tok in channel_sing)
+    title_fan = _title_fan_marker(title_tokens)
+    official_name = None if channel_fan else _official_channel_name(channel_raw, intent, _sing_seq(intent.subject_tokens))
+    agency = _match_news_agency(channel_raw)
+    archive = _match_archive_institution(channel_raw)
+    trusted_source = bool(archive or agency or content.get("authentic_source"))
+
     # --- Sport code -------------------------------------------------------
     candidate_codes: set[str] = set()
     for hay in (title_sing, channel_sing):
@@ -2531,12 +3033,18 @@ def verify_candidate(candidate: dict, intent: Intent) -> dict:
         intent, candidate, title_tokens, title_sing, channel_sing, desc_sing,
         candidate_codes, temporal_ok, add,
     )
+    event_title_match_count = 0
     if subject_state["evidence"]:
-        _evaluate_soft_terms(intent, title_sing, channel_sing, desc_sing, add)
+        event_title_match_count = _evaluate_soft_terms(intent, title_sing, channel_sing, desc_sing, add)
 
     # --- Angle ------------------------------------------------------------
     if subject_state["evidence"]:
-        _evaluate_angle(intent, title_sing, desc_sing, add)
+        _evaluate_angle(
+            intent, title_sing, desc_sing, add,
+            subject_confident=float(subject_state.get("coverage") or 0.0) >= 0.999,
+            event_title_match=event_title_match_count > 0,
+            trusted_source=trusted_source,
+        )
 
     # --- Duration, shorts, compilations -----------------------------------
     _evaluate_duration(intent, candidate, title_raw, title_tokens, url, add)
@@ -2579,13 +3087,28 @@ def verify_candidate(candidate: dict, intent: Intent) -> dict:
             weight,
         )
 
+    # --- Content-type demotion (factual/news/history queries) --------------
+    is_news_event = bool(intent.kind == "event" or intent.domain == "news")
+    if content["content_type"] == "commentary_analysis" and _intent_commentary_sensitive(intent):
+        add(
+            "commentary_source",
+            "commentary/OSINT/analysis source; prefer raw news agency/archive footage",
+            -0.6,
+        )
+    if (
+        content["content_type"] == "kids_edutainment"
+        and not content.get("wants_kids")
+        and (intent is None or content.get("factual"))
+    ):
+        add(
+            "kids_edutainment_source",
+            "kids/edutainment/animation source; not raw factual/archive footage",
+            -0.8,
+        )
+
     # --- Official / verified / fan ----------------------------------------
-    verified = bool(candidate.get("verified"))
-    channel_fan = any(tok in _FAN_CHANNEL_TOKENS for tok in channel_sing)
-    title_fan = _title_fan_marker(title_tokens)
-    official_name = None if channel_fan else _official_channel_name(channel_raw, intent, _sing_seq(intent.subject_tokens))
     if verified:
-        verified_weight = 1.0 if (intent.kind == "event" or intent.domain == "news") else 0.9
+        verified_weight = 1.0 if is_news_event else 0.9
         add("verified_channel", f"verified channel: {_snippet(channel_raw, 50)}", verified_weight)
     if official_name:
         weight = 0.4 if verified else 0.8
@@ -2593,15 +3116,28 @@ def verify_candidate(candidate: dict, intent: Intent) -> dict:
         if channel_raw and _snippet(channel_raw, 50).lower() != official_name.lower():
             detail += f" (channel '{_snippet(channel_raw, 50)}')"
         add("official_channel", detail, weight)
-    if intent.kind == "event" or intent.domain == "news":
-        agency = _match_news_agency(channel_raw)
-        if agency:
-            add(
-                "news_agency_channel",
-                f"known news agency/outlet channel: {agency}"
-                + (" (verified)" if verified else " (not marked verified by yt-dlp)"),
-                0.5 if verified else 0.3,
-            )
+    if archive:
+        if is_news_event:
+            archive_weight = 0.6 if verified else 0.4
+        else:
+            archive_weight = 0.8 if verified else 0.6
+        add(
+            "archive_institution_channel",
+            f"known archive/institution channel: {archive}"
+            + (" (verified)" if verified else " (not marked verified by yt-dlp)"),
+            archive_weight,
+        )
+    elif agency:
+        if is_news_event:
+            agency_weight = 0.5 if verified else 0.3
+        else:
+            agency_weight = 0.45 if verified else 0.3
+        add(
+            "news_agency_channel",
+            f"known news agency/outlet channel: {agency}"
+            + (" (verified)" if verified else " (not marked verified by yt-dlp)"),
+            agency_weight,
+        )
     if intent.domain == "product_tech":
         if not official_name and not channel_fan:
             brand = _brand_channel_name(channel_raw)
@@ -2766,9 +3302,10 @@ def probe_video_resolution(
     """Bounded metadata-only resolution probe for one candidate.
 
     Runs ``yt-dlp --skip-download --dump-json`` (never downloads the media),
-    reads width/height (and a thumbnail URL for optional manual inspection),
-    caches successes per video id and returns ``{"ok", "width", "height",
-    "thumbnail", "cached", "error"}``. Failures never raise.
+    reads width/height, thumbnail, bitrate, a bounded description and richer
+    classification metadata (channel, uploader_id, categories, tags,
+    channel_is_verified), caches successes per video id and returns
+    ``{"ok", "width", "height", "thumbnail", ...}``. Failures never raise.
     """
     base: dict = {
         "ok": False,
@@ -2777,6 +3314,11 @@ def probe_video_resolution(
         "thumbnail": None,
         "bitrate_kbps": None,
         "description": None,
+        "channel": None,
+        "uploader_id": None,
+        "categories": [],
+        "tags": [],
+        "channel_is_verified": False,
         "resolution_source": "yt-dlp metadata probe",
         "cached": False,
         "error": None,
@@ -2804,7 +3346,11 @@ def probe_video_resolution(
             and evidence.get("ok")
         ):
             restored = dict(base)
-            for key in ("width", "height", "thumbnail", "bitrate_kbps", "description", "resolution_source"):
+            for key in (
+                "width", "height", "thumbnail", "bitrate_kbps", "description",
+                "channel", "uploader_id", "categories", "tags", "channel_is_verified",
+                "resolution_source",
+            ):
                 if key in evidence:
                     restored[key] = evidence.get(key)
             restored["ok"] = True
@@ -2854,6 +3400,19 @@ def probe_video_resolution(
         return base
     width, height, thumbnail, bitrate_kbps = _parse_resolution_from_info(info)
     description = _snippet(info.get("description"), 1200) or None
+    channel = _snippet(info.get("channel") or info.get("uploader"), 200) or None
+    uploader_id = _snippet(info.get("uploader_id") or info.get("channel_id"), 120) or None
+    raw_categories = info.get("categories") or []
+    raw_tags = info.get("tags") or []
+    categories = [
+        str(item)[:60] for item in raw_categories[:12]
+        if isinstance(item, str) and item.strip()
+    ] if isinstance(raw_categories, (list, tuple)) else []
+    tags = [
+        str(item)[:60] for item in raw_tags[:25]
+        if isinstance(item, str) and item.strip()
+    ] if isinstance(raw_tags, (list, tuple)) else []
+    channel_is_verified = bool(info.get("channel_is_verified"))
     result = dict(base)
     result.update({
         "ok": True,
@@ -2862,6 +3421,11 @@ def probe_video_resolution(
         "thumbnail": thumbnail,
         "bitrate_kbps": bitrate_kbps,
         "description": description,
+        "channel": channel,
+        "uploader_id": uploader_id,
+        "categories": categories,
+        "tags": tags,
+        "channel_is_verified": channel_is_verified,
         "resolution_source": "yt-dlp metadata probe",
     })
     evidence = {
@@ -2871,6 +3435,11 @@ def probe_video_resolution(
         "thumbnail": thumbnail,
         "bitrate_kbps": bitrate_kbps,
         "description": description,
+        "channel": channel,
+        "uploader_id": uploader_id,
+        "categories": categories,
+        "tags": tags,
+        "channel_is_verified": channel_is_verified,
         "resolution_source": "yt-dlp metadata probe",
         "fetched_at": _utc_now(),
     }
@@ -3148,10 +3717,15 @@ def fetch_video_evidence(
                 "fetched_at": _utc_now(),
                 "title": _snippet(info.get("title"), 300),
                 "channel": _snippet(info.get("channel") or info.get("uploader"), 200),
+                "uploader_id": _snippet(info.get("uploader_id") or info.get("channel_id"), 120),
                 "channel_is_verified": bool(info.get("channel_is_verified")),
                 "duration": _to_float(info.get("duration")),
                 "upload_date": str(info.get("upload_date") or ""),
                 "description": _snippet(info.get("description"), 4000),
+                "categories": [
+                    str(cat)[:60] for cat in (info.get("categories") or [])[:12]
+                    if isinstance(cat, str) and cat.strip()
+                ],
                 "tags": [str(tag)[:60] for tag in (info.get("tags") or [])[:25] if isinstance(tag, str)],
                 "chapters": chapters,
                 "transcript": transcript,
@@ -3188,12 +3762,79 @@ def _compile_terms(terms: Any) -> list[list[str]]:
     return compiled
 
 
-def match_evidence(evidence: dict, query_terms: Any, *, max_matches: int = 5) -> dict:
-    """Find chapter titles and subtitle cues that mention any query term."""
+_GENERIC_MATCH_FILLER = {
+    "archive", "archival", "archives", "footage", "video", "videos", "clip", "clips",
+    "film", "films", "movie", "full", "highlights", "broll",
+}
+
+
+def _scan_deep_commentary(evidence: dict, max_cues: int = 200) -> list[dict]:
+    """Bounded scan of chapter titles/subtitle cues for first-person/opinion wording."""
+    strong_hit: Optional[tuple[str, str]] = None
+    opinion_hits: list[tuple[str, str]] = []
+    for chapter in (evidence.get("chapters") or [])[:30]:
+        text = _snippet(chapter.get("title"), 200)
+        if not text or is_generic_chapter_title(text):
+            continue
+        match = _DEEP_STRONG_COMMENTARY_RE.search(text)
+        if match:
+            strong_hit = (match.group(0), "chapter")
+            break
+        if _DEEP_OPINION_RE.search(text):
+            opinion_hits.append((_DEEP_OPINION_RE.search(text).group(0), "chapter"))
+    if strong_hit is None:
+        transcript = evidence.get("transcript") or {}
+        for cue in (transcript.get("cues") or [])[:max_cues]:
+            text = _snippet(cue.get("text"), 320)
+            if not text:
+                continue
+            match = _DEEP_STRONG_COMMENTARY_RE.search(text)
+            if match:
+                strong_hit = (match.group(0), "transcript")
+                break
+            opinion_match = _DEEP_OPINION_RE.search(text)
+            if opinion_match and len(opinion_hits) < 2:
+                opinion_hits.append((opinion_match.group(0), "transcript"))
+    flags: list[dict] = []
+    if strong_hit:
+        flags.append({
+            "code": "deep_commentary",
+            "label": "first-person commentary wording in chapters/subtitles, not raw footage",
+            "matched": strong_hit[0],
+            "where": strong_hit[1],
+        })
+    elif len(opinion_hits) >= 2:
+        flags.append({
+            "code": "deep_commentary",
+            "label": "repeated first-person/opinion wording in chapters/subtitles, not raw footage",
+            "matched": opinion_hits[0][0],
+            "where": opinion_hits[0][1],
+        })
+    return flags
+
+
+def match_evidence(
+    evidence: dict,
+    query_terms: Any,
+    *,
+    max_matches: int = 5,
+    subject_terms: Any = None,
+) -> dict:
+    """Find chapter titles and subtitle cues that mention any query term.
+
+    Generic chapter labels (Introduction, Intro, Welcome, Conclusion, Outro,
+    Recap...) are ignored, as are matches that only hit filler words such as
+    "archive" or "footage". ``subject_terms`` is accepted for callers that
+    pass subject evidence; chapters still need a substantive query-term hit.
+    """
     terms = _compile_terms(query_terms)
     result = {"matches": [], "matched_terms": [], "chapter_hits": 0, "transcript_hits": 0}
     if not terms:
         return result
+    substantive_terms = [
+        term for term in terms
+        if not (set(term) <= (GENERIC_CHAPTER_WORDS | _GENERIC_MATCH_FILLER))
+    ]
     chapters = evidence.get("chapters") or []
     transcript = evidence.get("transcript") or {}
     cues = transcript.get("cues") or []
@@ -3202,8 +3843,10 @@ def match_evidence(evidence: dict, query_terms: Any, *, max_matches: int = 5) ->
 
     for chapter in chapters:
         text = str(chapter.get("title") or "")
+        if is_generic_chapter_title(text):
+            continue
         text_s = _sing_seq(text_tokens(text))
-        hits = [term for term in terms if _seq_in(term, text_s)]
+        hits = [term for term in substantive_terms if _seq_in(term, text_s)]
         if not hits:
             continue
         result["chapter_hits"] += 1
@@ -3215,7 +3858,7 @@ def match_evidence(evidence: dict, query_terms: Any, *, max_matches: int = 5) ->
             "end": _to_float(chapter.get("end")),
             "text": _snippet(text, 160),
             "terms": [" ".join(hit) for hit in hits],
-            "score": round(min(1.0, 0.9 + 0.05 * len(hits)), 2),
+            "score": round(min(0.9, 0.7 + 0.05 * len(hits)), 2),
         })
 
     segments: list[dict] = []
@@ -3314,12 +3957,13 @@ def lookup_video_moments(
             "subject_matches": [],
             "year_confirmed": False,
             "upload_date": None,
+            "low_value_flags": [],
         }
     chapters = evidence.get("chapters") or []
     transcript = evidence.get("transcript") or None
     cues = (transcript or {}).get("cues") or []
     available = bool(chapters or cues)
-    query_result = match_evidence(evidence, query_terms, max_matches=max_matches)
+    query_result = match_evidence(evidence, query_terms, max_matches=max_matches, subject_terms=subject_terms)
     subject_result = match_evidence(evidence, subject_terms, max_matches=2) if subject_terms else {"matches": []}
     wanted_years = [int(year) for year in (years or []) if str(year).isdigit()]
     year_confirmed = bool(wanted_years) and all(year in _years_in_evidence(evidence) for year in wanted_years)
@@ -3346,6 +3990,7 @@ def lookup_video_moments(
         "subject_matches": subject_result.get("matches") or [],
         "year_confirmed": year_confirmed,
         "upload_date": evidence.get("upload_date"),
+        "low_value_flags": _scan_deep_commentary(evidence),
     }
 
 
@@ -3416,28 +4061,28 @@ def apply_lookup(result: dict, intent: Intent, lookup: dict) -> dict:
     transcript_matches = [match for match in matches if match.get("source") == "transcript"]
     if chapter_matches:
         match = chapter_matches[0]
-        delta += 0.55
+        delta += 0.3
         signals.append({
             "code": "deep_chapter_match",
             "label": f"chapter match at {format_timestamp(match.get('start'))}: \"{_snippet(match.get('text'), 80)}\"",
-            "weight": 0.55,
+            "weight": 0.3,
         })
     if transcript_matches:
         match = transcript_matches[0]
-        delta += 0.35
+        delta += 0.45
         signals.append({
             "code": "deep_transcript_match",
             "label": f"transcript match at {format_timestamp(match.get('start'))}: \"{_snippet(match.get('text'), 80)}\"",
-            "weight": 0.35,
+            "weight": 0.45,
         })
     if lookup.get("subject_mentioned"):
-        delta += 0.25
+        delta += 0.4
         subject_match = (lookup.get("subject_matches") or [{}])[0]
         where = "chapter" if subject_match.get("source") == "chapter" else "transcript"
         signals.append({
             "code": "deep_subject_mention",
             "label": f"subject mentioned in {where} at {format_timestamp(subject_match.get('start'))}",
-            "weight": 0.25,
+            "weight": 0.4,
         })
     if lookup.get("year_confirmed") and (intent.years or intent.seasons):
         delta += 0.25
@@ -3454,6 +4099,19 @@ def apply_lookup(result: dict, intent: Intent, lookup: dict) -> dict:
             "code": "deep_no_match",
             "label": f"chapters/subtitles exist but never mention '{intent.angle}' terms (soft note, not a penalty)",
             "weight": 0.0,
+        })
+    low_value_flags = lookup.get("low_value_flags") or []
+    trusted_codes = {"news_agency_channel", "archive_institution_channel", "official_channel"}
+    trusted_source = any(signal.get("code") in trusted_codes for signal in signals)
+    if low_value_flags and _intent_commentary_sensitive(intent) and not trusted_source:
+        flag = low_value_flags[0] if isinstance(low_value_flags[0], dict) else {}
+        matched = _snippet(flag.get("matched"), 40)
+        label = str(flag.get("label") or "first-person/opinion commentary wording in chapters/subtitles")
+        delta -= 0.8
+        signals.append({
+            "code": "deep_commentary",
+            "label": f"{label}" + (f" — '{matched}'" if matched else ""),
+            "weight": -0.8,
         })
     new_score = round(updated["score"] + delta, 3)
     updated["score"] = new_score
@@ -3492,4 +4150,5 @@ def summarize_lookup(lookup: dict) -> dict:
         "matches": list(lookup.get("matches") or []),
         "subject_mentioned": bool(lookup.get("subject_mentioned")),
         "year_confirmed": bool(lookup.get("year_confirmed")),
+        "low_value_flags": list(lookup.get("low_value_flags") or []),
     }

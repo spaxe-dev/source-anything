@@ -1163,9 +1163,12 @@ def _apply_verification(entry: dict, result: dict, intent: Optional[verify.Inten
     item["score"] = result["score"]
     item["confidence"] = result["confidence"]
     item["signals"] = result["signals"]
-    item["quality"] = verify.quality_info(item, intent)
+    quality = verify.quality_info(item, intent)
+    item["quality"] = quality
+    item["content_type"] = quality.get("content_type")
+    item["authentic_source"] = bool(quality.get("authentic_source"))
+    item["needs_visual_review"] = True
     item["auto_download"] = _auto_download_gate(item)
-
     return item
 
 
@@ -1175,11 +1178,16 @@ def _auto_download_gate(
     min_confidence: float = verify.DEFAULT_MIN_CONFIDENCE,
     min_height: int = verify.DEFAULT_MIN_HEIGHT,
     max_duration: int = 0,
+    download_commentary: bool = False,
+    intent: Optional[verify.Intent] = None,
 ) -> dict:
     """Decide whether a candidate may be auto-selected by find --download.
 
     Gates only auto-download in ``find``; candidates stay listed and explicit
-    ``sa.py download URL`` remains allowed.
+    ``sa.py download URL`` remains allowed. For event/news queries a known
+    news agency, archive/institution or verified official channel is required
+    unless ``download_commentary`` (``--download-commentary``) overrides the
+    commentary/OSINT preference.
     """
     reasons: list[str] = []
     notes: list[str] = []
@@ -1192,7 +1200,7 @@ def _auto_download_gate(
             reasons.append(f"confidence unavailable below --min-confidence {float(min_confidence):.2f}")
     quality = candidate.get("quality")
     if not isinstance(quality, dict):
-        quality = verify.quality_info(candidate)
+        quality = verify.quality_info(candidate, intent)
     resolution = quality.get("resolution") or {}
     height = resolution.get("height")
     if min_height and int(min_height) > 0:
@@ -1205,8 +1213,29 @@ def _auto_download_gate(
                 reasons.append(f"resolution {label} below --min-height {int(min_height)}p")
         else:
             notes.append("resolution unknown; --min-height could not be verified")
+    if intent is not None:
+        require_authentic = bool(intent.kind == "event" or intent.domain == "news")
+    else:
+        require_authentic = bool(quality.get("authentic_required"))
+    content_type = quality.get("content_type")
+    authentic_source = bool(quality.get("authentic_source"))
+    if require_authentic and not download_commentary and not authentic_source:
+        if content_type == "commentary_analysis":
+            reasons.append(
+                "commentary/OSINT/analysis source is not a known news agency, archive or official "
+                "channel; event/news auto-download skipped "
+                "(pass --download-commentary to allow commentary sources, or download the URL explicitly)"
+            )
+        else:
+            reasons.append(
+                f"not a known news agency, archive or verified official channel (content type: {content_type or 'other'}); "
+                "event/news auto-download requires an authentic source "
+                "(pass --download-commentary to allow commentary/non-agency sources, or download the URL explicitly)"
+            )
     flags = quality.get("flags") or []
     blocking = [flag for flag in flags if flag in verify.BLOCKING_QUALITY_FLAGS]
+    if download_commentary:
+        blocking = [flag for flag in blocking if flag not in verify.COMMENTARY_QUALITY_FLAGS]
     if blocking:
         details: list[str] = []
         for item in quality.get("flag_details") or []:
@@ -1229,6 +1258,12 @@ def _auto_download_gate(
         "notes": notes,
         "min_confidence": float(min_confidence),
         "min_height": int(min_height),
+        "download_commentary": bool(download_commentary),
+        "authentic_required": bool(require_authentic),
+        "authentic_source": authentic_source,
+        "content_type": content_type,
+        "thumbnail": candidate.get("thumbnail") or quality.get("thumbnail"),
+        "needs_visual_review": True,
     }
 
 
@@ -1244,10 +1279,12 @@ def _probe_finalist_resolutions(
 ) -> dict:
     """Bounded metadata-only resolution probe for finalist candidates.
 
-    Flat YouTube search entries carry no width/height. For finalists that lack
-    resolution metadata, run one yt-dlp --skip-download --dump-json probe
-    (cached per video id), attach width/height/bitrate/description/thumbnail,
-    then re-verify so resolution and quality signals/ranking reflect metadata.
+    Flat YouTube search entries carry no width/height or rich metadata. For
+    finalists that lack resolution metadata, run one yt-dlp --skip-download
+    --dump-json probe (cached per video id), attach width/height/bitrate/
+    description/thumbnail plus channel/uploader_id/categories/tags/
+    channel_is_verified, then re-verify so resolution, quality signals,
+    content-type classification and ranking reflect metadata.
     """
     stats = {"probed": 0, "resolved": 0, "failed": 0, "cached": 0}
     jobs: list[tuple[dict, dict, verify.Intent]] = []
@@ -1313,11 +1350,35 @@ def _probe_finalist_resolutions(
         description = probe.get("description")
         if isinstance(description, str) and description.strip() and not candidate.get("description"):
             candidate["description"] = description.strip()[:1200]
+        probe_channel = probe.get("channel")
+        if isinstance(probe_channel, str) and probe_channel.strip():
+            candidate["channel"] = probe_channel.strip()[:200]
+        uploader_id = probe.get("uploader_id")
+        if isinstance(uploader_id, str) and uploader_id.strip():
+            candidate["uploader_id"] = uploader_id.strip()[:120]
+        categories = probe.get("categories")
+        if isinstance(categories, (list, tuple)):
+            cleaned_categories = [str(item)[:60] for item in categories if isinstance(item, str) and item.strip()]
+            if cleaned_categories:
+                candidate["categories"] = cleaned_categories[:12]
+        tags = probe.get("tags")
+        if isinstance(tags, (list, tuple)):
+            cleaned_tags = [str(item)[:60] for item in tags if isinstance(item, str) and item.strip()]
+            if cleaned_tags:
+                candidate["tags"] = cleaned_tags[:25]
+        if "channel_is_verified" in probe:
+            candidate["channel_is_verified"] = bool(probe.get("channel_is_verified"))
+            if probe.get("channel_is_verified"):
+                candidate["verified"] = True
         result = verify.verify_candidate(candidate, intent)
         candidate["score"] = result["score"]
         candidate["confidence"] = result["confidence"]
         candidate["signals"] = result["signals"]
-        candidate["quality"] = verify.quality_info(candidate, intent)
+        quality = verify.quality_info(candidate, intent)
+        candidate["quality"] = quality
+        candidate["content_type"] = quality.get("content_type")
+        candidate["authentic_source"] = bool(quality.get("authentic_source"))
+        candidate["needs_visual_review"] = True
 
     for angle_obj in angle_payloads:
         angle_obj["candidates"] = sorted(
@@ -1475,6 +1536,11 @@ def _deep_enrich(
         candidate["score"] = updated["score"]
         candidate["signals"] = updated["signals"]
         candidate["deep"] = verify.summarize_lookup(lookup)
+        quality = verify.quality_info(candidate, intent)
+        candidate["quality"] = quality
+        candidate["content_type"] = quality.get("content_type")
+        candidate["authentic_source"] = bool(quality.get("authentic_source"))
+        candidate["needs_visual_review"] = True
         touched.add(id(angle_obj))
     for angle_obj in angle_payloads:
         if id(angle_obj) in touched:
@@ -4131,6 +4197,7 @@ def run_find(
     research_limit: int = 12,
     download_research_n: int = 0,
     project_name: Optional[str] = None,
+    download_commentary: bool = False,
 ) -> dict:
     subject, auto_shots = split_best_shots_subject(subject_arg)
     if auto_shots and not pack and not angles_arg and not shots:
@@ -4302,6 +4369,7 @@ def run_find(
                 min_confidence=min_confidence,
                 min_height=min_height,
                 max_duration=max_duration,
+                download_commentary=bool(download_commentary),
             )
             candidate["auto_download"] = {
                 "eligible": gate["allowed"],
@@ -4309,6 +4377,12 @@ def run_find(
                 "notes": gate["notes"],
                 "min_confidence": min_confidence,
                 "min_height": min_height,
+                "download_commentary": bool(download_commentary),
+                "authentic_required": gate.get("authentic_required", False),
+                "authentic_source": gate.get("authentic_source", False),
+                "content_type": gate.get("content_type"),
+                "thumbnail": gate.get("thumbnail"),
+                "needs_visual_review": True,
             }
 
     base_intent = intents[angles_effective[0]].summary() if angles_effective else None
@@ -4332,6 +4406,7 @@ def run_find(
             "resolution_probes": probe_stats.get("probed", 0),
             "resolution_resolved": probe_stats.get("resolved", 0),
             "resolution_probe_failures": probe_stats.get("failed", 0),
+            "download_commentary": bool(download_commentary),
             "intent": base_intent,
         },
     }
@@ -4405,6 +4480,7 @@ def run_find(
                         min_confidence=min_confidence,
                         min_height=min_height,
                         max_duration=max_duration,
+                        download_commentary=bool(download_commentary),
                     )
                     if not gate["allowed"]:
                         skipped_gate += 1
@@ -4420,6 +4496,10 @@ def run_find(
                                 "confidence": candidate.get("confidence"),
                                 "height": resolution.get("height"),
                                 "flags": list(quality.get("flags") or []),
+                                "content_type": gate.get("content_type"),
+                                "authentic_source": gate.get("authentic_source"),
+                                "thumbnail": gate.get("thumbnail"),
+                                "needs_visual_review": True,
                                 "reasons": gate_reasons,
                             }
                         )
@@ -4461,7 +4541,24 @@ def run_find(
                             angle=angle_obj["name"],
                         )
                         record["entry"]["angle"] = angle_obj["name"]
-                        persist_entry(record["entry"])
+                        quality = candidate.get("quality") or {}
+                        thumbnail = candidate.get("thumbnail") or quality.get("thumbnail")
+                        entry = record["entry"]
+                        entry["content_type"] = candidate.get("content_type") or quality.get("content_type")
+                        entry["authentic_source"] = bool(
+                            candidate.get("authentic_source")
+                            if candidate.get("authentic_source") is not None
+                            else quality.get("authentic_source")
+                        )
+                        entry["needs_visual_review"] = True
+                        if thumbnail:
+                            entry["thumbnail"] = thumbnail
+                        record["needs_visual_review"] = True
+                        if thumbnail:
+                            record["thumbnail"] = thumbnail
+                        record["content_type"] = entry.get("content_type")
+                        record["authentic_source"] = entry.get("authentic_source")
+                        persist_entry(entry)
                         download_log.append({"angle": angle_obj["name"], **record})
                         obtained += 1
                     except Exception as exc:  # noqa: BLE001
@@ -5380,6 +5477,7 @@ def cmd_find(args: argparse.Namespace) -> int:
             research_limit=getattr(args, "research_limit", 12),
             download_research_n=getattr(args, "download_research", 0),
             project_name=getattr(args, "project_name", None),
+            download_commentary=bool(getattr(args, "download_commentary", False)),
         )
     except ValueError as exc:
         eprint(f"[sa] {_summarize_exception(exc, 400)}")
@@ -5604,6 +5702,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_find.add_argument("--transcode", choices=("h264",), default=None, help="transcode downloads that are not H.264/AAC MP4 with ffmpeg (off by default; needs ffmpeg and ffprobe)")
     p_find.add_argument("--no-install", action="store_true", help="do not auto-install yt-dlp if missing")
     p_find.add_argument("--deep", action="store_true", help="deep-verify finalists: inspect chapters and captions with yt-dlp (metadata only) for matching moments; slower")
+    p_find.add_argument("--download-commentary", action="store_true", help="with --download, allow commentary/OSINT/analysis sources for event/news queries when no verified agency/archive/official source is selected (explicit sa.py download URL is always allowed)")
     p_find.add_argument("--words", metavar="TEXT", help="extra intent words for verification, e.g. \"not soccer, women, 2024\"; used for scoring, not for the search query")
     p_find.add_argument("--research", action="store_true", help="also resolve the entity and probe official sites (newsroom, press kit, media, feeds, embedded media) in parallel")
     p_find.add_argument("--research-limit", type=int, default=12, metavar="N", help="max research candidates returned with --research, 1-50 (default: 12)")
