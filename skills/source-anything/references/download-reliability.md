@@ -12,6 +12,7 @@ How `sa.py download` and `sa.py find --download` fetch files without leaving bro
 | `--max-mb N` | `0` (off) | `0` (off) | Reject files larger than N MB on every path (direct and yt-dlp); remove output and partials. Same default on both commands; `0` = unlimited. |
 | `--max-duration SECONDS` | `0` (off) | `1800` | Reject videos longer than this; remove output and partials. `0` disables the limit. The defaults differ on purpose (see below). |
 | `--section START-END` | off | off | Fetch only a time range. Native partial engines cover progressive MP4/MOV, HLS VOD and static DASH SegmentTemplate; other formats use yt-dlp + ffmpeg. `--max-duration` checks the clip length. |
+| `--source-page URL` | off | — | Provenance page URL for an explicit direct asset: records `origin_page`/`page_title`, fetches page title/licence evidence (Commons File pages use the MediaWiki extmetadata API; other pages use bounded static HTML extraction), and merges page-level signals as secondary evidence without overwriting platform/media primary signals. Exclusive to explicit downloads; it never refuses a download over its licence signal. |
 | `--transcode h264` | off | off | Re-encode a downloaded video to H.264/AAC MP4 when it is not already editor-ready; needs ffmpeg and ffprobe. |
 | `--embedded` | off | — | Parse page HTML for embedded/direct media instead of letting yt-dlp handle the page first. |
 | `--limit N` | `1` | — | With `--embedded`, download up to N candidates. |
@@ -63,7 +64,8 @@ When `ffprobe` is available, every downloaded audio/video file is probed after i
 | `resumed_from_bytes` | Direct downloads only: byte offset resumed from an existing `.part`. |
 | `transcode` / `transcode_source` / `transcode_failed` | Set when `--transcode h264` was requested; see section 4. |
 | `angle` / `shot` | Optional labels (`find` sets `angle`; `download --angle/--shot` sets both) kept on every entry shape (null when unset). |
-| `origin_page` / `page_title` | Origin page context for direct/CDN/research media; human-readable title and origin host are used for `title`/`publisher` when the media URL itself only has a filename or CDN host. |
+| `origin_page` / `page_title` | Origin page context for direct/CDN/research media, `--source-page`, and Wikimedia Commons extmetadata (derived `File:` page URL and page title); human-readable title and origin host are used for `title`/`publisher` when the media URL itself only has a filename or CDN host. |
+| `source_page_error` | Present when `--source-page` or automatic Commons page-metadata fetch failed; the explicit download is kept and its primary signal recorded. |
 
 `duration` is also read from `ffprobe` (falling back to yt-dlp metadata for yt-dlp downloads). Images (`.jpg`, `.png`, `.webp`, `.gif`, `.tif`, `.svg`, etc.) are not treated as video and get no codec fields.
 
@@ -125,9 +127,15 @@ Before each request, `sa.py` looks for a non-empty `.part` matching that determi
 - **HTTP 416 Range Not Satisfiable:** if `Content-Range: bytes */TOTAL` matches the `.part` size exactly, the partial is already complete: its first bytes are validated, the size cap is checked, and it is moved into place without refetching the body. Any other 416 (stale, larger, smaller or unknown total) discards the partial and restarts once without a Range header.
 - A corrupt or zero-byte `.part` is discarded and the download restarts fresh. A `.part` left by a killed process or earlier interrupted run is picked up the same way.
 
+### Direct upload provenance and `--source-page`
+
+Direct `upload.wikimedia.org` downloads derive their Commons `File:` page URL from the upload path (`/wikipedia/commons/a/ab/Name.webm` or `/wikipedia/commons/thumb/...`, with percent-encoding decoded), fetch `action=query&titles=File:...&prop=imageinfo&iiprop=extmetadata` from the public MediaWiki API (policy-compliant User-Agent, bounded timeout/retries/size; no keys/cookies), and record `publisher: "Wikimedia Commons"`, creator from `Artist`/`Credit` (HTML stripped), `origin_page`, `page_title`, `license_url` when present, and page-level/underlying-work rights evidence (`license_source: wikimedia:extmetadata`, parsing `LicenseShortName`, `UsageTerms`, `Copyrighted`, `Artist`, `Credit`, `LicenseUrl`). If the asset already has a media/platform primary signal, the Commons page signal is kept secondary; if not, the page-level signal is the best available primary — always with page-level scope and a not-clearance caution. API failure records `source_page_error` and never discards the downloaded file.
+
+For any other direct asset (or a page supported by yt-dlp/partial downloads), pass `sa.py download URL --source-page PAGE_URL`. The flag validates an http(s) URL, fetches the page title and page-level licence evidence once, threads `origin_page`/`page_title` through direct, native-partial, yt-dlp and embedded paths, and merges page-level signals as secondary to any existing platform/media primary. Explicit downloads remain allowed for every licence signal; the page evidence is recorded for the user to verify.
+
 ### Policy-compliant User-Agent and Wikimedia reliability
 
-Direct media requests use a descriptive, policy-compliant User-Agent, never a spoofed browser string: `source-anything/<version> (media sourcing CLI; +https://github.com/spaxe-dev/source-anything)`. Set `SOURCE_ANYTHING_CONTACT="you@example.org"` to include a contact (recommended for Wikimedia or heavier archive use), or override completely with `SOURCE_ANYTHING_WEB_UA` (media requests) / `SOURCE_ANYTHING_UA` (generic requests). The agent still stops at real rate limits: no identity rotation, cookie tricks, stealth or browser impersonation.
+Direct media requests and Wikimedia Commons metadata API calls use a descriptive, policy-compliant User-Agent, never a spoofed browser string: `source-anything/<version> (media sourcing CLI; +https://github.com/spaxe-dev/source-anything)`. Set `SOURCE_ANYTHING_CONTACT="you@example.org"` to include a contact (recommended for Wikimedia or heavier archive use), or override completely with `SOURCE_ANYTHING_WEB_UA` (media requests) / `SOURCE_ANYTHING_UA` (generic requests). Wikimedia metadata requests are bounded (short timeout, at most 2 retries, response size cap) and use no keys or cookies. The agent still stops at real rate limits: no identity rotation, cookie tricks, stealth or browser impersonation.
 
 ### Bounded retries with backoff and Retry-After
 
