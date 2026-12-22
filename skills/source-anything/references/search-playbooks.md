@@ -16,7 +16,7 @@ How to find, inspect and download the exact asset without wasting tokens, time o
 | `SOURCE_ANYTHING_UA` | Override the descriptive User-Agent for API/page requests. |
 | `SOURCE_ANYTHING_WEB_UA` | Override the User-Agent for direct media downloads (no browser spoofing by default). |
 | `SOURCE_ANYTHING_CONTACT` | Contact (email/URL) appended to the default User-Agent; recommended for Wikimedia/heavy API use. |
-| `PEXELS_API_KEY`, `PIXABAY_API_KEY`, `UNSPLASH_ACCESS_KEY` | Optional stock-lane keys; keyless mode works without them. |
+| `PEXELS_API_KEY`, `PIXABAY_API_KEY`, `UNSPLASH_ACCESS_KEY` / `UNSPLASH_API_KEY` | Optional stock-lane keys, read from the environment or a project `.env` in the current directory (existing environment values win; only these stock key names are loaded; values are never printed; `.env` is git-ignored). Keyless mode works without them; check status with `sa.py doctor --check-stock`. |
 
 ### `sa.py find SUBJECT`
 
@@ -36,13 +36,18 @@ python3 skills/source-anything/scripts/sa.py find "India vs Australia 2023 World
 # Generic shot angles, NASA and Internet Archive only, machine-readable
 python3 skills/source-anything/scripts/sa.py find "Artemis" --shots --sources nasa,archive --kind all --json
 
+# Generic b-roll pack: city street, rain, neon, night, crowd, hands, aerial, traffic, slow motion, coffee
+python3 skills/source-anything/scripts/sa.py find "rainy city street at night b-roll" --pack broll --angles "rain,neon" --deep --download 1
+
 # Optional stock lane (official APIs; keyless runs still print a ready stock-search prompt)
 PEXELS_API_KEY=... python3 skills/source-anything/scripts/sa.py find "rainy city street" --sources stock --kind video
+# ...or put PEXELS_API_KEY / PIXABAY_API_KEY / UNSPLASH_ACCESS_KEY in a project .env, then check status:
+python3 skills/source-anything/scripts/sa.py doctor --check-stock
 ```
 
 | Flag | Default | Notes |
 |---|---|---|
-| `--pack NAME` | — | Built-in pack: `generic`, `motorsport`, `cricket`, `football`, `american-football`, `rugby`, `basketball`. |
+| `--pack NAME` | — | Built-in pack: `generic`, `broll`, `motorsport`, `cricket`, `football`, `american-football`, `rugby`, `basketball`. `broll` is the generic B-roll pack (soft angle hints, shots duration target, generic `0.42` auto-download floor). |
 | `--angles "a,b,c"` | — | Custom shot angles/types, overriding the pack, e.g. `"onboard,overtakes,podium,helmet,interview"`. |
 | `--shots` | — | Use the `generic` pack when neither `--pack` nor `--angles` is given. Without any of the three, `find` does a plain subject search — except that a subject ending in `best`/`top` + `shots`/`moments`/`clips`/`highlights` is trimmed and treated as the chosen pack (or `--shots`). |
 | `--kind video\|image\|all` | `all` | Media kind for open sources. |
@@ -55,7 +60,7 @@ PEXELS_API_KEY=... python3 skills/source-anything/scripts/sa.py find "rainy city
 | `--out DIR` | `footage/<subject-slug>` when downloading | Output folder. |
 | `--max-height N` | `1080` | Maximum video height for yt-dlp downloads. |
 | `--max-mb N` | `0` (unlimited) | Maximum file size in MB for downloads, direct and yt-dlp; `0` is unlimited. |
-| `--min-confidence X` | `0.60` | Auto-download confidence floor (0–1): lower-confidence finalists stay listed with skip reasons but are not auto-fetched; `0` disables. |
+| `--min-confidence X` | `auto` (`0.60` entity/news/sport, `0.42` generic/b-roll) | Auto-download confidence floor (0–1): lower-confidence finalists stay listed with skip reasons but are not auto-fetched. When omitted, generic/b-roll requests use `0.42` and entity/news/sport requests use `0.60`; an explicit value overrides, `0` disables. Low-value flags (blurred/static/end-card/commentary/explainer/etc.) and misleading resolution claims still block auto-download. |
 | `--min-height P` | `1080` | Auto-download source-height floor: finalists with a probed height below this stay listed but are skipped; unknown height passes with a note; `0` disables. |
 | `--no-install` | off | Do not auto-install yt-dlp. |
 | `--json` | off | Machine-readable output. |
@@ -65,6 +70,7 @@ Packs and their shot angles:
 | Pack | Angles |
 |---|---|
 | `generic` | highlights, best moments, skills, celebration, interview, behind the scenes, slow motion, iconic moments |
+| `broll` | city street, rain, neon, night, crowd, hands, aerial, traffic, slow motion, coffee |
 | `motorsport` | onboard, overtakes, pole lap, podium celebration, helmet, race start, interview, title win |
 | `cricket` | batting, bowling, wicket, six, century celebration, crowd, interview, training |
 | `football` | goals, skills, celebration, crowd, interview, training, press conference |
@@ -108,6 +114,7 @@ python3 skills/source-anything/scripts/sa.py inspect "https://example.com/press-
 # Show Python version, yt-dlp path/version, ffmpeg/ffprobe availability, cache dir
 python3 skills/source-anything/scripts/sa.py doctor
 python3 skills/source-anything/scripts/sa.py doctor --install --json   # install yt-dlp into the cache if missing
+python3 skills/source-anything/scripts/sa.py doctor --check-stock     # configured/missing stock keys (env or project .env) + keyless prompt
 ```
 
 ## 2. Query grammar
@@ -311,7 +318,7 @@ Notes:
 - Wikimedia search occasionally returns `cirrussearch-too-busy-error`; the script retries up to five attempts (Retry-After-aware 2s/4s/8s/16s backoff with jitter, cap 30s), then tries bounded MediaSearch REST + File-title lookup / category-members / Wikipedia-Wikidata fallbacks and reports fallback use or the combined failure under `errors`. Recent identical successful queries are cached in-process for 300s. Retry later or use explicit `File:` titles/category queries if a lane is still busy.
 - Internet Archive plain queries target the title only, because its full-text and subject indexes are much noisier. If an item looks right but is missing, pass explicit Lucene syntax such as `title:(...)` or `description:(...)`. Video hits are enriched with a derivative URL and dimensions; items with no video derivative are not auto-downloaded.
 - NASA's search result does not include the final file. `sa.py find --download-open` resolves the asset manifest for you; by hand, fetch `curl -sS "https://images-api.nasa.gov/asset/<nasa_id>"` and pick the `~orig` / `~large` rendition.
-- Stock lane: Pexels/Pixabay/Unsplash official APIs run only when their optional keys are set; Mixkit and Coverr have no public search API and rely on the printed lane-3 prompt/site search. Never bypass auth, keys or rate limits. Each stock clip still needs its item-page URL, creator, licence name/URL and restrictions verified and recorded.
+- Stock lane: Pexels/Pixabay/Unsplash official APIs run only when their optional keys are set in the environment or a project `.env` (environment values win; only known stock key names are loaded; key values are never printed); `sa.py doctor --check-stock` reports configured/missing providers and prints the keyless prompt. Mixkit and Coverr have no public search API and rely on the printed lane-3 prompt/site search; no keyless stock API is invented. Never bypass auth, keys or rate limits. Each stock clip still needs its item-page URL, creator, licence name/URL and restrictions verified and recorded.
 - Set a contactable User-Agent if you call these APIs heavily: `export SOURCE_ANYTHING_CONTACT="you@example.com"` (or override with `SOURCE_ANYTHING_UA="your-project/1.0 (you@example.com)"`). Direct media downloads use a descriptive non-browser User-Agent and honour bounded `Retry-After` waits; see [download-reliability.md](download-reliability.md).
 
 ### Wikimedia Commons by hand

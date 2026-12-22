@@ -49,6 +49,7 @@ VERIFY_VERSION = 1
 DEEP_CACHE_VERSION = 1
 PROBE_CACHE_VERSION = 1
 DEFAULT_MIN_CONFIDENCE = 0.6
+GENERIC_MIN_CONFIDENCE = 0.42
 DEFAULT_MIN_HEIGHT = 1080
 CONFIDENCE_K = 0.6
 CONFIDENCE_CENTER = 0.8
@@ -258,6 +259,27 @@ class Intent:
 
     def summary(self) -> dict:
         return intent_summary(self)
+
+
+def min_confidence_for_intent(intent: Optional[Intent] = None, explicit: Optional[float] = None) -> float:
+    """Return the auto-download confidence floor for an intent.
+
+    Entity, sport and news/event requests keep the 0.60 default; generic and
+    b-roll requests use a lower 0.42 floor because generic footage titles rarely
+    repeat every visual cue. An explicit user ``--min-confidence`` value always
+    wins (``0`` disables the floor). Quality/low-value gates are separate and
+    still apply regardless of this floor.
+    """
+    if explicit is not None:
+        try:
+            value = float(explicit)
+        except (TypeError, ValueError):
+            value = None
+        if value is not None:
+            return round(max(0.0, min(1.0, value)), 3)
+    if intent is not None and getattr(intent, "kind", None) == "generic":
+        return GENERIC_MIN_CONFIDENCE
+    return DEFAULT_MIN_CONFIDENCE
 
 
 # --------------------------------------------------------------------------
@@ -786,6 +808,16 @@ _RAW_ANGLE_SYNONYMS: dict[str, list[str]] = {
     "dunks": ["dunk", "dunks", "slam", "poster", "jam", "throw down"],
     "three pointers": ["three pointer", "three-pointers", "3 pointer", "3pt", "three", "trey"],
     "crossover": ["crossover", "crossovers", "ankle breaker", "handle"],
+    # Generic b-roll angles: morphological/scene synonyms (token-level lemma
+    # matching below also covers rain/rainy/raining and neon-lit variants).
+    "rain": ["rain", "rainy", "raining", "rainfall", "rainstorm", "drizzle", "drizzly", "wet"],
+    "neon": ["neon", "neon-lit", "neon lit", "neon light", "neon lights", "neon sign", "neon signs", "neon glow"],
+    "city street": ["city street", "city streets", "street", "streets", "downtown", "urban street"],
+    "night": ["night", "nighttime", "night time", "after dark", "nightfall", "nightlife"],
+    "hands": ["hands", "hand", "fingers", "fingertips", "hands typing"],
+    "aerial": ["aerial", "drone", "drone shot", "drone footage", "bird's eye", "birds eye", "top down"],
+    "traffic": ["traffic", "cars", "vehicles", "commute", "rush hour", "road traffic"],
+    "coffee": ["coffee", "coffee cup", "cafe", "espresso"],
 }
 ANGLE_SYNONYMS: dict[str, list[list[str]]] = {}
 ANGLE_QUERY_TERMS: dict[str, list[str]] = {}
@@ -798,6 +830,52 @@ for _raw_angle, _raw_terms in _RAW_ANGLE_SYNONYMS.items():
             _seen.append(_seq)
     ANGLE_SYNONYMS[_norm] = _seen
     ANGLE_QUERY_TERMS[_norm] = [_raw_angle] + [t for t in _raw_terms if _phrase_key(t) != _norm]
+
+# Conservative lemma groups used only for angle matching (not for hard subject
+# tokens or --words constraints). Surface forms of one group canonicalise to
+# the same token so e.g. angle "rain" matches "Rainy"/"Raining", and "neon-lit"
+# matches "neon lights".
+_RAW_ANGLE_LEMMA_GROUPS: dict[str, list[str]] = {
+    "rain": ["rain", "rainy", "raining", "rains", "rainfall", "rainstorm", "rainstorms", "drizzle", "drizzly"],
+    "snow": ["snow", "snowy", "snowing", "snows", "snowfall", "snowstorm"],
+    "fog": ["fog", "foggy", "fogged", "mist", "misty", "haze", "hazy"],
+    "wind": ["wind", "windy", "winds", "breezy", "breeze"],
+    "cloud": ["cloud", "clouds", "cloudy", "overcast"],
+    "storm": ["storm", "storms", "stormy", "storming", "thunderstorm", "lightning"],
+    "sun": ["sun", "sunny", "sunshine", "sunlight"],
+    "glow": ["glow", "glowing", "glows", "glowed"],
+    "light": ["light", "lights", "lit", "lighting", "illuminated", "luminous"],
+    "neon": ["neon"],
+    "crowd": ["crowd", "crowds", "crowded", "crowding"],
+    "hand": ["hand", "hands", "fingers", "fingertips"],
+    "blur": ["blur", "blurry", "blurred", "blurring", "bokeh"],
+    "smoke": ["smoke", "smoky", "smokey", "smoking", "steam", "steamy"],
+    "fire": ["fire", "fires", "fiery", "flame", "flames", "burning", "burn"],
+    "city": ["city", "cities", "urban", "downtown", "cityscape", "metropolis"],
+    "street": ["street", "streets", "road", "roads", "roadway", "alley", "alleyway"],
+    "night": ["night", "nights", "nighttime", "nightfall", "midnight", "evening"],
+    "traffic": ["traffic", "cars", "vehicles", "commute"],
+    "slow": ["slow", "slower", "slowly"],
+    "motion": ["motion", "moving", "movement"],
+}
+ANGLE_TOKEN_LEMMAS: dict[str, str] = {}
+for _canonical, _forms in _RAW_ANGLE_LEMMA_GROUPS.items():
+    for _form in [_canonical] + list(_forms):
+        _tokens = tokenize(_form)
+        if len(_tokens) != 1:
+            continue
+        ANGLE_TOKEN_LEMMAS.setdefault(_singular(_tokens[0]), _singular(_canonical))
+
+
+def _angle_seq_in(needle: list[str], haystack_sing: list[str]) -> bool:
+    """Contiguous angle phrase match with conservative lemma canonicalisation."""
+    if not needle or not haystack_sing:
+        return False
+    if _seq_in(needle, haystack_sing):
+        return True
+    canon_needle = [ANGLE_TOKEN_LEMMAS.get(tok, tok) for tok in needle]
+    canon_hay = [ANGLE_TOKEN_LEMMAS.get(tok, tok) for tok in haystack_sing]
+    return _seq_in(canon_needle, canon_hay)
 
 _LONG_ANGLE_KEYS = {
     _phrase_key(k) for k in ("interview", "press conference", "behind the scenes", "mic'd up")
@@ -1193,8 +1271,11 @@ def _classify_subject_request(
     ]
     if not remaining:
         # Do not strip every term from a short request such as "protests".
-        kind = "event" if event_hit else "generic"
-        return kind, [], [], list(subject_tokens)
+        if event_hit:
+            return "event", [], [], list(subject_tokens)
+        # Pure presentation request such as "b-roll" or "stock footage": the
+        # format markers are soft, leaving angles to carry the selection.
+        return "generic", list(subject_tokens), [], []
 
     kind = "event" if event_hit else "generic"
     soft_tokens = [tok for tok in subject_tokens if tok in soft_set and tok not in remaining]
@@ -1266,6 +1347,11 @@ def parse_intent(
         has_pack=pack in PACK_SPORTS,
         years=list(temporal["years"]),
     )
+    # The b-roll pack marks a generic footage request even when the subject has
+    # no literal "b-roll" marker; event/news classification is kept when the
+    # subject itself is clearly an event.
+    if pack == "broll" and kind == "entity":
+        kind = "generic"
     # Rebuild hard tokens from the combined extraction so explicit --words
     # tokens remain required even when they look like event/date words.
     soft_set = set(soft_tokens) | set(date_tokens)
@@ -1307,7 +1393,7 @@ def parse_intent(
     else:
         angle_variants = []
         angle_query_terms = []
-    shots_flag = bool(shots or auto_shots)
+    shots_flag = bool(shots or auto_shots or pack == "broll")
     angle_token_set = set(tokenize(angle_clean or ""))
     combined_token_set = set(tokenize(combined_original))
     allow_shorts = bool(
@@ -1715,7 +1801,10 @@ LOW_VALUE_TITLE_FLAGS: dict[str, tuple[str, re.Pattern[str]]] = {
         ),
     ),
 }
-BLOCKING_QUALITY_FLAGS = frozenset(LOW_VALUE_TITLE_FLAGS) | {"channel_commentary", "channel_reaction", "channel_explainer", "channel_infographic"}
+BLOCKING_QUALITY_FLAGS = frozenset(LOW_VALUE_TITLE_FLAGS) | {
+    "channel_commentary", "channel_reaction", "channel_explainer", "channel_infographic",
+    "misleading_resolution",
+}
 _CHANNEL_FLAG_CODES = {
     "commentary": "channel_commentary",
     "reaction": "channel_reaction",
@@ -2384,21 +2473,41 @@ def _matchup_signals(intent: Intent, title_sing: list[str], channel_sing: list[s
         add("wrong_matchup", f"only one side of the matchup appears; missing '{' '.join(missing)}'", -2.8)
 
 
-def _evaluate_angle(intent: Intent, title_sing: list[str], desc_sing: list[str], add) -> None:
+def _evaluate_angle(
+    intent: Intent,
+    title_sing: list[str],
+    desc_sing: list[str],
+    add,
+    *,
+    subject_coverage: float = 1.0,
+) -> None:
     if not intent.angle_configured:
         return
     angle_label = intent.angle or "angle"
     for index, variant in enumerate(intent.angle_variants):
-        if _seq_in(variant, title_sing):
+        if _angle_seq_in(variant, title_sing):
             if index == 0:
                 add("angle_match", f"angle match: '{angle_label}'", 1.2)
             else:
                 add("angle_synonym", f"angle match: '{' '.join(variant)}' for '{angle_label}'", 0.9)
             return
     for variant in intent.angle_variants:
-        if desc_sing and _seq_in(variant, desc_sing):
+        if desc_sing and _angle_seq_in(variant, desc_sing):
             add("angle_in_description", f"angle terms for '{angle_label}' appear only in the description", 0.3)
             return
+    if getattr(intent, "kind", "entity") == "generic":
+        # Angle terms are soft visual hints for generic/b-roll requests when the
+        # subject is already fully covered; keep a small nudge instead of an
+        # entity-style contradiction penalty.
+        if subject_coverage >= 0.999:
+            add(
+                "angle_missing",
+                f"title has no '{angle_label}' terms (soft hint for generic/b-roll request)",
+                -0.3,
+            )
+        else:
+            add("angle_missing", f"title has no '{angle_label}' terms", -0.8)
+        return
     add("angle_missing", f"title has no '{angle_label}' terms", -1.8)
 
 
@@ -2536,7 +2645,10 @@ def verify_candidate(candidate: dict, intent: Intent) -> dict:
 
     # --- Angle ------------------------------------------------------------
     if subject_state["evidence"]:
-        _evaluate_angle(intent, title_sing, desc_sing, add)
+        _evaluate_angle(
+            intent, title_sing, desc_sing, add,
+            subject_coverage=float(subject_state.get("coverage") or 0.0),
+        )
 
     # --- Duration, shorts, compilations -----------------------------------
     _evaluate_duration(intent, candidate, title_raw, title_tokens, url, add)

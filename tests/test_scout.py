@@ -10,6 +10,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 import unittest
 import urllib.error
 import urllib.parse
@@ -1554,6 +1555,61 @@ class StockLaneTests(unittest.TestCase):
         self.assertEqual(photos[0]["author"], "Eve")
         _url, kwargs = getter.call_args
         self.assertEqual(kwargs["headers"]["Authorization"], "Client-ID secret-unsplash")
+
+    def test_dotenv_parser_and_project_env_loader(self) -> None:
+        parsed = scout.parse_dotenv(
+            "# comment\n"
+            "\n"
+            "PEXELS_API_KEY=plain-value\n"
+            "export PIXABAY_API_KEY='quoted # value'\n"
+            "UNSPLASH_ACCESS_KEY=\"double-quoted\" # trailing comment\n"
+            "UNSPLASH_API_KEY=inline-comment # comment\n"
+            "NOT_A_STOCK_KEY=ignored-value\n"
+            "bad key=value\n"
+            "NO_EQUALS\n"
+        )
+        self.assertEqual(parsed["PEXELS_API_KEY"], "plain-value")
+        self.assertEqual(parsed["PIXABAY_API_KEY"], "quoted # value")
+        self.assertEqual(parsed["UNSPLASH_ACCESS_KEY"], "double-quoted")
+        self.assertEqual(parsed["UNSPLASH_API_KEY"], "inline-comment")
+        self.assertEqual(parsed["NOT_A_STOCK_KEY"], "ignored-value")
+        self.assertNotIn("bad key", parsed)
+        self.assertNotIn("NO_EQUALS", parsed)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = Path(tmp) / ".env"
+            env_file.write_text(
+                "PEXELS_API_KEY=file-pexels\n"
+                "PIXABAY_API_KEY=file-pixabay\n"
+                "UNSPLASH_ACCESS_KEY=file-unsplash\n"
+                "SOME_OTHER_VAR=do-not-import\n",
+                encoding="utf-8",
+            )
+            environ = {"PEXELS_API_KEY": "env-pexels"}
+            info = scout.load_project_env(env_file, environ=environ)
+            self.assertTrue(info["exists"])
+            self.assertEqual(sorted(info["loaded"]), ["PIXABAY_API_KEY", "UNSPLASH_ACCESS_KEY"])
+            self.assertEqual(environ["PEXELS_API_KEY"], "env-pexels")
+            self.assertEqual(environ["PIXABAY_API_KEY"], "file-pixabay")
+            self.assertEqual(environ["UNSPLASH_ACCESS_KEY"], "file-unsplash")
+            self.assertNotIn("SOME_OTHER_VAR", environ)
+            # metadata never contains key values
+            self.assertNotIn("file-pexels", json.dumps(info))
+            self.assertNotIn("file-pixabay", json.dumps(info))
+
+            missing = scout.load_project_env(Path(tmp) / "missing.env", environ={})
+            self.assertFalse(missing["exists"])
+            self.assertEqual(missing["loaded"], [])
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(scout.stock_api_key("pexels", env={}), None)
+            self.assertTrue(scout.stock_guidance("rain", env={})["unconfigured"])
+            guidance = scout.stock_guidance(
+                "rain", env={"PEXELS_API_KEY": "key-value", "PIXABAY_API_KEY": "key-two"}
+            )
+            self.assertEqual(guidance["configured"], ["pexels", "pixabay"])
+            self.assertNotIn("key-value", json.dumps(guidance))
+            self.assertIn("doctor --check-stock", guidance["note"])
 
     def test_stock_guidance_prompt_and_scout_integration(self) -> None:
         guidance = scout.stock_guidance("rainy city street", env={})

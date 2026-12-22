@@ -175,10 +175,25 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(angles, ["onboard", "overtakes"])
         self.assertEqual(sa.resolve_angles(None, None, True), ("generic", sa.PACKS["generic"]))
         self.assertEqual(sa.resolve_angles(None, None, False), (None, []))
+        broll_name, broll_angles = sa.resolve_angles("broll", None, False)
+        self.assertEqual(broll_name, "broll")
+        self.assertEqual(broll_angles, sa.PACKS["broll"])
+        for angle in ("city street", "rain", "neon", "crowd", "hands"):
+            self.assertIn(angle, broll_angles)
         with self.assertRaises(ValueError):
             sa.resolve_angles("not-a-pack", None, False)
         with self.assertRaises(ValueError):
             sa.resolve_angles(None, " , ", True)
+
+    def test_pack_broll_parser_and_generic_intent(self) -> None:
+        parser = sa.build_parser()
+        args = parser.parse_args(["find", "city street at night", "--pack", "broll"])
+        self.assertEqual(args.pack, "broll")
+        self.assertIsNone(args.min_confidence)
+        intent = sa.verify.parse_intent("city street at night", "rain", pack="broll")
+        self.assertEqual(intent.kind, "generic")
+        self.assertEqual(intent.subject_tokens, ["city", "street", "night"])
+        self.assertEqual(intent.duration.label, "shots")
 
     def test_split_best_shots_subject(self) -> None:
         self.assertEqual(sa.split_best_shots_subject("Lewis Hamilton's best shots"), ("Lewis Hamilton", True))
@@ -1425,6 +1440,154 @@ class StockFindTests(unittest.TestCase):
         self.assertEqual(mocked.call_args.args[2], ["wikimedia", "openverse", "archive", "nasa", "pexels"])
         self.assertIn("pexels", payload["sources"])
         self.assertEqual(payload["stock"]["active"], ["pexels"])
+
+    def test_stock_prompt_still_appears_when_unconfigured(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    payload = sa.run_find("rainy city street", sources=["stock"], allow_install=False)
+                    markdown = sa.render_find_markdown(payload)
+            finally:
+                os.chdir(cwd)
+        self.assertEqual(payload["stock"]["active"], [])
+        self.assertEqual(payload["stock"]["configured"], [])
+        stock_error = [error for error in payload["errors"] if error.get("source") == "stock"][0]
+        self.assertIn("doctor --check-stock", stock_error["message"])
+        self.assertIn(".env", stock_error["message"])
+        self.assertIn("### Stock lane", markdown)
+        self.assertIn("lanes 2 and 4", markdown)
+        self.assertIn("Prompt:", markdown)
+        self.assertIn("cite the item page URL", markdown)
+
+    def test_project_dotenv_loads_stock_keys_without_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, ".env").write_text(
+                "# stock keys\n"
+                "PEXELS_API_KEY=file-pexels-key\n"
+                "export PIXABAY_API_KEY='file-pixabay-key'\n"
+                "UNSPLASH_ACCESS_KEY=\"file-unsplash-key\"\n"
+                "PATH=/should-not-load\n",
+                encoding="utf-8",
+            )
+            cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    info = sa.scout.load_project_env()
+                    self.assertTrue(info["exists"])
+                    self.assertEqual(
+                        sorted(info["loaded"]),
+                        ["PEXELS_API_KEY", "PIXABAY_API_KEY", "UNSPLASH_ACCESS_KEY"],
+                    )
+                    self.assertNotIn("PATH", [key for key in info["loaded"]])
+                    self.assertEqual(sa.scout.stock_api_key("pexels"), "file-pexels-key")
+                    self.assertTrue(sa.scout.stock_configured("pixabay"))
+                    self.assertTrue(sa.scout.stock_configured("unsplash"))
+                    guidance = sa.scout.stock_guidance("rainy city street")
+                    rendered = json.dumps(guidance) + sa.scout.render_markdown(
+                        {"query": "rainy city street", "kind": "video", "results": [], "errors": [],
+                         "stock": guidance}
+                    )
+                    self.assertNotIn("file-pexels-key", rendered)
+                    self.assertNotIn("file-pixabay-key", rendered)
+                    self.assertNotIn("file-unsplash-key", rendered)
+                with mock.patch.dict(os.environ, {"PEXELS_API_KEY": "env-pexels-key"}, clear=True):
+                    info = sa.scout.load_project_env()
+                    self.assertNotIn("PEXELS_API_KEY", info["loaded"])
+                    self.assertEqual(os.environ["PEXELS_API_KEY"], "env-pexels-key")
+                    self.assertEqual(sa.scout.stock_api_key("pexels"), "env-pexels-key")
+            finally:
+                os.chdir(cwd)
+
+    def test_run_find_uses_project_dotenv_for_stock_source(self) -> None:
+        fake_open = {
+            "query": "rainy city street",
+            "kind": "video",
+            "results": [
+                {
+                    "source": "pexels",
+                    "kind": "video",
+                    "title": "rainy city street at night",
+                    "page_url": "https://www.pexels.com/video/rain-123/",
+                    "media_url": "https://cdn.pexels.com/hd.mp4",
+                    "license": "Pexels License",
+                    "license_url": "https://www.pexels.com/license/",
+                    "license_tier": "open",
+                    "width": 1920,
+                    "height": 1080,
+                }
+            ],
+            "errors": [],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, ".env").write_text("PEXELS_API_KEY=dotenv-key\n", encoding="utf-8")
+            cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+                    sa.scout, "scout", return_value=fake_open
+                ) as mocked:
+                    payload = sa.run_find(
+                        "rainy city street", sources=["pexels"], kind="video", allow_install=False
+                    )
+                    self.assertEqual(payload["stock"]["active"], ["pexels"])
+                    self.assertEqual(mocked.call_args.args[2], ["pexels"])
+                    self.assertEqual(payload["open"]["results"][0]["source"], "pexels")
+            finally:
+                os.chdir(cwd)
+
+    def test_doctor_check_stock_reports_providers_and_prompt_without_key_values(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, ".env").write_text(
+                "PEXELS_API_KEY=super-secret-pexels\n"
+                "PIXABAY_API_KEY=super-secret-pixabay\n",
+                encoding="utf-8",
+            )
+            cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                stdout = io.StringIO()
+                with mock.patch.dict(
+                    os.environ, {"UNSPLASH_ACCESS_KEY": "super-secret-unsplash"}, clear=True
+                ), mock.patch.object(sa, "find_ytdlp", return_value=None), mock.patch.object(
+                    sa, "find_ffmpeg", return_value=None
+                ), contextlib.redirect_stdout(stdout):
+                    code = sa.main(["doctor", "--check-stock", "--json"])
+                self.assertEqual(code, 0)
+                raw = stdout.getvalue()
+                self.assertNotIn("super-secret", raw)
+                payload = json.loads(raw)
+                self.assertEqual(payload["stock"]["configured"], ["pexels", "pixabay", "unsplash"])
+                self.assertEqual(payload["stock"]["missing"], [])
+                self.assertEqual(
+                    sorted(payload["stock"]["env_file"]["loaded"]),
+                    ["PEXELS_API_KEY", "PIXABAY_API_KEY"],
+                )
+                self.assertIn("lanes 2 and 4", payload["stock"]["prompt"])
+                self.assertIn("Pexels License", payload["stock"]["prompt"])
+            finally:
+                os.chdir(cwd)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                stdout = io.StringIO()
+                with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+                    sa, "find_ytdlp", return_value=None
+                ), mock.patch.object(sa, "find_ffmpeg", return_value=None), contextlib.redirect_stdout(stdout):
+                    code = sa.main(["doctor", "--check-stock"])
+                self.assertEqual(code, 0)
+                text = stdout.getvalue()
+                self.assertIn("### Stock lane", text)
+                self.assertIn("Pexels: missing", text)
+                self.assertIn("PIXABAY_API_KEY", text)
+                self.assertIn("Prompt:", text)
+                self.assertIn("cite the item page URL", text)
+            finally:
+                os.chdir(cwd)
 
 
 if __name__ == "__main__":

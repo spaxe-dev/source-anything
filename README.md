@@ -17,7 +17,7 @@ No API keys required. No MCP server. No hosted service. Just a skill an agent ca
 npx skills add spaxe-dev/source-anything --skill source-anything
 git clone https://github.com/spaxe-dev/source-anything.git && cd source-anything
 
-# 2. Check the toolchain (Python 3.9+ is all that is required)
+# 2. Check the toolchain (Python 3.9+ is all that is required; --check-stock shows optional stock key status)
 python3 skills/source-anything/scripts/sa.py doctor
 
 # 3. Research a subject that is not in the directory: entity + official sites + press/media leads
@@ -111,10 +111,11 @@ source-anything/
    ```bash
    python3 skills/source-anything/scripts/sa.py find "Lewis Hamilton's best shots" --pack motorsport --deep --research --download 2
    ```
-3. **Cricket, football, rugby, basketball** — custom angles or a built-in pack; pass extra intent constraints without polluting search:
+3. **Cricket, football, rugby, basketball, generic b-roll** — custom angles or a built-in pack; pass extra intent constraints without polluting search:
    ```bash
    python3 skills/source-anything/scripts/sa.py find "India vs Australia 2023 World Cup final" --angles "wicket,celebration,crowd" --download 2
    python3 skills/source-anything/scripts/sa.py find "football" --pack football --words "not soccer, 2024" --deep
+   python3 skills/source-anything/scripts/sa.py find "rainy city street at night b-roll" --pack broll --angles "rain,neon" --deep --download 1
    ```
 4. **Editor-ready clip with guardrails** — H.264/AAC preference, codec fields, size/duration caps, section clipping, optional transcode:
    ```bash
@@ -176,11 +177,11 @@ Resolves named entities via Wikipedia/Wikidata (no keys), then probes official s
 
 ### `find SUBJECT` — search, verify, optionally research and download
 
-Searches YouTube (yt-dlp flat search) and the keyless open sources (Wikimedia Commons, Openverse, Internet Archive, NASA) in parallel, adds configured optional stock providers (Pexels/Pixabay/Unsplash keys) or prints a lane-3 stock prompt, adds research candidates with `--research`, scores with evidence, groups by shot angle and can download with fall-through. Open results carry licence tier, resolution/duration/size evidence and a `rank_reason`; `--download-open` prefers known open licences and better quality, skips candidates without usable media, and records `pick_reason`.
+Searches YouTube (yt-dlp flat search) and the keyless open sources (Wikimedia Commons, Openverse, Internet Archive, NASA) in parallel, adds configured optional stock providers (Pexels/Pixabay/Unsplash keys from the environment or a project `.env`) or prints a lane-3 stock prompt, adds research candidates with `--research`, scores with evidence, groups by shot angle and can download with fall-through. Angle matching handles common lemmas/synonyms (`rain` ↔ `rainy`/`raining`, `neon` ↔ `neon-lit`) and treats angles as soft hints for generic/b-roll requests while keeping them strict for entity/sport packs. Open results carry licence tier, resolution/duration/size evidence and a `rank_reason`; `--download-open` prefers known open licences and better quality, skips candidates without usable media, and records `pick_reason`.
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--pack NAME` | — | Shot-angle pack: `generic`, `motorsport`, `cricket`, `football`, `american-football`, `rugby`, `basketball`. |
+| `--pack NAME` | — | Shot-angle pack: `generic`, `broll`, `motorsport`, `cricket`, `football`, `american-football`, `rugby`, `basketball`. `broll` covers city street, rain, neon, night, crowd, hands, aerial, traffic, slow motion and coffee clips. |
 | `--angles "a,b,c"` | — | Custom shot angles overriding the pack (up to 12). |
 | `--shots` | off | Use the `generic` pack; a subject ending in *best/top + shots/moments/clips/highlights* is trimmed and treated as a shot search automatically. |
 | `--words TEXT` | — | Extra verification constraints, e.g. `"not soccer, women, 2024"`; not added to the search query. |
@@ -195,7 +196,7 @@ Searches YouTube (yt-dlp flat search) and the keyless open sources (Wikimedia Co
 | `--download N` / `--download-open N` | off | Download up to N YouTube candidates per angle / up to N usable open-source results (known open licences and better quality first; explicit downloads remain allowed for any licence signal). Downloads never trigger research media; the split is reported in Markdown and JSON (`download_summary`). Limit skips/errors report duration/size and suggest raising the cap or using `--section START-END`. |
 | `--max-duration SECONDS` | `1800` | Skip candidates longer than this when downloading; `0` = no limit. `find` uses 1800 as an auto-download guardrail while `download` defaults to 0 for explicit URLs; skipped candidates report their duration and suggest raising the cap or using `--section START-END` on the chosen URL. |
 | `--max-height N` / `--max-mb N` | `1080` / `0` | Height cap for yt-dlp / file-size cap in MB across download paths (`0` = unlimited); same defaults on `find` and `download`. |
-| `--min-confidence X` / `--min-height P` | `0.60` / `1080` | Auto-download selection gates: candidates below the confidence floor or below the source height stay listed but are skipped by `--download`; `0` disables. Finalist resolution comes from a bounded metadata-only `yt-dlp --skip-download --dump-json` probe (cached per video id); unknown resolution passes with a note. Candidates with low-value title/channel flags (commentary, explainer, reaction, infographic, static-card, blurred, end-card) are also skipped by auto-download; explicit `sa.py download URL` remains allowed. |
+| `--min-confidence X` / `--min-height P` | `auto` (`0.60` entity/news/sport, `0.42` generic/b-roll) / `1080` | Auto-download selection gates: candidates below the confidence floor or below the source height stay listed but are skipped by `--download`; an explicit `--min-confidence` overrides the intent-specific default, `0` disables. Finalist resolution comes from a bounded metadata-only `yt-dlp --skip-download --dump-json` probe (cached per video id); unknown resolution passes with a note. Candidates with low-value title/channel flags (commentary, explainer, reaction, infographic, static-card, blurred, end-card) or misleading resolution claims (e.g. title says 4K but metadata reports 720p) are also skipped by auto-download; explicit `sa.py download URL` remains allowed. |
 | `--project-name TEXT` | subject | Top-level `project` in `sources.json`; an existing manifest project is kept unless set here. |
 | `--transcode h264` | off | Re-encode non-H.264/AAC downloads with ffmpeg + ffprobe. |
 | `--out DIR` | `footage/<subject-slug>` when downloading | Output folder. |
@@ -224,7 +225,7 @@ Searches YouTube (yt-dlp flat search) and the keyless open sources (Wikimedia Co
 | Command | Flags | What it does |
 |---|---|---|
 | `inspect URL [URL ...]` | `--render`, `--render-backend NAME`, `--json` | Lists embedded/direct candidates and structured licence signals without downloading; `--render` uses an optional browser backend for JS-only pages. |
-| `doctor` | `--install`, `--json` | Shows Python, cache dir, `yt-dlp`, `ffmpeg`/`ffprobe`; `--install` fetches `yt-dlp` into the cache. |
+| `doctor` | `--install`, `--check-stock`, `--json` | Shows Python, cache dir, `yt-dlp`, `ffmpeg`/`ffprobe`; `--install` fetches `yt-dlp` into the cache. `--check-stock` shows configured/missing Pexels/Pixabay/Unsplash keys (environment or project `.env`, values never printed) and the keyless lane-3 stock prompt. |
 | `scout.py [QUERY ...]` | `--query TEXT`, `--queries A\|B\|C`, `--lang` / `--expand-langs`, `--license-type`, `--kind`, `--source` / `--sources`, `--limit`, `--timeout`, `--json` | Keyless open-source search: Wikimedia Commons, Openverse (images only), Internet Archive, NASA, plus optional key-gated `stock`/`pexels`/`pixabay`/`unsplash`. Enriched licence/resolution/quality evidence, dedupe, licence-aware ranking, optional Wikipedia-langlink translations, Openverse licence filter, bounded retries and a `stock` guidance/prompt block. See [open-search.md](skills/source-anything/references/open-search.md). |
 
 ## How it works
@@ -242,7 +243,7 @@ The agent-facing workflow is in [SKILL.md](skills/source-anything/SKILL.md), bac
 - **Research is bounded official-site discovery, not open-ended web browsing.** It resolves entities via Wikipedia/Wikidata and probes a few official pages, sitemaps and feeds; it does not crawl the web, log in or run JavaScript (use `--render` or the host agent's browser for JS-only press rooms). Without an optional search provider key/instance, leads outside the official site are limited to its links and the source directory.
 - **Verification is heuristic, not visual.** Confidence/signals, resolution probes and `--deep` use titles, channels, descriptions, durations, format metadata, chapters and English captions only; there is no frame/audio understanding. Resolution is an expected source height from metadata (and may be unknown), and a thumbnail URL may be exposed for manual/agent inspection without any claim that pixels were analysed. Alias tables, event terms and weights are hand-tuned. Clickbait, mislabelled clips, static cards with normal titles and non-English titles can still fool it — check frames. Auto-download gates are selection preferences, not a restriction on explicit downloads.
 - **Open archives remain noisy and rate-limited.** Openverse may return `429`, Wikimedia CirrusSearch can be busy (retried up to five attempts with Retry-After-aware 2/4/8/16s backoff and jitter, then bounded MediaSearch/title/category/Wikipedia-Wikidata fallbacks; fallback use or combined failure is surfaced), Archive full-text is noisy (mitigated by title-first search, fallbacks, metadata enrichment and title/proximity gates) and NASA renditions vary in size. Failures are surfaced. Known-licence ranking is a preference from declared metadata, not clearance; unknown-licence results stay visible and explicit downloads are allowed.
-- **Stock lane needs optional keys or agent search.** Pexels, Pixabay and Unsplash use official APIs only when `PEXELS_API_KEY`/`PIXABAY_API_KEY`/`UNSPLASH_ACCESS_KEY` are set; there is no keyless stock-video API integrated. Mixkit/Coverr remain site-search leads through the printed prompt. Direct Wikimedia downloads use a descriptive UA and stop cleanly on long `Retry-After` waits rather than working around them.
+- **Stock lane needs optional keys or agent search.** Pexels, Pixabay and Unsplash use official APIs only when `PEXELS_API_KEY`/`PIXABAY_API_KEY`/`UNSPLASH_ACCESS_KEY` (or `UNSPLASH_API_KEY`) are set in the environment or a project `.env` (environment values win; `.env` is in `.gitignore`); there is no keyless stock-video API integrated. Mixkit/Coverr remain site-search leads through the printed prompt. Run `doctor --check-stock` to see configured/missing providers. Direct Wikimedia downloads use a descriptive UA and stop cleanly on long `Retry-After` waits rather than working around them.
 - **Optional render requires a user-installed backend.** No Playwright, browser or Obscura binary is bundled or auto-installed; JS-only/MSE/DRM pages still fail cleanly without a backend, and no stealth/anti-detection or access-control bypass is supported.
 - **Licence signals are not clearance.** Normalization covers Creative Commons/CC0/PDM plus standard YouTube/NASA labels; source-page rights evidence (Wikimedia Commons templates and MediaWiki extmetadata, Library of Congress rights statements, page rights statements, `--source-page` page evidence) is recorded separately from uploader/platform metadata as page-level evidence, while stock/editorial/press-kit/custom licences stay raw text. Page evidence can be incomplete or wrong; verify at source.
 - **Benchmarks are early.** The eval harness ships 82 cases (including offline research-guard, licence-order, quality-filter and confidence-gate regression cases), offline fixture checks and a 10-case live baseline (small and volatile — live results drift by day/region/rate limits). The CI matrix passes on GitHub-hosted Ubuntu 24.04, macOS and Windows with Python 3.9/3.12/3.14; Windows skips 35 POSIX-only fake-tool tests and the fake-tool section fixture check.
