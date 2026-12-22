@@ -32,6 +32,26 @@ python3 skills/source-anything/scripts/sa.py research "Lewis Hamilton" --limit 6
 
 Live note: `lewishamilton.com` is a sparse Squarespace landing page with no press/media page, so research returns 11 official/reference sources and one video-platform candidate. That is the honest result, not a promise of press assets on every official site.
 
+**Open-web discovery for obscure media.** With no search-provider key configured, the host agent used its own web search for `rare 1906 San Francisco earthquake film archive footage watch` and saved four result URLs (a museum page, a restoration non-profit, an article and an Internet Archive item) to a text file, then ran:
+
+```bash
+python3 skills/source-anything/scripts/sa.py discover "1906 San Francisco earthquake footage" \
+  --url-file /tmp/discover-demo-urls.txt --no-provider --depth 1 --max-pages 8 --json
+```
+
+```text
+pages fetched: 8 (sfmuseum.org/loc/movie.html, filmpreserve.org/restoration/..., archive.org/details/chi_000029,
+                filmpreserve.org/feed/, archive.org/search.php?..., sfmuseum movie0/movie2/movie3 pages)
+1-5 direct/video  archive.org chi_000029 media (access .mp4/.ogv/.HD.mp4 + embed variant, embedded, score 6.8)
+6   iframe/video  https://player.vimeo.com/video/1076737285?...                         (embedded on filmpreserve.org)
+7-10 direct/image lcweb2.loc.gov frames + filmpreserve poster                          (img links, score 3.7-3.8)
+skipped: asmp.org returned HTTP 403 Forbidden: access blocked, rate-limited or behind a challenge; not bypassed
+         35 lower-ranked links not fetched: page limit 8 reached
+errors: 1 (the 403); stats.media_candidates=10 (after filtering tracker/UI images)
+```
+
+The Vimeo restoration embed and the Archive item's media were never in the fixed YouTube/Commons/Openverse/NASA APIs for that query; they came from crawling the host-search result pages and following relevant one-hop links. The same page-budget/robots checks skipped the blocked article rather than bypassing it.
+
 **Verification + optional deep evidence.**
 
 ```bash

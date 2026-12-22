@@ -13,6 +13,9 @@ Self-contained (Python 3.9+ standard library; no browser automation by default):
             in a web page (Open Graph, JSON-LD, <video>, player configs, iframes).
             --render opts into the optional Playwright/Obscura browser fallback.
   inspect   Show embedded/direct media candidates on a page without downloading.
+  discover  Search/crawl the open web from provider results or URLs you found; rank media.
+  preview   Extract real frames into contact sheets and mechanical pixel checks.
+  review    Record a visual verdict for a downloaded asset's contact sheet.
   doctor    Check Python, yt-dlp and ffmpeg availability.
 
 yt-dlp is the only external program used for sites that need it. If it is not
@@ -55,6 +58,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import browser_fetch  # noqa: E402  (optional render backend; imports no third-party packages at module load)
+import discover  # noqa: E402
 import embed  # noqa: E402  (local module next to this script)
 import licensing  # noqa: E402
 import partial  # noqa: E402
@@ -1208,27 +1212,43 @@ def _attach_visual_evidence(
         return None
     is_image = file_path.suffix.lower() in visual.IMAGE_EXTS
     preview_dir = _visual_preview_dir(target_dir, str(file_path.resolve()), label=file_path.stem)
-    try:
-        evidence = visual.build_visual_evidence(
-            [file_path],
-            preview_dir,
-            base_dir=target_dir,
-            samples=1 if is_image else samples,
-            columns=1 if is_image else columns,
-            frame_width=frame_width,
-            evidence_type="image" if is_image else "video_frames",
-            frame_origin="still_image" if is_image else "local_download",
-        )
-    except Exception as exc:  # noqa: BLE001 - visual extraction must not fail a download
+    ffmpeg = find_ffmpeg()
+    ffprobe = shutil.which("ffprobe")
+    evidence: Optional[dict] = None
+    if not ffmpeg or not ffprobe:
         evidence = {
             "version": visual.VISUAL_VERSION,
             "evidence_type": "unavailable",
             "generated_at": visual.utc_now(),
-            "error": _summarize_exception(exc, 300),
-            "warnings": ["frame evidence could not be extracted; inspect the file manually"],
+            "error": "ffmpeg and/or ffprobe not found on PATH; no real frames extracted",
+            "warnings": ["ffmpeg/ffprobe missing; inspect the file manually or install them and run `sa.py preview`"],
             "needs_visual_review": True,
             "review": None,
         }
+    else:
+        try:
+            evidence = visual.build_visual_evidence(
+                [file_path],
+                preview_dir,
+                base_dir=target_dir,
+                samples=1 if is_image else samples,
+                columns=1 if is_image else columns,
+                frame_width=frame_width,
+                ffmpeg=ffmpeg,
+                ffprobe=ffprobe,
+                evidence_type="image" if is_image else "video_frames",
+                frame_origin="still_image" if is_image else "local_download",
+            )
+        except Exception as exc:  # noqa: BLE001 - visual extraction must not fail a download
+            evidence = {
+                "version": visual.VISUAL_VERSION,
+                "evidence_type": "unavailable",
+                "generated_at": visual.utc_now(),
+                "error": _summarize_exception(exc, 300),
+                "warnings": ["frame evidence could not be extracted; inspect the file manually"],
+                "needs_visual_review": True,
+                "review": None,
+            }
     entry["visual"] = evidence
     entry["needs_visual_review"] = True
     if evidence.get("contact_sheet"):
@@ -7052,6 +7072,94 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_discover(args: argparse.Namespace) -> int:
+    query = " ".join(getattr(args, "query", []) or []).strip()
+    seed_entries: list[dict] = []
+    input_errors: list[dict] = []
+    for url in getattr(args, "url", None) or []:
+        clean = str(url).strip()
+        if not clean:
+            continue
+        if not _is_http_url(clean):
+            input_errors.append({"source": "url", "url": clean, "message": "URL must start with http:// or https://"})
+            continue
+        seed_entries.append({"url": clean, "source": "url"})
+    url_files = getattr(args, "url_file", None) or []
+    if url_files:
+        file_entries, file_errors = discover.load_urls_from_files(url_files, stdin=sys.stdin)
+        seed_entries.extend(file_entries)
+        input_errors.extend(file_errors)
+    if not query and not seed_entries:
+        eprint(
+            "[sa] discover needs a query with a configured search provider (SearXNG/Brave/Tavily), "
+            "or seed URLs via --url/--url-file from your agent's own web search."
+        )
+        for error in input_errors:
+            eprint(f"[sa] {error.get('url') or error.get('source')}: {error.get('message')}")
+        return 2
+    limit = int(getattr(args, "limit", discover.DEFAULT_SEARCH_LIMIT))
+    queries = int(getattr(args, "queries", discover.DEFAULT_QUERIES))
+    max_pages = int(getattr(args, "max_pages", discover.DEFAULT_MAX_PAGES))
+    depth = int(getattr(args, "depth", discover.DEFAULT_DEPTH))
+    timeout = float(getattr(args, "timeout", discover.DEFAULT_TIMEOUT))
+    delay = float(getattr(args, "delay", discover.DEFAULT_DELAY))
+    if not 1 <= limit <= discover.MAX_SEARCH_LIMIT:
+        eprint(f"[sa] --limit must be between 1 and {discover.MAX_SEARCH_LIMIT}")
+        return 2
+    if not 1 <= queries <= discover.MAX_QUERIES:
+        eprint(f"[sa] --queries must be between 1 and {discover.MAX_QUERIES}")
+        return 2
+    if not 1 <= max_pages <= discover.MAX_PAGES_LIMIT:
+        eprint(f"[sa] --max-pages must be between 1 and {discover.MAX_PAGES_LIMIT}")
+        return 2
+    if not 0 <= depth <= discover.MAX_DEPTH:
+        eprint(f"[sa] --depth must be between 0 and {discover.MAX_DEPTH}")
+        return 2
+    if timeout <= 0:
+        eprint("[sa] --timeout must be positive")
+        return 2
+    if delay < 0:
+        eprint("[sa] --delay must be zero or positive")
+        return 2
+    use_provider = not bool(getattr(args, "no_provider", False))
+    config = discover.provider_config() if use_provider else None
+    if use_provider and query and not seed_entries and not config:
+        eprint(
+            "[sa] No search provider configured and no seed URLs supplied. Use your agent's own web search "
+            "and pass result URLs with --url or --url-file, or configure SearXNG (SOURCE_ANYTHING_SEARXNG_URL), "
+            "Brave (SOURCE_ANYTHING_BRAVE_API_KEY) or Tavily (SOURCE_ANYTHING_TAVILY_API_KEY) in the environment or project .env."
+        )
+        return 2
+    if not use_provider and not seed_entries:
+        eprint("[sa] --no-provider requires seed URLs via --url or --url-file")
+        return 2
+    eprint(f"[sa] discovering via open web{f' for {query!r}' if query else ''} ...")
+    payload = discover.discover_web(
+        query,
+        seed_entries=seed_entries,
+        provider=config,
+        use_provider=use_provider,
+        search_limit=limit,
+        queries=queries,
+        max_pages=max_pages,
+        depth=depth,
+        same_site_only=bool(getattr(args, "same_site", False)),
+        timeout=timeout,
+        delay=delay,
+        render=bool(getattr(args, "render", False)),
+        render_backend=getattr(args, "render_backend", None),
+    )
+    if input_errors:
+        payload.setdefault("errors", []).extend(input_errors)
+    if args.json:
+        print_json(payload)
+    else:
+        print(discover.render_markdown(payload))
+    if not payload.get("pages") and not payload.get("candidates") and (payload.get("errors") or not payload.get("seeds")):
+        return 1
+    return 0
+
+
 def _download_preview_clip_segments(
     ytdlp: str,
     url: str,
@@ -7759,6 +7867,8 @@ def build_parser() -> argparse.ArgumentParser:
         "  sa.py download https://example.com/article --embedded\n"
         "  sa.py download https://example.com/js-player --render --limit 2\n"
         "  sa.py download https://cdn.example.org/clip.mp4 --source-page https://example.com/article\n"
+        "  sa.py discover \"obscure silent film 1906\" --json\n"
+        "  sa.py discover --url-file search-results.txt --query \"obscure subject\" --depth 1\n"
         "  sa.py preview \"https://www.youtube.com/watch?v=ID\" --out previews\n"
         "  sa.py review footage/out --file clip.mp4 --verdict pass --matches \"raw moonwalk footage\"\n"
         "  sa.py doctor --install\n"
@@ -7888,6 +7998,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_inspect.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     p_inspect.set_defaults(func=cmd_inspect)
 
+    p_discover = sub.add_parser(
+        "discover",
+        help="search and crawl the open web from provider results or your agent's search URLs",
+        description=(
+            "Open-web discovery: expand a query into search-provider queries (optional SearXNG/Brave/Tavily), "
+            "or accept result URLs from your agent's own web search (--url/--url-file). Fetches a bounded set of "
+            "HTML pages, feeds and sitemaps with robots.txt respected, extracts embedded/direct media, player "
+            "iframes, RSS enclosures and linked media, and returns ranked candidates for download/preview."
+        ),
+    )
+    p_discover.add_argument("query", nargs="*", metavar="QUERY", help="subject or query to search and rank against")
+    p_discover.add_argument("--url", action="append", default=[], metavar="URL", help="seed page or media URL from your agent's own web search (repeatable)")
+    p_discover.add_argument("--url-file", action="append", default=[], metavar="PATH", help="file containing URLs or pasted/JSON search results (repeatable; '-' reads stdin)")
+    p_discover.add_argument("--limit", type=int, default=discover.DEFAULT_SEARCH_LIMIT, metavar="N", help=f"max web-search results to collect, 1-{discover.MAX_SEARCH_LIMIT} (default: {discover.DEFAULT_SEARCH_LIMIT})")
+    p_discover.add_argument("--queries", type=int, default=discover.DEFAULT_QUERIES, metavar="N", help=f"number of expanded provider queries, 1-{discover.MAX_QUERIES} (default: {discover.DEFAULT_QUERIES})")
+    p_discover.add_argument("--max-pages", type=int, default=discover.DEFAULT_MAX_PAGES, metavar="N", help=f"max HTML/feed/sitemap URLs to fetch, 1-{discover.MAX_PAGES_LIMIT} (default: {discover.DEFAULT_MAX_PAGES})")
+    p_discover.add_argument("--depth", type=int, default=discover.DEFAULT_DEPTH, metavar="N", help=f"follow relevant links from seeds up to N hops, 0-{discover.MAX_DEPTH} (default: {discover.DEFAULT_DEPTH})")
+    p_discover.add_argument("--same-site", action="store_true", help="follow only same-site pages; by default strongly relevant cross-site pages may also be fetched")
+    p_discover.add_argument("--render", action="store_true", help="render JS-only/blob pages with an optional user-installed Playwright or Obscura backend (never auto-installed)")
+    p_discover.add_argument("--render-backend", choices=browser_fetch.BACKENDS, default=None, metavar="NAME", help="optional backend for --render: auto, playwright or obscura")
+    p_discover.add_argument("--no-provider", action="store_true", help="skip the configured search provider; crawl only --url/--url-file seeds")
+    p_discover.add_argument("--timeout", type=float, default=discover.DEFAULT_TIMEOUT, metavar="SECONDS", help=f"per-request timeout in seconds (default: {discover.DEFAULT_TIMEOUT:g})")
+    p_discover.add_argument("--delay", type=float, default=discover.DEFAULT_DELAY, metavar="SECONDS", help=f"minimum delay between requests to the same host; 0 disables (default: {discover.DEFAULT_DELAY:g})")
+    p_discover.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+
     p_preview = sub.add_parser(
         "preview",
         help="extract real frames and a contact sheet for visual verification",
@@ -7909,6 +8044,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_preview.add_argument("--no-install", action="store_true", help="do not auto-install yt-dlp if missing")
     p_preview.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     p_preview.set_defaults(func=cmd_preview)
+    p_discover.set_defaults(func=cmd_discover)
 
     p_review = sub.add_parser(
         "review",

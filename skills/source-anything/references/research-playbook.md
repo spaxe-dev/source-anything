@@ -210,7 +210,8 @@ Keyless operation is the default and the only requirement. To add web leads, set
 | Tavily | `SOURCE_ANYTHING_TAVILY_API_KEY` (or `TAVILY_API_KEY`) | `POST https://api.tavily.com/search` with the key in the body and `Authorization: Bearer` |
 
 - Selection: `SOURCE_ANYTHING_SEARCH_PROVIDER` = `auto` (default: first configured in order SearXNG → Brave → Tavily), `searxng`, `brave`, `tavily`, or `none` to disable even when keys are present.
-- Query is the subject itself; up to `min(limit, 5)` results are merged. Results on an official domain from `P856` are marked `official: true` and boosted (up to 0.92); other results are `official: false` leads (0.30–0.70). Each result appears in `sources` as `type: "web_result"` and in `candidates` with `source_type: "search"` and an optional `snippet`.
+- Query is the subject itself; up to `min(limit, 20)` results are merged. Results on an official domain from `P856` are marked `official: true` and boosted (up to 0.92); other results are `official: false` leads (0.30–0.70). Each result appears in `sources` as `type: "web_result"` and in `candidates` with `source_type: "search"` and an optional `snippet`.
+- For open-web media discovery (`sa.py discover`), the same provider env vars are also read from a project `.env` when unset; `discover` runs up to four expanded queries and crawls result pages/feeds/sitemaps for media. See [open-web.md](open-web.md).
 - Provider failures (HTTP errors, invalid JSON, missing key for an explicitly selected provider, unsupported provider name) never break research: they are recorded in `provider.error` and `errors` with source `provider:<name>`, and keyless results are still returned.
 
 ## 8. What research does not do

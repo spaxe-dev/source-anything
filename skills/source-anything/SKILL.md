@@ -1,10 +1,10 @@
 ---
 name: source-anything
 description: >-
-  Proactively find, verify and download real footage, images, clips, highlights, b-roll, scene packs and reference visuals from the internet for any video or media task. Researches official sources when a subject is not in the directory, using entity resolution, official-site probing and optional search providers, then searches YouTube and open archives. Use when an edit needs a real subject, person, place, product, launch, event, team or sport (F1, cricket, football/soccer or American football, rugby, basketball, and more), or when the user asks where to find, fetch or verify footage. Routes through official, open, stock, platform and licensed sources, records evidence-based confidence, extracted-frame visual evidence, structured licence signals and provenance. Downloads selected moments; the user decides licensing.
+  Proactively find, verify and download real footage, images, clips, highlights, b-roll, scene packs and reference visuals from the internet for any video or media task. Searches the open web when a subject is obscure (using the host agent's web search or optional SearXNG/Brave/Tavily, then a bounded crawl/media extractor), researches official sources, and searches YouTube and open archives. Use when an edit needs a real subject, person, place, product, launch, event, team or sport (F1, cricket, football/soccer or American football, rugby, basketball, and more), or when the user asks where to find, fetch or verify footage. Routes through official, open, stock, platform and licensed sources, records evidence-based confidence, extracted-frame visual evidence, structured licence signals and provenance. Downloads selected moments; the user decides licensing.
 license: Apache-2.0
 compatibility: >-
-  Works with any agent that reads SKILL.md. Bundled scripts need Python 3.9+, the standard library and network access. sa.py can auto-provision the official yt-dlp binary (SHA-256 verified) into a user cache; optional ffmpeg/ffprobe enable merged 1080p downloads, exact/remuxed section cuts, codec checks, transcoding and real-frame previews/contact sheets (without them URL previews fall back to an uploader thumbnail with a warning; native partial MP4/HLS sections work without ffmpeg in keyframe/segment-aligned mode). JavaScript-only pages optionally use --render with a user-installed Playwright or Obscura backend; neither is required for normal use. No API keys, MCP or hosted service required.
+  Works with any agent that reads SKILL.md; an agent with web search/browser tools can cover the open web and pass result URLs to `sa.py discover`. Bundled scripts need Python 3.9+, the standard library and network access. sa.py can auto-provision the official yt-dlp binary (SHA-256 verified) into a user cache; optional ffmpeg/ffprobe enable merged 1080p downloads, exact/remuxed section cuts, codec checks, transcoding and real-frame previews/contact sheets (without them URL previews fall back to an uploader thumbnail with a warning; native partial MP4/HLS sections work without ffmpeg in keyframe/segment-aligned mode). JavaScript-only pages optionally use --render with a user-installed Playwright or Obscura backend; neither is required for normal use. No API keys, MCP or hosted service required.
 metadata:
   version: "0.3.0"
   sources_checked: "2026-12-21"
@@ -21,7 +21,7 @@ Resolve paths below relative to the folder containing this `SKILL.md`, so `scrip
 ## Rules that never bend
 
 1. **Real first, specific first.** Prefer the actual subject — the real team, race, product, person, place or event — over generic stock. A clip that only "sort of" fits is a failed shot.
-2. **Route before you search; research when the directory has no answer.** `sources.md` is a seed list, not a ceiling. For any entity, run `sa.py research` or `find --research` to resolve the entity and probe official sites, feeds, sitemaps and press pages. Do not start on YouTube for something the subject's own press room publishes.
+2. **Open-web first, then route and research.** `sources.md` and the fixed APIs are a start, not a ceiling — obscure media often lives on an unlisted museum page, old blog, forum or personal archive. For obscure subjects, use your own web search/browser with query fan-out (exact names, synonyms, era, local language, `site:`, `filetype:`, archive/restoration/raw/newsreel terms), save result URLs and run `sa.py discover --url-file results.txt --query "..." --json`; if a search provider is configured, `sa.py discover "query"` does provider fan-out itself. Then run `sa.py research` / `find --research` to resolve named entities and probe official sites, feeds, sitemaps and press pages. Do not start on YouTube for something the subject's own press room publishes.
 3. **Licensing is the user's call.** Record licence signals, scope and confidence; never present an asset as cleared, and never refuse or block a search or download because a licence signal is unclear. Tier C means flagged, not forbidden.
 4. **Be proactive.** When the user asks for footage, fetch it: `sa.py find ... --download N` or `sa.py download`. Do not stop at "here is a link, licensing is unclear".
 5. **Verify before you trust a ranking — visually.** Use `confidence`/`signals`, `--deep` transcript/chapter evidence and `--words` constraints, then check the source page **and actual frames**. Generate a real-frame contact sheet with `sa.py preview URL` (or open the automatic post-download sheet), actually view the JPEG with your image/vision tool, and check identity, kit/year, watermark/caption, bars/crop and odd frames. Record the verdict with `sa.py review` (`pass` requires `--matches` describing what the frames show; `reject`/`uncertain` need `--issues` or `--notes`). Metadata or a thumbnail URL alone is not visual verification. Low confidence is a warning to look, not a reason to hide a candidate.
@@ -48,6 +48,7 @@ If intended use is unstated, do not interrogate the user: surface the strongest 
 
 | Lane | Use it for | Go here first | Load |
 |---|---|---|---|
+| **0. Open web** | Obscure subjects, unlisted archives, old blogs/museums, anything outside fixed APIs | Host agent web search/browser → `sa.py discover --url-file ...`; configured SearXNG/Brave/Tavily via `sa.py discover "query"` | `references/open-web.md` |
 | **1. First-party** | Real people, teams, brands, launches, events, venues | `sa.py research` → official site, newsroom, press/media kit, sitemaps, feeds, official YouTube/social channels | `references/research-playbook.md`, `references/sources.md`, `references/sports.md` |
 | **2. Open & archive** | History, places, science, government, openly licensed real footage | `sa.py find --research` and `scout.py` → Wikimedia Commons, Internet Archive, Openverse, NASA; national and museum archives | `references/open-search.md`, `references/search-playbooks.md` |
 | **3. Stock or recreate** | Generic B-roll, textures, lifestyle, concepts, missing shots | Pexels, Pixabay, Mixkit, Coverr, Unsplash; otherwise design a graphic/map/chart or generate and label it | `references/sources.md` |
@@ -58,9 +59,15 @@ Run lanes 1, 2 and 4 in parallel (`find --research` does this for you). Fall to 
 
 ## 3. Research, search and verify
 
+**Open-web discovery is the wide-net lane.** Use your native web search tool with several query variants (exact phrase, misspellings/old names, local language, era/date, media terms like `footage`, `raw`, `unedited`, `archive`, `newsreel`, `restoration`, `b-roll`, `press kit`, plus `site:`, `filetype:mp4|webm|mov`, `intitle:` where your search tool supports them). Save the URLs, Markdown links, pasted answer or JSON search output to a file and run `sa.py discover --url-file results.txt --query "subject" --depth 1 --max-pages 15 --json`. `discover` fetches those pages/feeds/sitemaps (robots.txt respected), extracts embedded/direct media, player iframes, feed enclosures and relevant image links, and ranks candidates; use `--render` only when a JS-only page needs a user-installed browser backend. If the environment sets `SOURCE_ANYTHING_SEARXNG_URL`, `SOURCE_ANYTHING_BRAVE_API_KEY`/`BRAVE_API_KEY` or `SOURCE_ANYTHING_TAVILY_API_KEY`/`TAVILY_API_KEY` (or the same names in a project `.env`), `sa.py discover "subject"` runs expanded queries itself. Without either a host search result file or a provider, `discover` exits with guidance rather than scanning search-engine HTML. Feed discovered candidate URLs to `inspect`/`preview`/`download`.
+
 **Research first when the subject is not in the directory.** `sa.py research` resolves named entities via Wikipedia/Wikidata (aliases, official website, YouTube channel, social handles — with a YouTube channel fallback from Wikipedia external links when Wikidata P2397 is missing), then probes official sites: robots.txt, homepage links, sitemaps, RSS/Atom feeds, newsroom/press/media pages and embedded media. Generic/b-roll and vague news-event requests are not resolved to bare Wikipedia entities and skip site probing; historical/named events with a clear date/entity phrase resolve only to near-exact high-coverage event/disaster/mission/film-type titles (sports clubs, organisations and unrelated people are rejected). Weak/ambiguous matches are rejected, and provider results remain leads. Use `--entity NAME` (alias `--as-entity NAME`) to force entity resolution for a supplied phrase on a vague event/generic subject. Probable-official sites (Wikipedia external links, never confirmed official) report skipped reasons/counts in `skipped_sites`; `--probe-probable-official` strictly probes only subject-relevant seed URLs/links on them. `download_candidates` is a list of candidate dicts (same schema as `candidates`, filtered to `auto_download: true`). Candidates carry `auto_download`, `role` (`download_candidate`/`lead`), `relevance` and preserved page-title/origin evidence. Optional search providers (SearXNG, Brave, Tavily via env; see `references/research-playbook.md`) add leads; keyless mode works without them.
 
 ```bash
+# Open web: pass URLs from your own web search or configure a provider for provider-run queries
+python3 scripts/sa.py discover "obscure 1906 archive film" --url-file search-results.txt --depth 1 --max-pages 15 --json
+python3 scripts/sa.py discover --url "https://museum.example.org/collection" --url "https://blog.example.net/restoration" --query "rare film" --render
+python3 scripts/sa.py discover "obscure 1906 archive film" --queries 3 --limit 15 --json   # needs configured provider
 python3 scripts/sa.py research "Lewis Hamilton" --limit 12
 python3 scripts/sa.py research "Apollo 11" --json
 python3 scripts/sa.py research "Tel Aviv protests December 2026" --entity "Tel Aviv"
@@ -68,6 +75,8 @@ python3 scripts/sa.py research "Apollo 11" --probe-probable-official
 python3 scripts/sa.py find "Apollo 11" --research --research-limit 12 --download 1
 python3 scripts/sa.py find "Apollo 11" --research --download-research 1
 ```
+
+`discover` flags and output schema are documented in `references/open-web.md` and `sa.py discover --help`: `--url`, `--url-file`, `--limit`, `--queries`, `--max-pages`, `--depth`, `--same-site`, `--render`, `--render-backend`, `--no-provider`, `--timeout`, `--delay`, `--json`. Pass candidate URLs to `sa.py preview`/`download`.
 
 **One-pass finder (`sa.py find`).** Searches YouTube (yt-dlp flat search, no key) and open sources in parallel, optionally adds research candidates, verifies and ranks results, and removes cross-angle duplicates:
 
@@ -183,6 +192,7 @@ Every successful download is persisted immediately: `sa.py` appends/updates the 
 | File | Read it when |
 |---|---|
 | [DISCLAIMER.md](DISCLAIMER.md) | You need the full user-responsibility statement. |
+| `references/open-web.md` | You need open-web discovery, search-provider setup, `sa.py discover` flags/crawl rules or query recipes for obscure media. |
 | `references/research-playbook.md` | You need entity resolution, official-site probing, search providers or `sa.py research` / `find --research`. |
 | `references/verification.md` | You need confidence/signals, `--deep` transcript/chapter checks, `--words`, or limits of verification. |
 | `references/open-search.md` | You need multi-query/alias search, ranking, `--lang` expansion, retries or archive details. |

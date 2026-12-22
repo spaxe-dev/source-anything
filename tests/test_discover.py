@@ -1,0 +1,737 @@
+#!/usr/bin/env python3
+# Copyright 2026 Source Anything contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Offline tests for open-web discovery (provider fan-out, crawl, extraction, CLI)."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import gzip
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "skills" / "source-anything" / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import discover  # noqa: E402
+import research  # noqa: E402
+import sa  # noqa: E402
+
+
+def response(url, text="", content_type="text/html; charset=utf-8", status=200, final_url=None, **extra):
+    data = {"status": status, "final_url": final_url or url, "content_type": content_type, "text": text, "bytes": len(text.encode("utf-8")), "truncated": False}
+    data.update(extra)
+    return data
+
+
+def not_found(url, status=404):
+    return research.FetchError(f"HTTP {status} test error ({url})", status=status)
+
+
+class FakeTransport:
+    """Route table with an in-memory call log; raises FetchError(404) by default."""
+
+    def __init__(self, routes=None):
+        self.routes = list(routes or [])
+        self.calls = []
+
+    def __call__(self, url, *, accept=None, timeout=15, max_bytes=3_000_000):
+        self.calls.append({"url": url, "accept": accept, "timeout": timeout, "max_bytes": max_bytes})
+        for matcher, value in self.routes:
+            if callable(matcher):
+                matched = matcher(url)
+            elif matcher.endswith("*"):
+                matched = url.startswith(matcher[:-1])
+            else:
+                matched = url == matcher
+            if not matched:
+                continue
+            if callable(value):
+                value = value(url)
+            if isinstance(value, Exception):
+                raise value
+            return dict(value)
+        raise not_found(url)
+
+    def urls(self):
+        return [call["url"] for call in self.calls]
+
+
+class QueryAndInputTests(unittest.TestCase):
+    def test_expand_queries_variants_and_limits(self) -> None:
+        queries = discover.expand_queries("rare 1906 film", 3)
+        self.assertEqual(len(queries), 3)
+        self.assertEqual(queries[0], "rare 1906 film")
+        self.assertIn('"rare 1906 film"', queries[1])
+        self.assertIn("video", queries[1])
+        self.assertIn("mp4", queries[2])
+        self.assertEqual(discover.expand_queries("one", 10)[0], "one")
+        self.assertEqual(len(discover.expand_queries("one", 10)), 4)
+        self.assertEqual(discover.expand_queries("   ", 3), [])
+
+    def test_load_urls_from_text_plain_markdown_json_and_dedupe(self) -> None:
+        text = (
+            "Results:\n"
+            "- https://example.org/a#frag\n"
+            "See [clip page](https://example.org/b?utm_source=news&x=1), and (https://example.org/c.mp4).\n"
+            "Dup: https://www.example.org/a/ again\n"
+        )
+        urls = discover.load_urls_from_text(text)
+        self.assertEqual(urls, ["https://example.org/a", "https://example.org/b?x=1", "https://example.org/c.mp4"])
+        json_text = json.dumps(
+            {
+                "results": [
+                    {"url": "https://example.org/page", "thumbnail": "https://img.example/t.jpg"},
+                    {"link": "https://example.org/video.mp4", "title": "Video"},
+                ]
+            }
+        )
+        self.assertEqual(
+            discover.load_urls_from_text(json_text),
+            ["https://example.org/page", "https://example.org/video.mp4"],
+        )
+        self.assertEqual(discover.load_urls_from_text("not a url at all"), [])
+        self.assertEqual(discover.load_urls_from_text("ftp://example.org/file.mp4"), [])
+
+    def test_load_urls_from_files_handles_stdin_and_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "results.txt"
+            path.write_text("https://example.org/one\nhttps://example.org/two\n", encoding="utf-8")
+            entries, errors = discover.load_urls_from_files(
+                [str(path), str(Path(tmp) / "missing.txt"), "-"], stdin=io.StringIO("https://example.org/three\n")
+            )
+            self.assertEqual(
+                [entry["url"] for entry in entries],
+                ["https://example.org/one", "https://example.org/two", "https://example.org/three"],
+            )
+            self.assertEqual(len(errors), 1)
+            self.assertIn("not found", errors[0]["message"])
+            self.assertTrue(all(entry["source"] == "url_file" for entry in entries))
+
+    def test_provider_env_and_project_dotenv_without_leaking_values(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                Path(tmp, ".env").write_text(
+                    "SOURCE_ANYTHING_SEARXNG_URL=https://searx.example.org\n"
+                    "SOURCE_ANYTHING_BRAVE_API_KEY=brave-secret-dotenv\n"
+                    "OTHER_SECRET=do-not-load\n",
+                    encoding="utf-8",
+                )
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    cfg = discover.provider_config()
+                    self.assertEqual(cfg["name"], "searxng")
+                    self.assertEqual(cfg["base_url"], "https://searx.example.org")
+                    self.assertNotIn("brave-secret-dotenv", json.dumps(cfg))
+                    with mock.patch.dict(os.environ, {"SOURCE_ANYTHING_SEARXNG_URL": "https://env.example.org"}):
+                        env_cfg = discover.provider_config()
+                        self.assertEqual(env_cfg["base_url"], "https://env.example.org")
+            finally:
+                os.chdir(cwd)
+        explicit = discover.load_provider_env({"SOURCE_ANYTHING_SEARXNG_URL": "https://x.example.org"})
+        self.assertEqual(explicit["SOURCE_ANYTHING_SEARXNG_URL"], "https://x.example.org")
+
+
+class SearchOpenWebTests(unittest.TestCase):
+    def test_search_provider_fans_out_queries_dedupes_and_merges_errors(self) -> None:
+        calls = []
+
+        def fake_provider(config, query, limit, timeout):
+            calls.append((query, limit, timeout))
+            if "footage" in query:
+                return {
+                    "name": "searxng", "enabled": True, "query": query,
+                    "results": [
+                        {"title": "Same page", "url": "https://example.org/page?utm_source=x", "snippet": "Clip", "engine": "demo"},
+                        {"title": "Second page", "url": "https://example.org/other", "snippet": "Other", "engine": "demo"},
+                    ],
+                    "error": None,
+                }
+            if "mp4" in query:
+                return {"name": "searxng", "enabled": True, "query": query, "results": [], "error": "HTTP 429"}
+            return {"name": "searxng", "enabled": True, "query": query, "results": [], "error": "HTTP 500"}
+
+        config = {"name": "searxng", "base_url": "https://searx.example.org"}
+        with mock.patch.object(discover.research, "run_search_provider", side_effect=fake_provider):
+            result = discover.search_open_web("rare silent film", provider=config, limit=6, queries=3, timeout=7)
+        self.assertTrue(result["provider"]["enabled"])
+        self.assertEqual(result["provider"]["name"], "searxng")
+        self.assertEqual(len(result["queries"]), 3)
+        self.assertEqual(result["provider"]["results_count"], 2)
+        self.assertEqual([item["url"] for item in result["results"]], [
+            "https://example.org/page", "https://example.org/other",
+        ])
+        self.assertEqual(result["results"][0]["query"], result["queries"][1])
+        self.assertEqual(result["results"][0]["rank"], 1)
+        self.assertEqual(result["provider"]["queries"][0]["count"], 0)
+        self.assertIn("500", result["provider"]["queries"][0]["error"])
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all(call[1] == 2 for call in calls))
+        self.assertTrue(all(call[2] == 7 for call in calls))
+        self.assertTrue(result["provider"]["errors"])
+        self.assertEqual(result["errors"][0]["source"], "provider:searxng")
+        joined_errors = " ".join(item["message"] for item in result["errors"])
+        self.assertIn("429", joined_errors)
+        self.assertIn("500", joined_errors)
+
+    def test_search_open_web_without_provider_or_with_config_error(self) -> None:
+        with mock.patch.object(discover.research, "run_search_provider", side_effect=AssertionError("must not call")):
+            result = discover.search_open_web("q", provider=None, env={})
+        self.assertFalse(result["provider"]["configured"])
+        self.assertIn("No optional search provider", result["provider"]["note"])
+        self.assertEqual(result["errors"], [])
+        bad = discover.search_open_web("q", provider={"name": "brave", "error": "SOURCE_ANYTHING_BRAVE_API_KEY is not set"})
+        self.assertTrue(bad["provider"]["configured"])
+        self.assertFalse(bad["provider"]["enabled"])
+        self.assertIn("BRAVE", bad["provider"]["note"])
+        self.assertEqual(bad["errors"][0]["source"], "provider:brave")
+
+
+class CrawlDiscoveryTests(unittest.TestCase):
+    def _run(self, routes, *, query="rare restored obscure film footage", seeds=None, **kwargs):
+        transport = FakeTransport(routes)
+        params = dict(
+            seed_urls=seeds or ["https://example.org/post"],
+            use_provider=False,
+            max_pages=6,
+            depth=1,
+            delay=0,
+            transport=transport,
+        )
+        params.update(kwargs)
+        payload = discover.discover_web(query, **params)
+        return payload, transport
+
+    def test_page_extraction_candidates_depth_metadata_and_dedupe(self) -> None:
+        html_page = """<!doctype html><html><head>
+        <title>Obscure Film Restoration</title>
+        <meta name="description" content="restored rare footage from the archive">
+        <meta property="og:site_name" content="Film Vault">
+        <meta property="og:video" content="https://cdn.example.org/og.mp4">
+        </head><body>
+        <video><source src="/media/footage.mp4" type="video/mp4"></video>
+        <iframe src="https://www.instagram.com/someprofile/"></iframe>
+        <img src="/images/hero-restored.jpg" alt="restored film still">
+        <img src="/icons/logo.png" alt="site logo">
+        <img src="https://athena.archive.org/0.gif?kind=track_js" alt="tracking">
+        <a href="/more-footage">more restored footage download</a>
+        <a href="https://www.youtube.com/watch?v=abc123">rare film clip</a>
+        <a href="https://www.instagram.com/someprofile/">Instagram profile</a>
+        <a href="/about">About</a>
+        <a href="/accounts/login">Login</a>
+        </body></html>"""
+        more_page = """<html><head><title>More restored footage</title></head><body>
+        <video src="https://media.example.net/second.mp4"></video>
+        </body></html>"""
+        routes = [
+            ("https://example.org/post", response("https://example.org/post", html_page)),
+            ("https://example.org/more-footage", response("https://example.org/more-footage", more_page)),
+        ]
+        payload, transport = self._run(routes, max_pages=5, depth=1)
+        pages = {page["url"]: page for page in payload["pages"]}
+        self.assertEqual(set(pages), {"https://example.org/post", "https://example.org/more-footage"})
+        post = pages["https://example.org/post"]
+        self.assertEqual(post["title"], "Obscure Film Restoration")
+        self.assertEqual(post["description"], "restored rare footage from the archive")
+        self.assertEqual(post["site_name"], "Film Vault")
+        self.assertEqual(post["embedded_candidates"], 3)  # og + source + hero image
+        self.assertEqual(post["links_found"], 5)
+        self.assertGreaterEqual(post["links_queued"], 1)
+        urls = {item["url"]: item for item in payload["candidates"]}
+        self.assertIn("https://cdn.example.org/og.mp4", urls)
+        self.assertIn("https://example.org/media/footage.mp4", urls)
+        self.assertIn("https://example.org/images/hero-restored.jpg", urls)
+        self.assertIn("https://media.example.net/second.mp4", urls)
+        self.assertIn("https://www.youtube.com/watch?v=abc123", urls)
+        self.assertNotIn("https://example.org/icons/logo.png", urls)
+        self.assertNotIn("https://athena.archive.org/0.gif?kind=track_js", urls)
+        self.assertFalse(any("instagram.com" in url for url in urls))
+        self.assertNotIn("https://example.org/about", urls)
+        shot = urls["https://example.org/media/footage.mp4"]
+        self.assertEqual((shot["kind"], shot["media_kind"], shot["discovered_via"]), ("direct", "video", "embedded"))
+        self.assertIn("matched_terms", shot)
+        self.assertGreaterEqual(shot["score"], urls["https://example.org/images/hero-restored.jpg"]["score"])
+        self.assertEqual(urls["https://example.org/images/hero-restored.jpg"]["media_kind"], "image")
+        self.assertEqual(urls["https://www.youtube.com/watch?v=abc123"]["kind"], "embed")
+        second = urls["https://media.example.net/second.mp4"]
+        self.assertEqual(second["page_url"], "https://example.org/more-footage")
+        ranks = [item["rank"] for item in payload["candidates"]]
+        self.assertEqual(ranks, list(range(1, len(ranks) + 1)))
+        self.assertTrue(any(url.endswith("example.org/robots.txt") for url in transport.urls()))
+        self.assertEqual(payload["provider"]["configured"], False)
+        self.assertIn("using supplied URLs only", payload["provider"]["note"])
+        self.assertEqual(payload["errors"], [])
+        self.assertEqual(payload["stats"]["pages_fetched"], 2)
+
+    def test_cross_site_following_and_same_site_flag(self) -> None:
+        page = '<html><head><title>Obscure film</title></head><body><a href="https://other.example.net/archive-footage">rare archive footage</a></body></html>'
+        other = '<html><head><title>Other archive</title></head><body><video src="https://cdn.example.org/x.mp4"></video></body></html>'
+        routes = [
+            ("https://example.org/post", response("https://example.org/post", page)),
+            ("https://other.example.net/archive-footage", response("https://other.example.net/archive-footage", other)),
+        ]
+        payload, _transport = self._run(routes, depth=1, max_pages=4, same_site_only=True)
+        self.assertEqual({p["url"] for p in payload["pages"]}, {"https://example.org/post"})
+        self.assertNotIn("https://cdn.example.org/x.mp4", {c["url"] for c in payload["candidates"]})
+        payload, _transport = self._run(routes, depth=1, max_pages=4, same_site_only=False)
+        self.assertIn("https://other.example.net/archive-footage", {p["url"] for p in payload["pages"]})
+        self.assertIn("https://cdn.example.org/x.mp4", {c["url"] for c in payload["candidates"]})
+
+    def test_page_budget_depth_zero_and_seed_media_classification(self) -> None:
+        page = '<html><head><title>Rare archive</title></head><body><a href="/deeper">more archive footage</a></body></html>'
+        deeper = '<html><head><title>Deeper</title></head><body><video src="/x.mp4"></video></body></html>'
+        routes = [
+            ("https://example.org/post", response("https://example.org/post", page)),
+            ("https://example.org/deeper", response("https://example.org/deeper", deeper)),
+        ]
+        payload, _ = self._run(routes, depth=0, max_pages=5)
+        self.assertEqual([p["url"] for p in payload["pages"]], ["https://example.org/post"])
+        self.assertEqual(payload["candidates"], [])
+        self.assertEqual(payload["stats"]["pages_queued_left"], 0)
+        payload, transport = self._run(routes + [], seeds=["https://cdn.example.org/direct.mp4"], depth=0, max_pages=2)
+        self.assertEqual(len(payload["pages"]), 0)
+        self.assertEqual(payload["candidates"][0]["url"], "https://cdn.example.org/direct.mp4")
+        self.assertEqual(payload["candidates"][0]["discovered_via"], "seed")
+        self.assertEqual(transport.calls, [])  # direct media seed is listed, not fetched
+
+    def test_media_content_type_endpoint_recognised_without_body(self) -> None:
+        routes = [
+            ("https://example.org/download-stream", response("https://example.org/download-stream", "", content_type="video/mp4")),
+        ]
+        payload, _ = self._run(routes, seeds=["https://example.org/download-stream"], depth=0, max_pages=2)
+        self.assertEqual(len(payload["pages"]), 1)
+        self.assertEqual(payload["pages"][0]["kind"], "media")
+        item = payload["candidates"][0]
+        self.assertEqual((item["kind"], item["media_kind"], item["extension"]), ("direct", "video", ".mp4"))
+        self.assertIn("video/mp4", item["evidence"])
+
+    def test_robots_disallow_and_unavailable_block_origin(self) -> None:
+        allowed_page = response("https://ok.example.org/page", "<html><body><video src='/a.mp4'></video></body></html>")
+        routes = [
+            ("https://ok.example.org/robots.txt", not_found("https://ok.example.org/robots.txt")),
+            ("https://ok.example.org/page", allowed_page),
+            ("https://blocked.example.org/robots.txt", response("https://blocked.example.org/robots.txt", "User-agent: *\nDisallow: /private\n", "text/plain")),
+            ("https://blocked.example.org/private/page", allowed_page),
+            ("https://rate.example.org/robots.txt", not_found("https://rate.example.org/robots.txt", 429)),
+            ("https://rate.example.org/page", allowed_page),
+        ]
+        payload, transport = self._run(
+            routes,
+            seeds=["https://blocked.example.org/private/page", "https://rate.example.org/page", "https://ok.example.org/page"],
+            depth=0,
+            max_pages=5,
+        )
+        self.assertEqual([page["url"] for page in payload["pages"]], ["https://ok.example.org/page"])
+        self.assertNotIn("https://blocked.example.org/private/page", transport.urls())
+        self.assertNotIn("https://rate.example.org/page", transport.urls())
+        reasons = " ".join(item["reason"] for item in payload["skipped"])
+        self.assertIn("robots.txt", reasons)
+        self.assertIn("429", reasons)
+        self.assertIn("https://ok.example.org/a.mp4", {c["url"] for c in payload["candidates"]})
+
+    def test_robots_cache_avoids_refetching(self) -> None:
+        routes = [
+            ("https://example.org/robots.txt", response("https://example.org/robots.txt", "User-agent: *\nAllow: /\n", "text/plain")),
+            ("https://example.org/a", response("https://example.org/a", "<html><body><video src='/a.mp4'></video></body></html>")),
+            ("https://example.org/b", response("https://example.org/b", "<html><body><video src='/b.mp4'></video></body></html>")),
+        ]
+        payload, transport = self._run(routes, seeds=["https://example.org/a", "https://example.org/b"], depth=0, max_pages=4)
+        self.assertEqual(payload["stats"]["pages_fetched"], 2)
+        self.assertEqual(transport.urls().count("https://example.org/robots.txt"), 1)
+
+    def test_fetch_errors_non_html_and_invalid_xml_are_surfaced(self) -> None:
+        routes = [
+            ("https://example.org/missing", not_found("https://example.org/missing")),
+            ("https://example.org/text", response("https://example.org/text", "plain text", content_type="text/plain")),
+            ("https://example.org/feed.xml", response("https://example.org/feed.xml", "<not-a-feed/>", content_type="application/xml")),
+            ("https://example.org/login", response("https://example.org/login", "login", content_type="text/html")),
+            ("https://example.org/challenge", response("https://example.org/challenge", "<html><title>Just a moment...</title><body>checking your browser before accessing</body></html>")),
+        ]
+        payload, transport = self._run(
+            routes,
+            seeds=["https://example.org/missing", "https://example.org/text", "https://example.org/feed.xml", "https://example.org/login", "https://example.org/challenge"],
+            depth=0,
+            max_pages=6,
+        )
+        self.assertEqual(payload["pages"], [])
+        self.assertEqual(payload["candidates"], [])
+        messages = " ".join(item["message"] for item in payload["errors"])
+        self.assertIn("404", messages)
+        self.assertIn("neither a supported feed nor a sitemap", messages)
+        self.assertIn("bot challenge", messages)
+        self.assertTrue(any("non-HTML" in item["reason"] for item in payload["skipped"]))
+        self.assertTrue(any("login" in item["reason"] for item in payload["skipped"]))
+        self.assertNotIn("https://example.org/login", transport.urls())
+        self.assertTrue(payload["stats"]["fetch_errors"] >= 1)
+
+    def test_feed_and_sitemap_discovery(self) -> None:
+        page = """<html><head><title>Rare archive home</title>
+        <link rel="alternate" type="application/rss+xml" href="/feed.xml">
+        <link rel="sitemap" href="/sitemap.xml">
+        </head><body>No direct media here.</body></html>"""
+        feed = """<?xml version="1.0"?><rss version="2.0"><channel><title>Rare archive feed</title>
+        <item><title>Robotic arm archive clip</title><link>https://example.org/episode</link>
+        <enclosure url="https://cdn.example.org/robot.mp4" type="video/mp4"/></item>
+        </channel></rss>"""
+        episode = response("https://example.org/episode", "<html><head><title>Episode</title></head><body><video src='https://cdn.example.org/episode.mp4'></video></body></html>")
+        sitemap = """<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+        <url><loc>https://cdn.example.org/sitemap-clip.mp4</loc></url>
+        <url><loc>https://example.org/robotic-arm-footage</loc><title>Robotic arm footage</title></url>
+        </urlset>"""
+        sitemap_page = response("https://example.org/robotic-arm-footage", "<html><body><video src='https://cdn.example.org/robotic-arm.mp4'></video></body></html>")
+        routes = [
+            ("https://example.org/home", response("https://example.org/home", page)),
+            ("https://example.org/feed.xml", response("https://example.org/feed.xml", feed, "application/rss+xml")),
+            ("https://example.org/sitemap.xml", response("https://example.org/sitemap.xml", sitemap, "application/xml")),
+            ("https://example.org/episode", episode),
+            ("https://example.org/robotic-arm-footage", sitemap_page),
+        ]
+        payload, _transport = self._run(
+            routes,
+            query="robotic arm archive footage",
+            seeds=["https://example.org/home"],
+            depth=1,
+            max_pages=8,
+        )
+        kinds = {page["kind"] for page in payload["pages"]}
+        self.assertIn("feed", kinds)
+        self.assertIn("sitemap", kinds)
+        urls = {c["url"] for c in payload["candidates"]}
+        self.assertIn("https://cdn.example.org/robot.mp4", urls)
+        self.assertIn("https://cdn.example.org/sitemap-clip.mp4", urls)
+        self.assertIn("https://cdn.example.org/episode.mp4", urls)
+        self.assertIn("https://cdn.example.org/robotic-arm.mp4", urls)
+        feed_page = next(page for page in payload["pages"] if page["kind"] == "feed")
+        self.assertEqual(feed_page["published_items"], 1)
+        self.assertEqual(feed_page["title"], "Rare archive feed")
+        sitemap_candidate = next(c for c in payload["candidates"] if c["url"] == "https://cdn.example.org/sitemap-clip.mp4")
+        self.assertEqual(sitemap_candidate["discovered_via"], "sitemap_media")
+
+    def test_seed_feed_and_sitemap_index_same_depth(self) -> None:
+        feed = """<?xml version="1.0"?><rss version="2.0"><channel><title>Direct feed</title>
+        <item><title>Rare train footage</title><link>https://example.org/train-page</link>
+        <enclosure url="https://cdn.example.org/train.mp4" type="video/mp4"/></item></channel></rss>"""
+        index = """<?xml version="1.0"?><sitemapindex><sitemap><loc>https://example.org/child.xml</loc></sitemap></sitemapindex>"""
+        child = """<?xml version="1.0"?><urlset><url><loc>https://example.org/rare-train-footage</loc></url></urlset>"""
+        train = response("https://example.org/train-page", "<html><body><video src='https://cdn.example.org/train-page.mp4'></video></body></html>")
+        train2 = response("https://example.org/rare-train-footage", "<html><body><video src='https://cdn.example.org/train2.mp4'></video></body></html>")
+        routes = [
+            ("https://example.org/feed.xml", response("https://example.org/feed.xml", feed, "application/rss+xml")),
+            ("https://example.org/sitemap-index.xml", response("https://example.org/sitemap-index.xml", index, "application/xml")),
+            ("https://example.org/child.xml", response("https://example.org/child.xml", child, "application/xml")),
+            ("https://example.org/train-page", train),
+            ("https://example.org/rare-train-footage", train2),
+        ]
+        payload, _ = self._run(
+            routes,
+            query="rare train footage",
+            seeds=["https://example.org/feed.xml", "https://example.org/sitemap-index.xml"],
+            depth=1,
+            max_pages=6,
+        )
+        urls = {c["url"] for c in payload["candidates"]}
+        self.assertIn("https://cdn.example.org/train.mp4", urls)
+        self.assertIn("https://cdn.example.org/train-page.mp4", urls)
+        self.assertIn("https://cdn.example.org/train2.mp4", urls)
+        self.assertEqual(payload["stats"]["pages_fetched"], 5)
+
+    def test_render_fallback_and_render_error(self) -> None:
+        page = "<html><head><title>JS player</title></head><body>No static media.</body></html>"
+        routes = [("https://example.org/js", response("https://example.org/js", page))]
+        rendered = {
+            "title": "Rendered title", "final_url": "https://example.org/js", "rendered": True,
+            "candidates": [{"url": "https://cdn.example.org/rendered.mp4", "kind": "direct", "source": "network", "priority": 1, "extension": ".mp4"}],
+        }
+        with mock.patch.object(discover.browser_fetch, "render_page", return_value=rendered) as renderer:
+            payload, _ = self._run(routes, seeds=["https://example.org/js"], depth=0, max_pages=2, render=True)
+        self.assertEqual(renderer.call_count, 1)
+        self.assertEqual(renderer.call_args.kwargs["backend"], None)
+        self.assertTrue(payload["pages"][0]["rendered"])
+        self.assertEqual(payload["pages"][0]["title"], "Rendered title")
+        self.assertIn("https://cdn.example.org/rendered.mp4", {c["url"] for c in payload["candidates"]})
+        self.assertEqual(payload["candidates"][0]["evidence"], "rendered page: network")
+
+        with mock.patch.object(discover.browser_fetch, "render_page", side_effect=RuntimeError("no backend")):
+            payload, _ = self._run(routes, seeds=["https://example.org/js"], depth=0, max_pages=2, render=True)
+        self.assertEqual(payload["candidates"], [])
+        self.assertFalse(payload["pages"][0]["rendered"])
+        self.assertEqual(payload["stats"]["render_errors"], 1)
+        self.assertIn("no backend", payload["errors"][0]["message"])
+
+    def test_provider_seed_metadata_direct_result_and_errors(self) -> None:
+        def fake_provider(config, query, limit, timeout):
+            return {
+                "name": "brave", "enabled": True, "query": query, "error": None,
+                "results": [
+                    {"title": "Direct player result", "url": "https://www.youtube.com/watch?v=vid12345", "snippet": "rare clip", "engine": "brave"},
+                    {"title": "Page result", "url": "https://example.org/page", "snippet": "archive footage", "engine": "brave"},
+                ],
+            }
+
+        html_page = "<html><head><title>Page result</title></head><body><video src='https://cdn.example.org/from-page.mp4'></video></body></html>"
+        routes = [("https://example.org/page", response("https://example.org/page", html_page))]
+        transport = FakeTransport(routes)
+        with mock.patch.object(discover.research, "run_search_provider", side_effect=fake_provider):
+            payload = discover.discover_web(
+                "rare archive footage",
+                provider={"name": "brave", "api_key": "secret-key"},
+                search_limit=6,
+                queries=1,
+                max_pages=4,
+                depth=0,
+                delay=0,
+                transport=transport,
+            )
+        self.assertEqual(payload["provider"]["name"], "brave")
+        self.assertTrue(payload["provider"]["enabled"])
+        self.assertEqual(payload["provider"]["results_count"], 2)
+        self.assertNotIn("secret-key", json.dumps(payload))
+        by_url = {item["url"]: item for item in payload["candidates"]}
+        yt = by_url["https://www.youtube.com/watch?v=vid12345"]
+        self.assertEqual(yt["discovered_via"], "provider_result")
+        self.assertEqual(yt["provider_query"], "rare archive footage")
+        self.assertEqual(yt["provider_rank"], 1)
+        self.assertEqual(yt["provider_engine"], "brave")
+        self.assertEqual(yt["snippet"], "rare clip")
+        self.assertEqual(yt["kind"], "embed")
+        self.assertIn("https://cdn.example.org/from-page.mp4", by_url)
+        page = payload["pages"][0]
+        self.assertEqual(page["provider"]["query"], "rare archive footage")
+        self.assertEqual(page["seed_title"], "Page result")
+
+    def test_direct_archive_org_page_is_crawled_not_treated_as_player(self) -> None:
+        routes = [
+            ("https://archive.org/details/demo", response("https://archive.org/details/demo", "<html><head><title>Archive item</title></head><body><video src='https://archive.org/download/demo/file.mp4'></video></body></html>")),
+        ]
+        payload, _ = self._run(routes, seeds=["https://archive.org/details/demo"], depth=0, max_pages=2)
+        self.assertEqual(len(payload["pages"]), 1)
+        self.assertIn("https://archive.org/download/demo/file.mp4", {c["url"] for c in payload["candidates"]})
+
+    def test_render_markdown_includes_provider_candidates_pages_and_errors(self) -> None:
+        payload = {
+            "query": "rare film",
+            "provider": {"name": "searxng", "configured": True, "enabled": True, "results_count": 2, "queries": [{"query": "q"}], "errors": [], "note": None},
+            "seeds": [{"url": "https://example.org/a"}],
+            "pages": [{"url": "https://example.org/a", "final_url": "https://example.org/a", "title": "A page", "depth": 0, "kind": "page", "embedded_candidates": 1, "links_queued": 0, "description": "A desc"}],
+            "candidates": [{"rank": 1, "url": "https://cdn.example.org/a.mp4", "kind": "direct", "media_kind": "video", "title": "A clip", "score": 4.2, "confidence": 0.71, "discovered_via": "embedded", "evidence": "og:video", "page_url": "https://example.org/a", "page_title": "A page", "reason": "embedded; matched", "provider_query": "q", "provider_rank": 1, "engine": "searxng"}],
+            "errors": [{"source": "fetch", "url": "https://bad.example/", "message": "HTTP 403"}],
+            "skipped": [{"url": "https://skip.example/", "reason": "robots.txt"}],
+            "stats": {"seed_urls": 1, "pages_fetched": 1},
+        }
+        markdown = discover.render_markdown(payload)
+        for needle in ("Open-web discovery — rare film", "searxng", "A clip", "https://cdn.example.org/a.mp4", "A page", "HTTP 403", "robots.txt", "Discovery is evidence"):
+            self.assertIn(needle, markdown)
+        empty = discover.render_markdown({"query": None, "provider": {}, "pages": [], "candidates": [], "errors": [], "skipped": [], "stats": {}, "seeds": []})
+        self.assertIn("_No media candidates found._", empty)
+
+
+class DefaultTransportTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        body_html = gzip.compress(b"<html><body><video src='/clip.mp4'></video></body></html>")
+        routes = {
+            "/robots.txt": (404, "text/plain", b"not found", {}),
+            "/page": (200, "text/html; charset=utf-8", body_html, {"Content-Encoding": "gzip"}),
+            "/media": (200, "video/mp4", b"x" * 200000, {}),
+            "/media-size": (200, "video/mp4", b"x" * 200000, {}),
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+            def do_GET(self):  # noqa: N802
+                status, ctype, body, extra = routes.get(self.path, (404, "text/plain", b"no", {}))
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                for key, value in extra.items():
+                    self.send_header(key, value)
+                self.end_headers()
+                self.wfile.write(body)
+
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.base = f"http://127.0.0.1:{cls.server.server_address[1]}"
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def test_default_transport_media_and_gzip_and_discover_loopback(self) -> None:
+        page = discover.default_http_transport(self.base + "/page")
+        self.assertEqual(page["content_type"], "text/html")
+        self.assertFalse(page["truncated"])
+        self.assertIn("clip.mp4", page["text"])
+        media = discover.default_http_transport(self.base + "/media", max_bytes=1024)
+        self.assertEqual(media["content_type"], "video/mp4")
+        self.assertEqual(media["text"], "")
+        self.assertEqual(media["bytes"], 0)
+        with self.assertRaises(research.FetchError) as ctx:
+            discover.default_http_transport(self.base + "/missing")
+        self.assertEqual(ctx.exception.status, 404)
+
+        payload = discover.discover_web(
+            "rare clip", seed_urls=[self.base + "/page"], use_provider=False,
+            max_pages=2, depth=0, delay=0,
+        )
+        self.assertEqual(payload["errors"], [])
+        self.assertIn(self.base + "/clip.mp4", {c["url"] for c in payload["candidates"]})
+        # 404 robots.txt is treated as allow-all, not as an error.
+        self.assertFalse(any(error.get("source") == "fetch" for error in payload["errors"]))
+
+    def test_default_transport_rejects_403_and_timeout_cleanly(self) -> None:
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+            def do_GET(self):  # noqa: N802
+                self.send_response(403)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(b"forbidden")
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = f"http://127.0.0.1:{server.server_address[1]}/blocked"
+        try:
+            with self.assertRaises(research.FetchError) as ctx:
+                discover.default_http_transport(url, timeout=5)
+            self.assertEqual(ctx.exception.status, 403)
+            self.assertIn("not bypassed", str(ctx.exception))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class DiscoverCliTests(unittest.TestCase):
+    def _run_main(self, argv):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = sa.main(argv)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_discover_help_and_parser_defaults(self) -> None:
+        parser = sa.build_parser()
+        args = parser.parse_args(["discover", "rare", "footage"])
+        self.assertEqual(args.func, sa.cmd_discover)
+        self.assertEqual(args.query, ["rare", "footage"])
+        self.assertEqual(args.limit, discover.DEFAULT_SEARCH_LIMIT)
+        self.assertEqual(args.queries, discover.DEFAULT_QUERIES)
+        self.assertEqual(args.max_pages, discover.DEFAULT_MAX_PAGES)
+        self.assertEqual(args.depth, discover.DEFAULT_DEPTH)
+        self.assertFalse(args.same_site)
+        self.assertFalse(args.render)
+        self.assertFalse(args.no_provider)
+        custom = parser.parse_args([
+            "discover", "--url", "https://example.org/a", "--url-file", "urls.txt", "--limit", "20",
+            "--queries", "4", "--max-pages", "30", "--depth", "2", "--same-site", "--render",
+            "--render-backend", "playwright", "--no-provider", "--timeout", "8", "--delay", "0", "--json",
+        ])
+        self.assertEqual(custom.url, ["https://example.org/a"])
+        self.assertEqual(custom.url_file, ["urls.txt"])
+        self.assertEqual((custom.limit, custom.queries, custom.max_pages, custom.depth), (20, 4, 30, 2))
+        self.assertTrue(custom.same_site and custom.render and custom.no_provider and custom.json)
+        self.assertEqual(custom.render_backend, "playwright")
+
+    def test_cli_no_query_or_provider_exits_two_with_guidance(self) -> None:
+        code, _stdout, stderr = self._run_main(["discover"])
+        self.assertEqual(code, 2)
+        self.assertIn("--url/--url-file", stderr)
+        with mock.patch.object(sa.discover, "provider_config", return_value=None):
+            code, _stdout, stderr = self._run_main(["discover", "rare", "film", "--json"])
+        self.assertEqual(code, 2)
+        self.assertIn("No search provider configured", stderr)
+        self.assertIn("SOURCE_ANYTHING_SEARXNG_URL", stderr)
+
+    def test_cli_file_urls_and_payload_passthrough(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            url_file = Path(tmp) / "hits.txt"
+            url_file.write_text("https://example.org/page\nhttps://example.org/clip.mp4\n", encoding="utf-8")
+            fake_payload = {
+                "query": "rare film", "provider": {"name": None, "configured": False, "enabled": False, "queries": [], "results_count": 0, "errors": [], "note": "No provider"},
+                "seeds": [], "pages": [{"url": "https://example.org/page", "title": "Page"}],
+                "candidates": [], "errors": [], "skipped": [], "stats": {"seed_urls": 2},
+            }
+            with mock.patch.object(sa.discover, "discover_web", return_value=dict(fake_payload)) as run, mock.patch.object(
+                sa.discover, "provider_config", return_value=None
+            ):
+                code, stdout, stderr = self._run_main([
+                    "discover", "rare", "film", "--url-file", str(url_file), "--no-provider", "--json",
+                    "--limit", "12", "--queries", "2", "--max-pages", "8", "--depth", "2", "--same-site",
+                    "--timeout", "6", "--delay", "0", "--render", "--render-backend", "obscura",
+                ])
+            self.assertEqual(code, 0, stderr)
+            payload = json.loads(stdout)
+            self.assertEqual(payload["query"], "rare film")
+            args, kwargs = run.call_args
+            self.assertEqual(args[0], "rare film")
+            self.assertFalse(kwargs["use_provider"])
+            self.assertEqual(kwargs["provider"], None)
+            self.assertEqual(kwargs["search_limit"], 12)
+            self.assertEqual(kwargs["queries"], 2)
+            self.assertEqual(kwargs["max_pages"], 8)
+            self.assertEqual(kwargs["depth"], 2)
+            self.assertTrue(kwargs["same_site_only"])
+            self.assertTrue(kwargs["render"])
+            self.assertEqual(kwargs["render_backend"], "obscura")
+            self.assertEqual([seed["url"] for seed in kwargs["seed_entries"]], ["https://example.org/page", "https://example.org/clip.mp4"])
+            self.assertEqual(kwargs["seed_entries"][0]["source"], "url_file")
+
+    def test_cli_validation_and_bad_url_and_render_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            good = Path(tmp) / "ok.txt"
+            good.write_text("https://example.org/a\n", encoding="utf-8")
+            code, _stdout, stderr = self._run_main(["discover", "--url-file", str(good), "--no-provider", "--limit", "0"])
+            self.assertEqual(code, 2)
+            self.assertIn("--limit", stderr)
+            code, _stdout, stderr = self._run_main(["discover", "--url-file", str(good), "--no-provider", "--depth", "3"])
+            self.assertEqual(code, 2)
+            self.assertIn("--depth", stderr)
+            code, _stdout, stderr = self._run_main(["discover", "--url-file", str(good), "--no-provider", "--timeout", "0"])
+            self.assertEqual(code, 2)
+            self.assertIn("--timeout", stderr)
+            fake_payload = {"query": "rare film", "provider": {}, "seeds": [], "pages": [], "candidates": [], "errors": [], "skipped": [], "stats": {}}
+            with mock.patch.object(sa.discover, "discover_web", return_value=dict(fake_payload)):
+                code, stdout, stderr = self._run_main([
+                    "discover", "rare film", "--url", "ftp://bad.example/x", "--url", "https://example.org/a",
+                    "--no-provider", "--json",
+                ])
+            self.assertEqual(code, 1)
+            payload = json.loads(stdout)
+            self.assertTrue(any("must start with http" in error["message"] for error in payload["errors"]))
+            code, _stdout, stderr = self._run_main(["discover", "rare film", "--no-provider"])
+            self.assertEqual(code, 2)
+            self.assertIn("--no-provider requires seed URLs", stderr)
+            with mock.patch.object(sa.discover, "discover_web", return_value=dict(fake_payload, pages=[{"url": "https://example.org/a", "title": "A"}])):
+                code, stdout, stderr = self._run_main(["discover", "--url-file", str(good), "--no-provider"])
+            self.assertEqual(code, 0, stderr)
+            self.assertIn("Open-web discovery", stdout)
+
+    def test_cli_provider_payload_and_error_exit(self) -> None:
+        with mock.patch.object(sa.discover, "provider_config", return_value={"name": "searxng", "base_url": "https://searx.example.org"}), mock.patch.object(
+            sa.discover, "discover_web", return_value={"query": "q", "provider": {"name": "searxng", "configured": True, "enabled": True, "errors": [], "queries": []}, "seeds": [{"url": "https://example.org"}], "pages": [], "candidates": [], "errors": [], "skipped": [], "stats": {}}
+        ) as run:
+            code, stdout, _stderr = self._run_main(["discover", "q", "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(run.call_args.kwargs["provider"]["name"], "searxng")
+        self.assertEqual(json.loads(stdout)["query"], "q")
+
+
+if __name__ == "__main__":
+    unittest.main()

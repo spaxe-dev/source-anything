@@ -1,8 +1,8 @@
 # Source Anything
 
-**A free, open-source agent skill and CLI that researches, verifies and downloads real footage, images, clips and highlights for any video — with evidence, licence signals and receipts.**
+**A free, open-source agent skill and CLI that searches the open web, researches, verifies and downloads real footage, images, clips and highlights for any video — with evidence, licence signals and receipts.**
 
-Give an agent a beat — a football final, an F1 last lap, a phone launch, a 1960s factory, a cricket century, a scene pack — and Source Anything resolves the entity, discovers official sites and press pages when they are not in its directory, searches YouTube and open archives, scores candidates with evidence, previews real sampled frames/contact sheets for visual verification, downloads the best ones and writes `sources.json` and `CREDITS.md` as it goes.
+Give an agent a beat — a football final, an F1 last lap, a phone launch, a 1960s factory, a cricket century, a scene pack, or an obscure archive reel — and Source Anything searches the open web for it (using the host agent's web search or an optional search provider, then a bounded crawl/media extractor), resolves entities, discovers official sites and press pages when they are not in its directory, searches YouTube and open archives, scores candidates with evidence, previews real sampled frames/contact sheets for visual verification, downloads the best ones and writes `sources.json` and `CREDITS.md` as it goes.
 
 No API keys required. No MCP server. No hosted service. Just a skill an agent can read, a Python 3.9+ stdlib-only CLI (`sa.py`), an optional `yt-dlp` binary it can fetch (SHA-256 verified), optional `ffmpeg`/`ffprobe`, and optional browser rendering with a user-installed Playwright or Obscura backend.
 
@@ -26,9 +26,14 @@ python3 skills/source-anything/scripts/sa.py research "Lewis Hamilton" --limit 8
 # 4. First search: verified candidates grouped by shot angle (candidates only)
 python3 skills/source-anything/scripts/sa.py find "Lewis Hamilton's best shots" --pack motorsport --per-angle 1
 
-# 5. Visually verify a finalist: real sampled frames -> contact sheet + pixel checks (open the JPEG yourself)
+# 5. Open-web discovery: save result URLs from your agent's web search to search-results.txt (or configure a provider), then crawl/extract/rank
+python3 skills/source-anything/scripts/sa.py discover "obscure 1906 archive film" --url-file search-results.txt --json
+
+# 6. Visually verify a finalist: real sampled frames -> contact sheet + pixel checks (open the JPEG yourself)
 python3 skills/source-anything/scripts/sa.py preview "https://www.youtube.com/watch?v=VIDEO_ID" --out previews
 ```
+
+**Agent-first usage.** Install the skill into an agent that reads `SKILL.md` and has web search/browser tools (OpenCode, Claude Code, Codex-style agents, etc.). Ask naturally: *“Use source-anything to find the most obscure real footage of X; search the open web, crawl what you find, download and visually verify it.”* The agent plans the queries, runs its own web search, passes result URLs to `sa.py discover`, picks candidates, downloads them, opens the real-frame contact sheets and records review verdicts. `sa.py` is deterministic tooling — it does not contain an LLM — so the **agent** is the open-web search fan-out; `discover` is the CLI crawler/extractor/ranker it calls. The commands in this README are what the agent (or you, directly) runs under the hood. If you configure `SOURCE_ANYTHING_SEARXNG_URL`, `SOURCE_ANYTHING_BRAVE_API_KEY`/`BRAVE_API_KEY` or `SOURCE_ANYTHING_TAVILY_API_KEY`/`TAVILY_API_KEY` (environment or project `.env`), `sa.py discover "query"` can also perform query-expanded search itself.
 
 `research` resolves named entities via Wikipedia/Wikidata (aliases, official website, YouTube channel, social handles; a YouTube channel fallback from Wikipedia external links fills `entity.youtube` when Wikidata P2397 is missing) and probes official sites for press/media pages, sitemaps, feeds and embedded media. Generic/b-roll and vague news-event requests are classified separately and return honest leads without entity resolution or official-site probing; historical/named events with a clear date/entity phrase (for example "Apollo 11 Moon landing 1969" or "1906 San Francisco earthquake") attempt resolution but only accept near-exact, high-coverage Wikipedia titles whose page type is a historical event, disaster, mission, film or similar — sports clubs, organisations and unrelated people are rejected. Search matches need title-token, type/context corroboration and are flagged or rejected when weak or ambiguous. Probable-official fallback sites (Wikipedia external links, never confirmed official) report skipped reasons and counts in `skipped_sites`/stats; `--probe-probable-official` strictly probes only subject-relevant seed URLs/links on them. Every candidate carries `auto_download`, `role` (`download_candidate` or `lead`), `relevance`, and preserved `page_title` / `page_origin` evidence; `download_candidates` is a list of candidate dicts (same schema as `candidates`, filtered to `auto_download: true`):
 
@@ -89,10 +94,11 @@ source-anything/
 └── skills/source-anything/
     ├── SKILL.md                      # the agent workflow
     ├── DISCLAIMER.md                 # copy shipped inside the installed skill
-    ├── references/                   # research, verification, open search, sources, sports, playbooks,
-    │                                 # download reliability, optional browser, licence signals & provenance
+    ├── references/                   # open web, research, verification, open search, sources, sports,
+    │                                 # playbooks, download reliability, optional browser, licence signals
     └── scripts/
-        ├── sa.py                     # research · find · preview · review · download · inspect · doctor
+        ├── sa.py                     # research · find · discover · preview · review · download · inspect · doctor
+        ├── discover.py               # open-web search fan-out, robots-aware crawl, embedded/feed media extraction
         ├── research.py               # entity resolution + official-site discovery
         ├── verify.py                 # intent parsing, confidence/signals, deep captions/chapters
         ├── visual.py                 # real-frame extraction, contact sheets, pixel checks, review records
@@ -103,31 +109,39 @@ source-anything/
         └── scout.py                  # keyless open-archive search
 ```
 
-## Try these
+## Try these (CLI examples the agent runs)
 
-1. **Research-first for a subject not in the source directory**
+This is a demonstration list of what the agent invokes under the hood, not a separate end-user flow. You normally ask the agent for footage in natural language and it chooses among these lanes (starting with open-web discovery for obscure subjects).
+
+1. **Open-web discovery for obscure media** — save your agent's web-search results (or paste URLs/Markdown/JSON into a file) and crawl/extract/rank them, or use a configured provider to run expanded queries:
+   ```bash
+   python3 skills/source-anything/scripts/sa.py discover "obscure 1906 archive film" --url-file search-results.txt --depth 1 --max-pages 15 --json
+   python3 skills/source-anything/scripts/sa.py discover --url "https://museum.example.org/collection" --query "rare film" --render
+   python3 skills/source-anything/scripts/sa.py discover "obscure 1906 archive film" --queries 3 --limit 15 --json   # provider required
+   ```
+2. **Research-first for a subject not in the source directory**
    ```bash
    python3 skills/source-anything/scripts/sa.py research "Apollo 11" --json
    python3 skills/source-anything/scripts/sa.py find "Apollo 11" --research --sources nasa,archive --kind video --download-open 1
    python3 skills/source-anything/scripts/sa.py find "Apollo 11" --research --download-research 1
    ```
-2. **Lewis Hamilton's best shots, verified and downloaded**
+3. **Lewis Hamilton's best shots, verified and downloaded**
    ```bash
    python3 skills/source-anything/scripts/sa.py find "Lewis Hamilton's best shots" --pack motorsport --deep --research --download 2
    ```
-3. **Cricket, football, rugby, basketball, generic b-roll** — custom angles or a built-in pack; pass extra intent constraints without polluting search:
+4. **Cricket, football, rugby, basketball, generic b-roll** — custom angles or a built-in pack; pass extra intent constraints without polluting search:
    ```bash
    python3 skills/source-anything/scripts/sa.py find "India vs Australia 2023 World Cup final" --angles "wicket,celebration,crowd" --download 2
    python3 skills/source-anything/scripts/sa.py find "football" --pack football --words "not soccer, 2024" --deep
    python3 skills/source-anything/scripts/sa.py find "rainy city street at night b-roll" --pack broll --angles "rain,neon" --deep --download 1
    ```
-4. **Editor-ready clip with guardrails** — H.264/AAC preference, codec fields, size/duration caps, section clipping, optional transcode:
+5. **Editor-ready clip with guardrails** — H.264/AAC preference, codec fields, size/duration caps, section clipping, optional transcode:
    ```bash
    python3 skills/source-anything/scripts/sa.py download "https://www.youtube.com/watch?v=VIDEO_ID" \
      --section 00:04:25-00:04:43 --max-height 1080 --max-duration 600 --max-mb 250 --out footage/clip
    python3 skills/source-anything/scripts/sa.py download "https://example.org/clip.webm" --transcode h264 --out footage/clip
    ```
-5. **Real-frame preview and visual review** — inspect decoded frames, not just titles/metadata. Downloads auto-generate contact sheets when ffmpeg/ffprobe are on PATH; `preview` samples real frames before downloading; `review` records the verdict after you open the sheet:
+6. **Real-frame preview and visual review** — inspect decoded frames, not just titles/metadata. Downloads auto-generate contact sheets when ffmpeg/ffprobe are on PATH; `preview` samples real frames before downloading; `review` records the verdict after you open the sheet:
    ```bash
    python3 skills/source-anything/scripts/sa.py preview "https://www.youtube.com/watch?v=VIDEO_ID" --out previews --samples 6 --columns 3
    python3 skills/source-anything/scripts/sa.py preview "URL" --out previews --start 10 --end 20 --frame-width 320
@@ -135,7 +149,7 @@ source-anything/
    python3 skills/source-anything/scripts/sa.py review footage/clip --file clip.mp4 --verdict pass \
      --matches "raw moonwalk, Apollo 11, 1969" --notes "6 frames checked; no watermark" --reviewer agent
    ```
-6. **Embedded press pages, and optional JS rendering** — static HTML extraction is free; `--render` needs a user-installed backend:
+7. **Embedded press pages, and optional JS rendering** — static HTML extraction is free; `--render` needs a user-installed backend:
    ```bash
    python3 skills/source-anything/scripts/sa.py inspect "https://example.com/launch"
    python3 skills/source-anything/scripts/sa.py download "https://example.com/launch" --embedded --limit 2 --out footage/launch
@@ -239,6 +253,27 @@ Searches YouTube (yt-dlp flat search) and the keyless open sources (Wikimedia Co
 | `--limit N` | `1` | Embedded/render candidates to pull (`--embedded` or `--render`). |
 | `--no-install` | off | Do not auto-install `yt-dlp`. |
 
+### `discover QUERY [--url URL ...]` — search/crawl the open web for media
+
+Turns your agent's web-search result URLs (`--url`, `--url-file`) or a configured provider's query-expanded results into ranked media candidates. Fetches a bounded set of HTML pages, RSS/Atom feeds and XML sitemaps with robots.txt respected and per-host delay, extracts embedded/direct media, player iframes, feed enclosures, sitemap media and image links, dedupes/merges and ranks candidates. It lists URLs only; pass them to `preview`/`download`.
+
+| Flag | Default | What it does |
+|---|---|---|
+| `QUERY ...` | — | Subject/query for provider search expansion and relevance ranking; optional with explicit seeds. |
+| `--url URL` | — | Seed page/media URL (repeatable), e.g. from your agent's web search. |
+| `--url-file PATH` | — | File of URLs, pasted search text, Markdown links or JSON search results (`-` reads stdin; repeatable). |
+| `--limit N` | `15` | Max web-search results collected (`1-50`). |
+| `--queries N` | `3` | Expanded provider queries (`1-4`). |
+| `--max-pages N` | `15` | Max HTML/feed/sitemap URLs fetched (`1-40`). |
+| `--depth N` | `1` | Follow relevant links from seeds up to N hops (`0-2`). |
+| `--same-site` | off | Follow only same-site pages; strongly relevant cross-site pages are eligible by default. |
+| `--render` / `--render-backend NAME` | off / `auto` | Render JS-only pages with an optional user-installed Playwright or Obscura backend. |
+| `--no-provider` | off | Ignore configured provider; crawl only supplied URLs. |
+| `--timeout SECONDS` / `--delay SECONDS` | `15` / `0.25` | Per-request timeout and minimum delay between same-host requests (`0` disables delay). |
+| `--json` | off | Emit machine-readable JSON (provider summary, seeds, pages, ranked candidates, errors, skipped, stats, limits). |
+
+Provider setup (`SOURCE_ANYTHING_SEARXNG_URL`, `SOURCE_ANYTHING_BRAVE_API_KEY`/`BRAVE_API_KEY`, `SOURCE_ANYTHING_TAVILY_API_KEY`/`TAVILY_API_KEY`, `SOURCE_ANYTHING_SEARCH_PROVIDER`) and the full crawl/extraction/query-recipe details are in [open-web.md](skills/source-anything/references/open-web.md). No search-engine HTML is scraped: without a provider or supplied URLs, `discover` gives guidance and exits 2.
+
 ### `preview TARGET [TARGET ...]` — real frames, contact sheets and pixel checks
 
 Extracts real decoded frames with ffmpeg/ffprobe from local files, direct media URLs or yt-dlp-supported video URLs, writes timestamped JPEGs plus a contact-sheet grid under `<out>/previews/<slug>-<hash>/`, probes decoded dimensions/duration/codecs and measures objective pixel properties (dark/black frames, very low detail, near-static/freeze, letterbox/pillarbox bars). JSON/Markdown include frame timestamps, `sheet_sha256`, decoded `media` and `mechanical` warnings. URL targets download up to three short low-resolution preview segments (≤480p) to sample actual frames; when unavailable (or with `--thumbnail-only`) it fetches the uploader thumbnail and clearly marks the evidence `thumbnail_only` — uploader artwork is **not** video frames. A local file inside a folder with `sources.json` is attached to its manifest entry automatically. Flags: `--out DIR` (default `previews`), `--samples N` (1–12, default 6), `--columns N` (1–4, default 3), `--frame-width PX` (160–960, default 320), `--start SECONDS`, `--end SECONDS`, `--thumbnail-only`, `--no-install`, `--json`. The agent/person must open and inspect the contact sheet: the CLI has no semantic vision model.
@@ -257,6 +292,7 @@ Records the result of inspecting a downloaded asset's contact sheet in `sources.
 
 ## How it works
 
+- **Search the open web.** `discover.py` + `sa.py discover` is the wide-net lane for obscure media beyond fixed APIs: agent-native web-search results (or optional SearXNG/Brave/Tavily query expansion) feed a bounded, robots-respecting crawl of pages, feeds and sitemaps, which extracts embedded/direct media, players, enclosures and image links and ranks candidates. It never scrapes Google/Bing/DuckDuckGo, bypasses logins/challenges/robots, or crawls social profile pages; host-agent search supplies the breadth and `discover` supplies the extraction/ranking. Details: [open-web.md](skills/source-anything/references/open-web.md).
 - **Research first.** `research.py` resolves named entities via Wikipedia/Wikidata (aliases, official website P856, YouTube channel, social handles, plus a YouTube channel fallback from Wikipedia external links when P2397 is missing), skips entity resolution/site probing for vague news-event and generic/b-roll requests while still resolving historical/named events with near-exact event-type titles, requires corroborated matches, then probes official sites for press/media pages, sitemaps and feeds. Fallback domains need an entity-name link in the domain or URL and are blocklisted for archives, news aggregators, government labs and unrelated institutions; skipped probable-official sites are reported with reason/count, and `--probe-probable-official` strictly probes only subject-relevant seed URLs/links. It respects robots.txt, caps requests/pages/bytes, short-circuits blocked/TLS-broken/oversized probes, groups repeated probe errors with one prefix, and never bypasses blocks. Research media is harvested only from subject-relevant pages, keeps page-title/origin evidence, and auto-downloads only with confirmed official evidence plus a relevance match. The directory in `sources.md` remains a seed list for sources that are hard to discover automatically.
 - **Search wide.** `find` queries YouTube, Wikimedia Commons, Openverse, Internet Archive, NASA, optional key-gated stock providers and (with `--research`) discovered official pages. Open queries support variants, multilingual stopwords, langlink expansion, title-first Archive search, identifier/title dedupe, licence/quality-aware ranking (known open licences and better resolution/duration first) and partial-error reporting. Keyless automated coverage is lanes 2 and 4; without stock keys the CLI prints a lane-3 stock-search prompt with citation/licence caveats. Failures are reported, not hidden.
 - **Verify evidence.** `verify.py` classifies a request as entity, event/news or generic footage; event/issue/month terms become soft signals while explicit `--words` constraints stay hard. It parses aliases/demonyms, years/seasons, model numbers, matchups, exclusions, sport code, angle (including event synonyms and agency angle softening) and duration expectations, then scores each candidate with confidence + human-readable signals (verified news agencies/official channels, archive/institution prior across domains, product/tech brand channels, resolution and low-value title/channel/kids flags). Wrong-entity/season/sport/gender mismatches cap confidence at 0.60; candidates are never hidden. Finalist metadata is probed metadata-only (`--skip-download`: resolution, categories, tags, channel, uploader_id, description, verified flag) and reported with a reason; candidates are classified as news/agency, archive/institution, kids/edutainment/animation, commentary/OSINT/analysis, stock or other. Event/news auto-download requires an authentic source (known agency/archive/official channel) and skips commentary with a clear reason unless `--download-commentary` overrides it; kids/edutainment is demoted/blocked for factual/history queries. `--deep` reads chapters/public captions (metadata/subtitles only) for finalists, ignores generic chapter labels, and keeps missing/unavailable deep evidence neutral. **Metadata is evidence, not visual verification.**
@@ -264,11 +300,11 @@ Records the result of inspecting a downloaded asset's contact sheet in `sources.
 - **Download reliably.** Static HTML extraction handles Open Graph/Twitter, JSON-LD, `<video>/<source>`, JWPlayer, video.js, Brightcove, lazy attributes and inline configs. `--render` is optional. Direct downloads use pure Python with Range resume/retries, a descriptive policy-compliant User-Agent (`SOURCE_ANYTHING_CONTACT`/`SOURCE_ANYTHING_WEB_UA`), bounded `Retry-After` waits with jitter, and clean rate-limit errors. With `--section`, native partial engines (`partial.py`) preflight HTTP Range and fetch only the MP4 sample ranges, HLS segments or DASH SegmentTemplate segments covering the requested interval, then rebuild/remux the clip; `section_bytes_transferred`, `section_requests`, `section_engine`, `section_aligned_start/end`, `section_exact` and `section_keyframe_aligned` are recorded. yt-dlp + ffmpeg remain the fallback for other formats and for unsupported containers. yt-dlp prefers H.264/AAC with ffmpeg and records actual codecs; transient 403/5xx/network failures get one bounded retry before falling through. Every successful file is immediately merged into `sources.json` and `CREDITS.md` with readable titles/origin provenance; generated filenames normalize fullwidth/awkward punctuation (`：`, `｜`, etc.) and avoid overwriting existing files. All paths enforce size caps and clean partials. Errors are concise one-line summaries by default (set `SOURCE_ANYTHING_VERBOSE=1` for raw diagnostics); login/sign-in/challenge URLs are skipped and reported, never followed, and repeated research page errors are grouped so install guidance appears once.
 - **Record carefully.** Structured licence signals record SPDX-like IDs where unambiguous, plus scope (media-level/page-level/platform-metadata/unknown), confidence, source and reason. Page-level links never become primary evidence for an embedded player video. Signals are not clearance; the user decides.
 
-The agent-facing workflow is in [SKILL.md](skills/source-anything/SKILL.md), backed by [research-playbook.md](skills/source-anything/references/research-playbook.md), [verification.md](skills/source-anything/references/verification.md), [open-search.md](skills/source-anything/references/open-search.md), [sources.md](skills/source-anything/references/sources.md), [sports.md](skills/source-anything/references/sports.md), [search-playbooks.md](skills/source-anything/references/search-playbooks.md), [download-reliability.md](skills/source-anything/references/download-reliability.md), [optional-browser.md](skills/source-anything/references/optional-browser.md) and [rights.md](skills/source-anything/references/rights.md).
+The agent-facing workflow is in [SKILL.md](skills/source-anything/SKILL.md), backed by [open-web.md](skills/source-anything/references/open-web.md), [research-playbook.md](skills/source-anything/references/research-playbook.md), [verification.md](skills/source-anything/references/verification.md), [open-search.md](skills/source-anything/references/open-search.md), [sources.md](skills/source-anything/references/sources.md), [sports.md](skills/source-anything/references/sports.md), [search-playbooks.md](skills/source-anything/references/search-playbooks.md), [download-reliability.md](skills/source-anything/references/download-reliability.md), [optional-browser.md](skills/source-anything/references/optional-browser.md) and [rights.md](skills/source-anything/references/rights.md).
 
 ## What it does not do yet
 
-- **Research is bounded official-site discovery, not open-ended web browsing.** It resolves entities via Wikipedia/Wikidata and probes a few official pages, sitemaps and feeds; it does not crawl the web, log in or run JavaScript (use `--render` or the host agent's browser for JS-only press rooms). Without an optional search provider key/instance, leads outside the official site are limited to its links and the source directory.
+- **Open-web discovery is bounded, not a complete web index.** `discover` depends on URLs from your host agent's web search or a configured search provider (SearXNG/Brave/Tavily; env or project `.env`). Source Anything does not scrape search-engine HTML and has no bundled web index. Crawling is capped by `--max-pages`/`--depth`, respects robots.txt and host delay, stops on blocks/challenges/logins, skips social profile pages, and uses static HTML/feed/sitemap extraction plus an optional user-installed renderer for JS-only pages. Link/relevance scoring is heuristic; supply more queries/URLs and inspect pages/candidates yourself. Discovery lists candidates only — it does not verify identity, quality or licence.
 - **Verification combines metadata heuristics with real-frame evidence, but semantic judgement is not automated.** Confidence/signals, content-type classification and `--deep` use titles, channels, descriptions, durations, format metadata, chapters and English captions; those tables are hand-tuned and can miss niche or non-English cases. Frame evidence (`preview`/auto contact sheets/`review`) is real decoded pixels and mechanical warnings, but the CLI has no semantic vision model or audio analysis: identity, kit/year, subject relevance and watermark judgement require the agent or person to open the contact sheet and record a verdict. URL previews sample low-resolution preview segments; when frame sampling fails it falls back to `thumbnail_only` (uploader artwork, clearly warned) rather than claiming frame evidence. Without ffmpeg/ffprobe, downloads record `visual.evidence_type: unavailable` and no frames are extracted. Mechanical checks can flag blank/static/blurred/letterboxed frames but cannot prove a clip is the right shot or good-looking. Alias/event/agency/archive/kids/commentary patterns are approximate. Clickbait, mislabelled clips, static cards with normal titles and non-English titles can still fool metadata ranking — preview and review frames. Auto-download gates (including the event/news authentic-source requirement and `--download-commentary` override) are selection preferences, not a restriction on explicit downloads or a licence judgement.
 - **Open archives remain noisy and rate-limited.** Openverse may return `429`, Wikimedia CirrusSearch can be busy (retried up to five attempts with Retry-After-aware 2/4/8/16s backoff and jitter, then bounded MediaSearch/title/category/Wikipedia-Wikidata fallbacks; fallback use or combined failure is surfaced), Archive full-text is noisy (mitigated by title-first search, fallbacks, metadata enrichment and title/proximity gates) and NASA renditions vary in size. Failures are surfaced. Known-licence ranking is a preference from declared metadata, not clearance; unknown-licence results stay visible and explicit downloads are allowed.
 - **Stock lane needs optional keys or agent search.** Pexels, Pixabay and Unsplash use official APIs only when `PEXELS_API_KEY`/`PIXABAY_API_KEY`/`UNSPLASH_ACCESS_KEY` (or `UNSPLASH_API_KEY`) are set in the environment or a project `.env` (environment values win; `.env` is in `.gitignore`); there is no keyless stock-video API integrated. Mixkit/Coverr remain site-search leads through the printed prompt. Run `doctor --check-stock` to see configured/missing providers. Direct Wikimedia downloads use a descriptive UA and stop cleanly on long `Retry-After` waits rather than working around them.
@@ -282,7 +318,7 @@ Full list with mitigations: [docs/limitations.md](docs/limitations.md).
 
 ## Evals and CI
 
-- `python3 -m unittest discover -s tests -v` — offline unit/integration tests (no external network; local loopback fixtures only).
+- `python3 -m unittest discover -s tests -v` — offline unit/integration tests (no external network; local loopback fixtures only), including open-web discovery/crawl/extraction tests.
 - `python3 scripts/check_docs.py` — relative links, byte-identical DISCLAIMER copies, version alignment, SKILL frontmatter, CLI flag documentation, no-gatekeeping scan.
 - `python3 scripts/run_evals.py` — offline fixture regression baseline; `--check-fixtures` runs loopback CLI checks; `--mode live` is the opt-in, metadata-only live baseline.
 - `.github/workflows/ci.yml` — Ubuntu 24.04/macOS/Windows × Python 3.9/3.12/3.14; offline tests, syntax checks, docs checks, offline evals with thresholds.

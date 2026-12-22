@@ -52,7 +52,7 @@ SKILL_REL = "skills/source-anything/SKILL.md"
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 META_FLAGS = {"--help", "--version"}
-SA_SUBCOMMANDS = ("find", "download", "inspect", "doctor", "research", "preview", "review")
+SA_SUBCOMMANDS = ("find", "download", "inspect", "doctor", "research", "discover", "preview", "review")
 
 # Lines containing these patterns are reported unless a clear negation precedes them.
 GATEKEEPING_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
@@ -515,7 +515,7 @@ def check_gatekeeping(root: Path) -> Dict[str, Any]:
             continue
         scanned += 1
         details.extend(_scan_text_for_gatekeeping(rel, md.read_text(encoding="utf-8")))
-    for rel in (SA_REL, SCOUT_REL, "skills/source-anything/scripts/embed.py", "scripts/run_evals.py"):
+    for rel in (SA_REL, SCOUT_REL, "skills/source-anything/scripts/embed.py", "skills/source-anything/scripts/discover.py", "scripts/run_evals.py"):
         path = root / rel
         if path.is_file():
             scanned += 1

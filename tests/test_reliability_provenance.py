@@ -401,7 +401,7 @@ class YtdlpRetryAndErrorTests(unittest.TestCase):
                 "Apollo 11", sources=["youtube"], download_n=1, out_dir=str(out), allow_install=False
             )
         self.assertEqual(self._attempts(), 2)
-        sleeper.assert_called_once()
+        self.assertIn(mock.call(1.0), sleeper.call_args_list)
         self.assertEqual(len(payload["downloads"]), 1)
         self.assertEqual(payload["downloads"][0]["entry"]["title"], "Fake Clip")
         self.assertTrue((out / "sources.json").exists())
