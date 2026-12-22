@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import hashlib
 import http.client
 import json
@@ -39,6 +40,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -257,6 +259,89 @@ class DurationLimitError(RuntimeError):
     """A download exceeded --max-duration and its output was removed."""
 
 
+class SourceAnythingInterrupted(KeyboardInterrupt):
+    """Raised by the CLI SIGINT/SIGTERM handler so cleanup/finally blocks run."""
+
+    def __init__(self, signum: Optional[int] = None):
+        self.signum = signum
+        super().__init__(f"interrupted by signal {signum}" if signum else "interrupted")
+
+
+def _interrupt_signal_handler(signum: Any, frame: Any) -> None:
+    raise SourceAnythingInterrupted(int(signum) if isinstance(signum, int) else None)
+
+
+@contextlib.contextmanager
+def _install_signal_handlers():
+    """Install SIGINT/SIGTERM handlers for the CLI call and restore afterwards."""
+    previous: dict[Any, Any] = {}
+    for name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            previous[sig] = signal.getsignal(sig)
+            signal.signal(sig, _interrupt_signal_handler)
+        except (ValueError, OSError, RuntimeError):
+            previous.pop(sig, None)
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError, RuntimeError):
+                pass
+
+
+def _signal_name(signum: Any) -> str:
+    try:
+        return signal.Signals(int(signum)).name
+    except (TypeError, ValueError):
+        return "SIGINT"
+
+
+def _interrupted_exit_code(exc: BaseException) -> int:
+    signum = getattr(exc, "signum", None)
+    if isinstance(signum, int):
+        return 128 + signum
+    return 130
+
+
+def _is_partial_artifact_name(name: str) -> bool:
+    lowered = (name or "").lower()
+    return (
+        lowered.endswith(".part")
+        or ".part-frag" in lowered
+        or ".part." in lowered
+        or lowered.endswith(".ytdl")
+    )
+
+
+def _cleanup_stale_parts(target_dir: Any) -> list[str]:
+    """Remove leftover partial download artifacts from an output directory."""
+    directory = Path(target_dir).expanduser()
+    removed: list[str] = []
+    try:
+        entries = sorted(directory.iterdir(), key=lambda entry: entry.name)
+    except OSError:
+        return removed
+    for entry in entries:
+        try:
+            if entry.is_file() and _is_partial_artifact_name(entry.name):
+                entry.unlink()
+                removed.append(entry.name)
+        except OSError:
+            pass
+    return removed
+
+
+def _resolve_find_out_dir(subject: str, out_dir: Any) -> Path:
+    if out_dir:
+        return Path(out_dir).expanduser().resolve()
+    return (Path.cwd() / "footage" / (slugify(subject) or "subject")).resolve()
+
+
 class DirectDownloadError(RuntimeError):
     """A failed direct-media fetch.
 
@@ -464,9 +549,9 @@ def _research_size_estimate(candidate: dict) -> dict:
     )
 
 
-def _resolution_gate_reason(label: str, min_height: int) -> str:
+def _resolution_gate_reason(label: str, min_height: int, *, archive_hint: bool = True) -> str:
     reason = f"resolution {label} below --min-height {int(min_height)}px"
-    if int(min_height) > verify.ARCHIVE_MIN_HEIGHT:
+    if archive_hint and int(min_height) > verify.ARCHIVE_MIN_HEIGHT:
         reason += "; use --min-height 480 (or 720) for archive footage"
     return reason
 
@@ -693,6 +778,7 @@ def _looks_like_filename_or_url(value: str) -> bool:
 def _readable_media_title(title: Optional[str], url: Optional[str] = None, fallback: str = "") -> str:
     """Return a human-readable title from metadata, URL or filename fallbacks."""
     candidate = _one_line(title, 200)
+    candidate = re.sub(r"(?i)^file\s*:\s*", "", candidate).strip()
     if candidate and not _looks_like_filename_or_url(candidate):
         if candidate.count(" ") <= 10 and re.search(r"\s[0-9a-f]{8,}$", candidate, re.IGNORECASE):
             candidate = re.sub(r"\s[0-9a-f]{8,}$", "", candidate, flags=re.IGNORECASE).strip()
@@ -706,10 +792,10 @@ def _readable_media_title(title: Optional[str], url: Optional[str] = None, fallb
             source = ""
     if not source:
         source = _one_line(title, 200) or _one_line(fallback, 200)
-    human = _humanize_slug(source)
+    human = re.sub(r"(?i)^file\s*:\s*", "", _humanize_slug(source)).strip()
     if human:
         return human
-    return _one_line(fallback, 200) or "Unknown"
+    return re.sub(r"(?i)^file\s*:\s*", "", _one_line(fallback, 200)).strip() or "Unknown"
 
 
 def _human_hostname(url: Optional[str]) -> str:
@@ -1176,9 +1262,18 @@ def _warn_if_not_editor_ready(path: Any, media: dict) -> None:
 # visual evidence and review
 # --------------------------------------------------------------------------
 
-def _visual_preview_dir(base_dir: Path, key: str, label: Optional[str] = None) -> Path:
-    """Deterministic preview folder for one file/URL target under base_dir/previews."""
+def _visual_preview_dir(
+    base_dir: Path, key: str, label: Optional[str] = None, variant: Optional[str] = None
+) -> Path:
+    """Deterministic preview folder for one file/URL target under base_dir/previews.
+
+    ``variant`` adds a suffix (e.g. ``thumbnail``) so thumbnail-only evidence
+    never shares or overwrites a folder holding sampled video frames.
+    """
     slug = visual.slugify(label or key, max_len=40)
+    if variant:
+        variant_slug = visual.slugify(variant, max_len=16)
+        slug = f"{slug[: max(1, 40 - len(variant_slug) - 1)].rstrip('-')}-{variant_slug}"
     digest = hashlib.sha1(str(key).encode("utf-8", errors="replace")).hexdigest()[:6]
     return base_dir / "previews" / f"{slug}-{digest}"
 
@@ -1526,6 +1621,11 @@ def _auto_download_gate(
         quality = verify.quality_info(candidate, intent)
     resolution = quality.get("resolution") or {}
     height = resolution.get("height")
+    archive_hint = not (
+        intent is not None
+        and getattr(intent, "kind", None) == "generic"
+        and not getattr(intent, "archive", False)
+    )
     if min_height and int(min_height) > 0:
         if isinstance(height, (int, float)) and not isinstance(height, bool) and height > 0:
             if int(height) < int(min_height):
@@ -1533,7 +1633,7 @@ def _auto_download_gate(
                 label = resolution.get("label") or (
                     f"{width}x{int(height)}" if width else f"{int(height)}p"
                 )
-                reasons.append(_resolution_gate_reason(label, int(min_height)))
+                reasons.append(_resolution_gate_reason(label, int(min_height), archive_hint=archive_hint))
         else:
             notes.append("resolution unknown; --min-height could not be verified")
     if intent is not None:
@@ -1576,10 +1676,16 @@ def _auto_download_gate(
     if "misleading_resolution" in blocking:
         claimed = resolution.get("claimed") or "a higher resolution"
         shown = resolution.get("label") or (f"{int(height)}p" if height else "lower resolution")
-        reasons.append(
-            f"misleading resolution claim: title claims {claimed} but metadata reports {shown}; "
-            "check frames or fetch explicitly with `sa.py download URL`"
-        )
+        if verify.misleading_resolution_is_egregious(resolution.get("claimed_height"), height):
+            reasons.append(
+                f"misleading resolution claim: title claims {claimed} but metadata reports {shown}; "
+                "check frames or fetch explicitly with `sa.py download URL`"
+            )
+        else:
+            notes.append(
+                f"misleading resolution claim noted: title claims {claimed} but metadata reports {shown}; "
+                "title overclaim is penalised in ranking but not blocked at this height"
+            )
     duration = candidate.get("duration")
     if max_duration and isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration > max_duration:
         reasons.append(f"duration {human_duration(duration)} exceeds --max-duration {max_duration}s")
@@ -2697,6 +2803,10 @@ def _commons_context_for_url(
     return _fetch_source_page_context(page, timeout=timeout, retries=retries)
 
 
+def _signal_confidence_rank(value: Any) -> int:
+    return {"high": 3, "medium": 2, "low": 1}.get(str(value or "").strip().lower(), 0)
+
+
 def _apply_source_page_context(entry: dict, context: Optional[dict]) -> None:
     """Merge fetched source-page provenance and page-level signals into a manifest entry.
 
@@ -2738,6 +2848,7 @@ def _apply_source_page_context(entry: dict, context: Optional[dict]) -> None:
                 or current_creator in publisher_like
                 or _is_cdn_host(_human_hostname(current_creator))
                 or current_creator.lower().startswith("unknown")
+                or re.match(r"^(?:https?:)?//\S+$", current_creator, re.I)
             ):
                 entry["creator"] = context_creator
         elif not current_creator or current_creator == current_publisher:
@@ -2778,12 +2889,32 @@ def _apply_source_page_context(entry: dict, context: Optional[dict]) -> None:
         if not isinstance(primary, dict) or not licensing._has_evidence(primary):
             return
     page_signals = licensing.merge_signals(primary, signals)
-    if not _entry_has_primary_signal(entry):
-        entry.update(licensing.entry_fields(primary, page_signals))
-        if not entry.get("license_url"):
+    existing_primary = (
+        licensing.signal_from_entry(entry) if _entry_has_primary_signal(entry) else None
+    )
+    promote_page_signal = bool(
+        existing_primary
+        and primary
+        and str(existing_primary.get("source") or "").startswith("open-source:")
+        and primary.get("scope") == "page-level"
+        and primary.get("rights_basis") == "underlying-work"
+        and _signal_confidence_rank(primary.get("confidence"))
+        > _signal_confidence_rank(existing_primary.get("confidence"))
+    )
+    if not _entry_has_primary_signal(entry) or promote_page_signal:
+        combined = page_signals
+        if promote_page_signal and existing_primary:
+            combined = licensing.merge_signals(
+                primary,
+                signals,
+                [existing_primary],
+                entry.get("license_signals") or [],
+            )
+        entry.update(licensing.entry_fields(primary, combined))
+        if not entry.get("license_url") or promote_page_signal:
             entry["license_url"] = primary.get("url") or context.get("license_url")
         entry["license"] = _legacy_signal_text(primary)
-        if len(page_signals) > 1:
+        if len(combined) > 1:
             _append_secondary_license_note(entry)
         return
     if "license_scope" not in entry:
@@ -2942,6 +3073,9 @@ def download_direct(
     except Exception as exc:  # noqa: BLE001
         _cleanup_parts(target_dir, name_base)
         raise DirectDownloadError(f"direct download interrupted: {exc}", fallback=False) from exc
+    except BaseException:
+        _cleanup_parts(target_dir, name_base)
+        raise
 
     target = Path(final["target"])
     part = Path(final["part"])
@@ -3264,6 +3398,9 @@ def download_via_ytdlp(
         except subprocess.TimeoutExpired:
             _remove_new_files(target_dir, before_files)
             raise RuntimeError(f"yt-dlp timed out after {timeout}s")
+        except KeyboardInterrupt:
+            _remove_new_files(target_dir, before_files)
+            raise
         if proc.returncode == 0:
             break
         _remove_new_files(target_dir, before_files)
@@ -4788,6 +4925,9 @@ def _annotate_open_results(results: list[dict], subject: str) -> list[dict]:
     for item in results:
         if not isinstance(item, dict):
             continue
+        raw_title = _one_line(item.get("title"), 200)
+        if raw_title.lower().startswith("file:"):
+            item["title"] = raw_title[5:].strip() or raw_title
         evidence = scout.explain_open_result(item, subject)
         if not item.get("license_tier"):
             item["license_tier"] = evidence.get("license_tier")
@@ -4960,6 +5100,7 @@ def run_find(
     download_research_n: int = 0,
     project_name: Optional[str] = None,
     download_commentary: bool = False,
+    allow_conditional: bool = False,
     entity_override: Optional[str] = None,
     probe_probable_official: bool = False,
     archive: bool = False,
@@ -5260,10 +5401,7 @@ def run_find(
     if download_n <= 0 and download_open_n <= 0 and download_research_n <= 0:
         return payload
 
-    if out_dir:
-        target_dir = Path(out_dir).expanduser().resolve()
-    else:
-        target_dir = (Path.cwd() / "footage" / (slugify(subject) or "subject")).resolve()
+    target_dir = _resolve_find_out_dir(subject, out_dir)
     payload["out_dir"] = str(target_dir)
     manifest_entries: list[dict] = []
     download_log: list[dict] = []
@@ -5354,6 +5492,82 @@ def run_find(
             budget_used["bytes"] += int(projected_bytes)
         return entry
 
+    find_state_path = target_dir / "find-state.json"
+    active_download: dict = {"source": None, "angle": None, "url": None, "title": None}
+    cleaned_parts: list[str] = []
+
+    def _download_summary_now() -> dict:
+        youtube_files = sum(
+            1 for item in download_log
+            if item.get("angle") != "research" and not str(item.get("angle") or "").startswith("open:")
+        )
+        open_files = sum(1 for item in download_log if str(item.get("angle") or "").startswith("open:"))
+        research_files = sum(1 for item in download_log if item.get("angle") == "research")
+        return {
+            "youtube": youtube_files,
+            "open": open_files,
+            "research": research_files,
+            "total": len(download_log),
+            "requested": {
+                "youtube_per_angle": download_n,
+                "open": download_open_n,
+                "research": download_research_n,
+            },
+        }
+
+    def _set_active(source: Optional[str] = None, angle: Optional[str] = None,
+                    url: Any = None, title: Any = None) -> None:
+        active_download.update(
+            {"source": source, "angle": angle, "url": url, "title": _one_line(title, 120) if title else None}
+        )
+
+    def write_find_state(state: str = "running", **extra: Any) -> None:
+        """Atomically write incremental find state so an interrupt still leaves a summary."""
+        if dry_run:
+            return
+        if state == "completed" and not download_log and not find_state_path.exists():
+            return
+        snapshot = {
+            "version": VERSION,
+            "state": state,
+            "interrupted": state == "interrupted",
+            "subject": subject,
+            "pack": pack_name,
+            "sources": selected_sources,
+            "out_dir": str(target_dir),
+            "updated_at": utc_now(),
+            "manifest": payload.get("manifest"),
+            "credits": payload.get("credits"),
+            "verification": payload.get("verification"),
+            "downloads": list(download_log),
+            "download_errors": list(download_errors),
+            "download_skips": list(download_skips),
+            "download_notes": list(download_notes),
+            "limit_skips": list(limit_skips),
+            "download_summary": _download_summary_now(),
+            "budget": {
+                "total_mb": total_mb,
+                "total_bytes": total_bytes,
+                "used_bytes": budget_used["bytes"],
+                "remaining_bytes": max(0, total_bytes - budget_used["bytes"]) if total_bytes else None,
+                "unlimited": total_bytes <= 0,
+                "projected": dry_run,
+                "skips": list(budget_skips),
+            },
+            "active_download": dict(active_download) if active_download.get("url") else None,
+            "partial_files_cleaned": list(cleaned_parts),
+            "resume_hint": (
+                "Completed files are already listed in sources.json/CREDITS.md; re-run the command to "
+                "continue, or inspect this state file for the active candidate."
+            ),
+        }
+        snapshot.update(extra)
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            _atomic_write_text(find_state_path, json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n")
+        except Exception:  # noqa: BLE001 - state reporting must never break downloads
+            pass
+
     def persist_entry(entry: dict) -> None:
         """Write/append the manifest and regenerate CREDITS after every successful download."""
         nonlocal manifest_error_recorded
@@ -5376,6 +5590,9 @@ def run_find(
         else:
             payload["manifest"] = str(manifest_path)
             payload["credits"] = str(credits_path)
+
+    if not dry_run and target_dir.exists():
+        cleaned_parts.extend(_cleanup_stale_parts(target_dir))
 
     if download_n > 0:
         if not do_youtube:
@@ -5557,6 +5774,8 @@ def run_find(
                         )
                         obtained += 1
                         continue
+                    _set_active("youtube", angle_obj["name"], candidate.get("url"), candidate.get("title"))
+                    write_find_state("running")
                     try:
                         record = download_via_ytdlp(
                             candidate["url"],
@@ -5602,7 +5821,10 @@ def run_find(
                         budget_used["bytes"] += int(actual_bytes or 0)
                         download_log.append({"angle": angle_obj["name"], **record})
                         obtained += 1
+                        _set_active()
+                        write_find_state("running")
                     except Exception as exc:  # noqa: BLE001
+                        _set_active()
                         error = {
                             "source": "youtube",
                             "angle": angle_obj["name"],
@@ -5622,6 +5844,11 @@ def run_find(
                                 "message": error["message"],
                             }
                         download_errors.append(error)
+                        write_find_state("running")
+                if obtained > 0:
+                    for error in download_errors:
+                        if error.get("source") == "youtube" and error.get("angle") == angle_obj["name"]:
+                            error["fallback_succeeded"] = True
                 budget_skipped_here = [
                     entry for entry in budget_skips
                     if entry.get("source") == "youtube" and entry.get("angle") == angle_obj["name"]
@@ -5743,13 +5970,60 @@ def run_find(
                         resolution_note,
                     )
             eligible_usable.append(result)
-        # Known/conditional licences are tried before unknown-licence fallbacks;
-        # explicit downloads through `sa.py download` remain unrestricted.
-        preferred = [
-            item for item in eligible_usable if str(item.get("license_tier") or "").lower() != "unknown"
-        ]
-        fallback = [item for item in eligible_usable if str(item.get("license_tier") or "").lower() == "unknown"]
-        for result in preferred + fallback:
+        # Default open auto-download selects only open-licence-tier candidates.
+        # Conditional/unknown tiers need explicit --allow-conditional, and budget
+        # exhaustion never silently falls through to a non-open licence.
+        open_tier: list[dict] = []
+        other_tier: list[dict] = []
+        for result in eligible_usable:
+            tier = str(result.get("license_tier") or "").strip().lower()
+            if not tier:
+                evidence = scout.explain_open_result(result, subject)
+                tier = str(evidence.get("license_tier") or "unknown").strip().lower()
+                result["license_tier"] = tier
+            if tier == "open":
+                open_tier.append(result)
+            else:
+                other_tier.append(result)
+        non_open_skipped = 0
+        if not allow_conditional:
+            for result in other_tier:
+                tier = str(result.get("license_tier") or "unknown").strip().lower()
+                open_angle = f"open:{result.get('source')}"
+                open_url = result.get("page_url") or result.get("media_url")
+                message = (
+                    f"licence tier {tier} requires --allow-conditional for open auto-download "
+                    f"(licence: {_one_line(result.get('license'), 80) or 'unknown'}); item stays listed "
+                    "for explicit `sa.py download`"
+                )
+                result["download_skipped"] = {
+                    "reason": "license_tier",
+                    "license_tier": tier,
+                    "license": result.get("license"),
+                    "message": message,
+                }
+                download_skips.append(
+                    {
+                        "source": result.get("source") or "open",
+                        "open_source": result.get("source"),
+                        "angle": open_angle,
+                        "url": open_url,
+                        "title": result.get("title"),
+                        "width": result.get("width"),
+                        "height": result.get("height"),
+                        "license_tier": tier,
+                        "license": result.get("license"),
+                        "reasons": [message],
+                        "rank_reason": result.get("rank_reason"),
+                        "reason": "license_tier",
+                        "message": message,
+                    }
+                )
+                non_open_skipped += 1
+            ordered_results = open_tier
+        else:
+            ordered_results = open_tier + other_tier
+        for result in ordered_results:
             if obtained >= download_open_n:
                 break
             open_angle = f"open:{result.get('source')}"
@@ -5841,6 +6115,8 @@ def run_find(
                 )
                 obtained += 1
                 continue
+            _set_active(result.get("source") or "open", open_angle, open_url, result.get("title"))
+            write_find_state("running")
             try:
                 record = download_open_result(
                     result,
@@ -5868,7 +6144,10 @@ def run_find(
                     log_item["notes"] = [resolution_note]
                 download_log.append(log_item)
                 obtained += 1
+                _set_active()
+                write_find_state("running")
             except Exception as exc:  # noqa: BLE001
+                _set_active()
                 error = {
                     "source": result.get("source") or "open",
                     "angle": open_angle,
@@ -5881,9 +6160,24 @@ def run_find(
                     error.update(limit_error)
                     limit_skips.append(dict(error))
                 download_errors.append(error)
+                write_find_state("running")
         if open_notes:
             open_payload["download_notes"] = open_notes
         open_payload["min_height"] = int(effective_min_height)
+        open_payload["allow_conditional"] = bool(allow_conditional)
+        if non_open_skipped:
+            open_payload["skipped_license_tier"] = non_open_skipped
+            if obtained == 0 and not dry_run:
+                download_errors.append(
+                    {
+                        "source": "open",
+                        "message": (
+                            f"no open-licence-tier candidates downloaded: {non_open_skipped} "
+                            "conditional/unknown-licence item(s) require --allow-conditional "
+                            "(see download_skips)"
+                        ),
+                    }
+                )
         if skipped_resolution:
             open_payload["skipped_resolution"] = skipped_resolution
             if obtained == 0 and not dry_run:
@@ -6031,6 +6325,8 @@ def run_find(
                 )
                 obtained += 1
                 continue
+            _set_active("research", "research", candidate.get("url"), readable_title)
+            write_find_state("running")
             try:
                 records = download_any(
                     candidate["url"],
@@ -6063,6 +6359,8 @@ def run_find(
                     error["duration"] = candidate.get("duration")
                     limit_skips.append(dict(error))
                 download_errors.append(error)
+                _set_active()
+                write_find_state("running")
                 continue
             for record in records:
                 entry = record["entry"]
@@ -6104,6 +6402,8 @@ def run_find(
                     }
                 )
                 obtained += 1
+                _set_active()
+                write_find_state("running")
                 if obtained >= download_research_n:
                     break
 
@@ -6144,6 +6444,7 @@ def run_find(
         payload["projected_total_mb"] = round(budget_used["bytes"] / (1024 * 1024), 2)
     if limit_skips:
         payload["limit_skips"] = limit_skips
+    write_find_state("completed")
     return payload
 
 
@@ -6898,6 +7199,55 @@ def render_find_markdown(payload: dict) -> str:
 # CLI commands
 # --------------------------------------------------------------------------
 
+def _render_interrupted_markdown(title: str, state: dict) -> str:
+    signal_name = state.get("signal_name") or "interrupt"
+    lines = [f"## {title} — {signal_name}", ""]
+    downloads = state.get("downloads") or []
+    lines.append(f"Completed downloads before interrupt: {len(downloads)}")
+    for item in downloads:
+        entry = item.get("entry") or {}
+        lines.append(f"- `{item.get('path')}` — {_one_line(entry.get('title') or entry.get('file') or 'untitled', 120)}")
+    active = state.get("interrupted_download") or state.get("active_download")
+    if isinstance(active, dict) and active.get("url"):
+        lines.append(f"Interrupted while downloading: {active.get('url')}")
+    cleaned = state.get("partial_files_cleaned") or []
+    if cleaned:
+        lines.append("Removed partial files: " + ", ".join(str(name) for name in cleaned))
+    if state.get("manifest"):
+        lines.append(f"Provenance so far: `{state['manifest']}`")
+    errors = state.get("download_errors") or []
+    if errors:
+        lines.append("")
+        lines.append("Errors recorded before interrupt:")
+        for error in errors[:10]:
+            lines.append(f"- {error.get('source') or 'error'}: {_one_line(error.get('message'), 240)}")
+    lines.append("")
+    lines.append(
+        "Completed files are already in sources.json/CREDITS.md; partial files were removed. "
+        "Re-run the command to continue."
+    )
+    return "\n".join(lines)
+
+
+def _read_state_file(path: Path) -> dict:
+    try:
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(data, dict):
+                return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _write_state_file(path: Path, state: dict) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write_text(path, json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+    except Exception:  # noqa: BLE001 - state reporting must never mask the interrupt
+        pass
+
+
 def cmd_find(args: argparse.Namespace) -> int:
     try:
         payload = run_find(
@@ -6926,6 +7276,7 @@ def cmd_find(args: argparse.Namespace) -> int:
             download_research_n=getattr(args, "download_research", 0),
             project_name=getattr(args, "project_name", None),
             download_commentary=bool(getattr(args, "download_commentary", False)),
+            allow_conditional=bool(getattr(args, "allow_conditional", False)),
             entity_override=getattr(args, "entity_override", None),
             probe_probable_official=bool(getattr(args, "probe_probable_official", False)),
             archive=bool(getattr(args, "archive", False)),
@@ -6933,6 +7284,53 @@ def cmd_find(args: argparse.Namespace) -> int:
             dry_run=bool(getattr(args, "dry_run", False)),
             contact_sheet=bool(getattr(args, "contact_sheet", True)),
         )
+    except KeyboardInterrupt as exc:
+        signum = getattr(exc, "signum", None)
+        if not isinstance(signum, int):
+            signum = int(getattr(signal, "SIGINT", 2))
+        raw_subject = " ".join(getattr(args, "subject", []) or [])
+        subject_clean, _auto_shots = split_best_shots_subject(raw_subject)
+        target_dir = _resolve_find_out_dir(subject_clean, getattr(args, "out", None))
+        state_path = target_dir / "find-state.json"
+        state = _read_state_file(state_path)
+        dry_run_requested = bool(getattr(args, "dry_run", False))
+        cleaned: list[str] = []
+        if not dry_run_requested and target_dir.exists():
+            cleaned = _cleanup_stale_parts(target_dir)
+        previous_active = state.get("active_download")
+        if isinstance(previous_active, dict) and previous_active.get("url"):
+            state["interrupted_download"] = previous_active
+        state.update(
+            {
+                "version": state.get("version") or VERSION,
+                "state": "interrupted",
+                "interrupted": True,
+                "signal": signum,
+                "signal_name": _signal_name(signum),
+                "interrupted_at": utc_now(),
+                "subject": state.get("subject") or subject_clean,
+                "out_dir": state.get("out_dir") or str(target_dir),
+                "active_download": None,
+                "partial_files_cleaned": sorted(set(list(state.get("partial_files_cleaned") or []) + cleaned)),
+            }
+        )
+        state.setdefault("downloads", [])
+        state.setdefault("download_errors", [])
+        state.setdefault("download_skips", [])
+        state.setdefault("download_notes", [])
+        if not dry_run_requested and (state_path.exists() or cleaned or state.get("downloads")):
+            _write_state_file(state_path, state)
+        if getattr(args, "json", False):
+            print_json(state)
+        else:
+            print(_render_interrupted_markdown("Find interrupted", state))
+        eprint(
+            f"[sa] find interrupted by {state['signal_name']}; "
+            f"{len(state.get('downloads') or [])} completed download(s) kept"
+            + (f"; removed {len(cleaned)} partial file(s)" if cleaned else "")
+            + f"; partial state: {state_path}"
+        )
+        return 128 + signum
     except ValueError as exc:
         eprint(f"[sa] {_summarize_exception(exc, 400)}")
         return 2
@@ -6993,67 +7391,119 @@ def cmd_download(args: argparse.Namespace) -> int:
     max_duration = getattr(args, "max_duration", DOWNLOAD_DEFAULT_MAX_DURATION)
     manifest_failed = False
     manifest_error_recorded = False
-    for url in args.urls:
-        eprint(f"[sa] downloading {url} ...")
-        try:
-            records = download_any(
-                url,
-                target_dir,
-                embedded=args.embedded,
-                section=args.section,
-                max_height=args.max_height,
-                max_mb=args.max_mb,
-                max_duration=max_duration,
-                limit=args.limit,
-                allow_install=not args.no_install,
-                transcode=getattr(args, "transcode", None),
-                render=bool(getattr(args, "render", False)),
-                render_backend=getattr(args, "render_backend", None),
-                source_page=getattr(args, "source_page", None),
-                angle=angle_label,
-                shot=shot_label,
-            )
-        except Exception as exc:  # noqa: BLE001
-            message = _summarize_exception(exc, 500)
-            errors.append({"url": url, "message": message})
-            eprint(f"[sa] failed: {message}")
-            _verbose_log("download error", str(exc))
-            continue
-        for record in records:
-            entry = record.get("entry")
-            if not isinstance(entry, dict):
-                entry = {}
-                record["entry"] = entry
-            entry.setdefault("angle", angle_label)
-            entry.setdefault("shot", shot_label)
-            _attach_visual_evidence(
-                record, target_dir, enabled=bool(getattr(args, "contact_sheet", True))
-            )
-            all_records.append(record)
-            eprint(f"[sa] saved {record['path']}")
-            if project_value is None:
-                project_value = _default_project_name(entry)
+    download_state_path = target_dir / "download-state.json"
+
+    def write_download_state(state_name: str = "running", **extra: Any) -> None:
+        if state_name == "completed" and not all_records and not download_state_path.exists():
+            return
+        snapshot = dict(payload)
+        snapshot.update(
+            {
+                "state": state_name,
+                "interrupted": state_name == "interrupted",
+                "updated_at": utc_now(),
+            }
+        )
+        snapshot.update(extra)
+        _write_state_file(download_state_path, snapshot)
+
+    try:
+        for url in args.urls:
+            eprint(f"[sa] downloading {url} ...")
             try:
-                manifest_path, credits_path = write_manifest(
-                    target_dir, [entry], project=project_value, replace_project=replace_project
+                records = download_any(
+                    url,
+                    target_dir,
+                    embedded=args.embedded,
+                    section=args.section,
+                    max_height=args.max_height,
+                    max_mb=args.max_mb,
+                    max_duration=max_duration,
+                    limit=args.limit,
+                    allow_install=not args.no_install,
+                    transcode=getattr(args, "transcode", None),
+                    render=bool(getattr(args, "render", False)),
+                    render_backend=getattr(args, "render_backend", None),
+                    source_page=getattr(args, "source_page", None),
+                    angle=angle_label,
+                    shot=shot_label,
                 )
             except Exception as exc:  # noqa: BLE001
-                manifest_failed = True
-                if not manifest_error_recorded:
-                    manifest_error_recorded = True
-                    errors.append(
-                        {
-                            "url": url,
-                            "message": (
-                                f"files were downloaded to {target_dir}, but writing sources.json/CREDITS.md failed: "
-                                f"{_summarize_exception(exc, 300)}"
-                            ),
-                        }
+                message = _summarize_exception(exc, 500)
+                errors.append({"url": url, "message": message})
+                eprint(f"[sa] failed: {message}")
+                _verbose_log("download error", str(exc))
+                continue
+            for record in records:
+                entry = record.get("entry")
+                if not isinstance(entry, dict):
+                    entry = {}
+                    record["entry"] = entry
+                entry.setdefault("angle", angle_label)
+                entry.setdefault("shot", shot_label)
+                _attach_visual_evidence(
+                    record, target_dir, enabled=bool(getattr(args, "contact_sheet", True))
+                )
+                all_records.append(record)
+                eprint(f"[sa] saved {record['path']}")
+                if project_value is None:
+                    project_value = _default_project_name(entry)
+                try:
+                    manifest_path, credits_path = write_manifest(
+                        target_dir, [entry], project=project_value, replace_project=replace_project
                     )
-            else:
-                payload["manifest"] = str(manifest_path)
-                payload["credits"] = str(credits_path)
-                payload["out_dir"] = str(manifest_path.parent)
+                except Exception as exc:  # noqa: BLE001
+                    manifest_failed = True
+                    if not manifest_error_recorded:
+                        manifest_error_recorded = True
+                        errors.append(
+                            {
+                                "url": url,
+                                "message": (
+                                    f"files were downloaded to {target_dir}, but writing sources.json/CREDITS.md failed: "
+                                    f"{_summarize_exception(exc, 300)}"
+                                ),
+                            }
+                        )
+                else:
+                    payload["manifest"] = str(manifest_path)
+                    payload["credits"] = str(credits_path)
+                    payload["out_dir"] = str(manifest_path.parent)
+                    write_download_state("running")
+    except KeyboardInterrupt as exc:
+        signum = getattr(exc, "signum", None)
+        if not isinstance(signum, int):
+            signum = int(getattr(signal, "SIGINT", 2))
+        cleaned = _cleanup_stale_parts(target_dir)
+        state = _read_state_file(download_state_path)
+        state.update(
+            {
+                "state": "interrupted",
+                "interrupted": True,
+                "signal": signum,
+                "signal_name": _signal_name(signum),
+                "interrupted_at": utc_now(),
+                "out_dir": str(target_dir),
+                "partial_files_cleaned": sorted(set(list(state.get("partial_files_cleaned") or []) + cleaned)),
+            }
+        )
+        state.setdefault("downloads", [r for r in all_records])
+        state.setdefault("errors", list(errors))
+        state["downloads"] = [r for r in all_records]
+        state["errors"] = list(errors)
+        _write_state_file(download_state_path, state)
+        if getattr(args, "json", False):
+            print_json(state)
+        else:
+            print(_render_interrupted_markdown("Download interrupted", state))
+        eprint(
+            f"[sa] download interrupted by {state['signal_name']}; "
+            f"{len(all_records)} completed download(s) kept"
+            + (f"; removed {len(cleaned)} partial file(s)" if cleaned else "")
+            + f"; partial state: {download_state_path}"
+        )
+        return 128 + signum
+    write_download_state("completed")
     if args.json:
         print_json(payload)
     else:
@@ -7193,12 +7643,18 @@ def _download_preview_clip_segments(
     clip_len = min(2.5, max(0.25, span / float(windows)))
     if clip_len <= 0:
         return [], ["preview window length resolved to zero"]
+    centers_by_windows = {
+        1: (0.50,),
+        2: (0.10, 0.90),
+        3: (0.10, 0.50, 0.90),
+    }
+    fractions = centers_by_windows.get(windows) or tuple(
+        (index + 0.5) / float(windows) for index in range(windows)
+    )
     work_dir.mkdir(parents=True, exist_ok=True)
     specs: list[dict] = []
-    for index in range(windows):
-        band_start = span_start + index * span / windows
-        band_end = span_start + (index + 1) * span / windows
-        center = (band_start + band_end) / 2.0
+    for index, fraction in enumerate(fractions[:windows]):
+        center = span_start + fraction * span
         clip_start = max(span_start, min(span_end - clip_len, center - clip_len / 2.0))
         clip_end = min(span_end, clip_start + clip_len)
         if clip_end <= clip_start:
@@ -7220,7 +7676,7 @@ def _download_preview_clip_segments(
                 command += ["--ffmpeg-location", str(parent)]
         command += [
             "-f",
-            "worstvideo[height<=480][ext=mp4]/worstvideo[height<=480]/worstvideo[ext=mp4]/worstvideo/worst",
+            "bestvideo[height<=480][ext=mp4]/bestvideo[height<=480]/best[height<=480][ext=mp4]/best[height<=480]/worstvideo[height<=480]/worst",
             "--download-sections",
             f"*{clip_start:.2f}-{clip_end:.2f}",
             "--force-keyframes-at-cuts",
@@ -7371,13 +7827,14 @@ def _preview_remote_target(
         "duration": duration,
         "extractor": probe.get("extractor"),
     }
+    thumb_dir = _visual_preview_dir(out_dir, target, label=title, variant="thumbnail")
     thumb_info: Optional[dict] = None
     thumb_warnings: list[str] = []
     thumb_url = probe.get("thumbnail")
     if isinstance(thumb_url, str) and thumb_url.strip():
         try:
             thumb_info = visual.fetch_thumbnail(
-                thumb_url.strip(), preview_dir, timeout=min(30, max(10, timeout))
+                thumb_url.strip(), thumb_dir, timeout=min(30, max(10, timeout))
             )
         except Exception as exc:  # noqa: BLE001
             thumb_warnings.append(f"thumbnail fetch failed: {_summarize_exception(exc, 180)}")
@@ -7399,7 +7856,7 @@ def _preview_remote_target(
                 )
                 if clip_specs:
                     clip_warnings = [
-                        "sampled from low-resolution preview segments (≤480p), not the full-quality file"
+                        "sampled from best available ≤480p preview segments, not the full-quality file"
                     ]
                     if clip_errors:
                         clip_warnings.append(
@@ -7446,7 +7903,7 @@ def _preview_remote_target(
                 warnings_list.append("no preview segments could be sampled; using uploader thumbnail only")
             evidence = visual.build_visual_evidence(
                 [thumb_info["path"]],
-                preview_dir,
+                thumb_dir,
                 base_dir=out_dir,
                 samples=1,
                 columns=1,
@@ -7923,6 +8380,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_find.add_argument("--no-install", action="store_true", help="do not auto-install yt-dlp if missing")
     p_find.add_argument("--deep", action="store_true", help="deep-verify finalists: inspect chapters and captions with yt-dlp (metadata only) for matching moments; slower")
     p_find.add_argument("--download-commentary", action="store_true", help="with --download, allow commentary/OSINT/analysis sources for event/news queries when no verified agency/archive/official source is selected (explicit sa.py download URL is always allowed)")
+    p_find.add_argument("--allow-conditional", action="store_true", help="with --download-open, also allow conditional/unknown-licence open results (e.g. CC-BY-NC/ND) as auto-download picks; default only open-licence-tier items are auto-selected")
     p_find.add_argument("--words", metavar="TEXT", help="extra intent words for verification, e.g. \"not soccer, women, 2024\"; used for scoring, not for the search query")
     p_find.add_argument("--research", action="store_true", help="also resolve the entity and probe official sites (newsroom, press kit, media, feeds, embedded media) in parallel")
     p_find.add_argument("--research-limit", type=int, default=12, metavar="N", help="max research candidates returned with --research, 1-50 (default: 12)")
@@ -8081,7 +8539,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     _configure_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args) or 0)
+    with _install_signal_handlers():
+        return int(args.func(args) or 0)
 
 
 if __name__ == "__main__":

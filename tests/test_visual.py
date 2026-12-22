@@ -152,6 +152,34 @@ class ProbeAndPixelTests(unittest.TestCase):
         self.assertFalse(missing["available"])
 
 
+    def test_analyze_frame_image_metrics_signature_and_blank_flags(self) -> None:
+        W, H = visual.ANALYSIS_WIDTH, visual.ANALYSIS_HEIGHT
+
+        def gradient_gray():
+            return bytes((x * 3 + y * 2) % 256 for y in range(H) for x in range(W))
+
+        with mock.patch.object(visual, "find_ffmpeg", return_value="/fake/ffmpeg"):
+            with mock.patch.object(visual, "_run", return_value=(0, gradient_gray(), "")):
+                gradient = visual.analyze_frame_image("frame.jpg", ffmpeg="/fake/ffmpeg")
+            with mock.patch.object(visual, "_run", return_value=(0, bytes(W * H), "")):
+                blank = visual.analyze_frame_image("blank.jpg", ffmpeg="/fake/ffmpeg")
+            with mock.patch.object(visual, "_run", return_value=(0, b"short", "")):
+                broken = visual.analyze_frame_image("bad.jpg", ffmpeg="/fake/ffmpeg")
+        self.assertTrue(gradient["available"])
+        for key in ("mean_brightness", "brightness_std", "entropy", "detail", "laplacian_variance", "signature", "low_detail", "severe_blank"):
+            self.assertIn(key, gradient)
+        self.assertEqual(len(gradient["signature"]), visual.FRAME_SIGNATURE_GRID ** 2)
+        self.assertGreater(gradient["entropy"], 1.0)
+        self.assertGreater(gradient["laplacian_variance"], 0.0)
+        self.assertFalse(gradient["severe_blank"])
+        self.assertTrue(blank["severe_blank"])
+        self.assertTrue(blank["low_detail"])
+        self.assertEqual(blank["entropy"], 0.0)
+        self.assertEqual(blank["detail"], 0.0)
+        self.assertFalse(broken["available"])
+        self.assertIn("too few bytes", broken["reason"])
+
+
 class BuildEvidenceTests(unittest.TestCase):
     def _patch_build(self, *, frames_fail_on=None, fail_all=False, fail_timestamps=None, warnings=None, mechanical_warnings=None, probe_durations=None):
         probes = {}
@@ -304,6 +332,57 @@ class BuildEvidenceTests(unittest.TestCase):
         with mock.patch.object(visual, "find_ffmpeg", return_value=None):
             with self.assertRaises(visual.VisualError):
                 visual.build_visual_evidence(["clip.mp4"], "/tmp/never", samples=1)
+
+    def test_build_drops_near_duplicate_and_blank_frames_and_warns_low_detail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            out = base / "out"
+            patches, _calls = self._patch_build(probe_durations=[3.0])
+            for patcher in patches:
+                patcher.start()
+
+            def signature(value):
+                return [float(value)] * (visual.FRAME_SIGNATURE_GRID ** 2)
+
+            def metrics_for(dest, **kwargs):
+                raw = Path(dest).read_bytes().decode("ascii", errors="replace")
+                timestamp = float(raw.split("frame:", 1)[1]) if "frame:" in raw else 0.0
+                if abs(timestamp - 0.75) < 0.01:
+                    # Near-duplicate of the 0.25s frame (signature distance ~2).
+                    return {"available": True, "mean_brightness": 100.0, "brightness_std": 30.0, "entropy": 3.5, "detail": 8.0, "laplacian_variance": 900.0, "signature": signature(12), "low_detail": False, "severe_blank": False}
+                if abs(timestamp - 1.75) < 0.01:
+                    return {"available": True, "mean_brightness": 2.0, "brightness_std": 1.0, "entropy": 0.1, "detail": 0.1, "laplacian_variance": 2.0, "signature": signature(0), "low_detail": True, "severe_blank": True}
+                if abs(timestamp - 2.75) < 0.01:
+                    return {"available": True, "mean_brightness": 16.0, "brightness_std": 20.0, "entropy": 1.9, "detail": 2.2, "laplacian_variance": 240.0, "signature": signature(250), "low_detail": True, "severe_blank": False}
+                value = {0.25: 10.0, 1.25: 100.0, 2.25: 200.0}.get(round(timestamp, 2), 50.0)
+                return {"available": True, "mean_brightness": 110.0, "brightness_std": 40.0, "entropy": 4.0, "detail": 7.0, "laplacian_variance": 1200.0, "signature": signature(value), "low_detail": False, "severe_blank": False}
+
+            try:
+                with mock.patch.object(visual, "analyze_frame_image", side_effect=metrics_for) as analyzer:
+                    result = visual.build_visual_evidence(["clip.mp4"], out, base_dir=base, samples=6)
+            finally:
+                for patcher in reversed(patches):
+                    patcher.stop()
+            self.assertEqual(analyzer.call_count, 6)
+            self.assertEqual(result["frame_count"], 4)
+            self.assertEqual([frame["timestamp"] for frame in result["frames"]], [0.25, 1.25, 2.25, 2.75])
+            self.assertEqual([Path(frame["path"]).name for frame in result["frames"]], ["frame-01.jpg", "frame-02.jpg", "frame-03.jpg", "frame-04.jpg"])
+            self.assertEqual(sorted(path.name for path in out.glob("frame-*.jpg")), ["frame-01.jpg", "frame-02.jpg", "frame-03.jpg", "frame-04.jpg"])
+            reasons = [item["reason"] for item in result["dropped_frames"]]
+            self.assertCountEqual(reasons, ["near_duplicate", "severe_blank"])
+            dup = next(item for item in result["dropped_frames"] if item["reason"] == "near_duplicate")
+            self.assertLessEqual(dup["signature_distance"], visual.FRAME_NEAR_DUPLICATE_DIFF)
+            self.assertEqual(dup["duplicate_of_frame"], 1)
+            warnings = " ".join(result["warnings"])
+            self.assertIn("near-duplicate", warnings)
+            self.assertIn("severe blank/dark", warnings)
+            self.assertIn("low-information", warnings)
+            self.assertIn("frame-04.jpg", warnings)
+            for frame in result["frames"]:
+                self.assertIn("metrics", frame)
+                self.assertIn("laplacian_variance", frame["metrics"])
+                self.assertIn("signature", frame["metrics"])
+                self.assertEqual(len(frame["metrics"]["signature"]), 64)
 
     def test_build_thumbnail_only_warns_and_uses_single_image(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -732,7 +811,7 @@ class RemotePreviewHelperTests(unittest.TestCase):
         self.assertTrue(all(item["end"] == 2.5 and item["start"] == 0.0 for item in specs))
         self.assertEqual(len(commands), 3)
         command = commands[0]
-        self.assertIn("worstvideo[height<=480][ext=mp4]/worstvideo[height<=480]/worstvideo[ext=mp4]/worstvideo/worst", command)
+        self.assertIn("bestvideo[height<=480][ext=mp4]/bestvideo[height<=480]/best[height<=480][ext=mp4]/best[height<=480]/worstvideo[height<=480]/worst", command)
         self.assertIn("--download-sections", command)
         self.assertIn("--force-keyframes-at-cuts", command)
         self.assertIn("--ffmpeg-location", command)
@@ -804,6 +883,73 @@ class RemotePreviewHelperTests(unittest.TestCase):
             kwargs = build.call_args.kwargs
             self.assertEqual(kwargs["evidence_type"], "thumbnail_only")
             self.assertTrue(any("preview segments failed" in item for item in kwargs["warnings"]))
+
+    def test_thumbnail_only_preview_uses_separate_directory_and_keeps_frame_sheet(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            probe = {
+                "title": "Clip title", "duration": 31.0,
+                "thumbnail": "https://img.example/t.jpg", "webpage_url": "https://example.test/v",
+            }
+            build_dirs: list[tuple[Path, str]] = []
+
+            def fake_fetch(url, output_dir, **kwargs):
+                output_dir = Path(output_dir)
+                output_dir.mkdir(parents=True, exist_ok=True)
+                thumb = output_dir / "thumbnail.jpg"
+                thumb.write_bytes(b"\xff\xd8\xff\xe0thumb")
+                return {"path": str(thumb)}
+
+            def fake_build(sources, output_dir, **kwargs):
+                output_dir = Path(output_dir)
+                output_dir.mkdir(parents=True, exist_ok=True)
+                sheet = output_dir / "contact-sheet.jpg"
+                sheet.write_bytes(b"sheet:" + str(kwargs.get("evidence_type")).encode("ascii"))
+                evidence_type = str(kwargs.get("evidence_type"))
+                build_dirs.append((output_dir, evidence_type))
+                frames = [
+                    {"index": 1, "path": str(output_dir / "frame-01.jpg"), "timestamp": 0.5, "timecode": "00:00:00.50", "source_label": "x"}
+                ]
+                return {
+                    "version": 1,
+                    "evidence_type": evidence_type,
+                    "contact_sheet": sheet.relative_to(out).as_posix(),
+                    "frame_count": len(sources) if evidence_type == "video_frames" else 1,
+                    "frames": frames,
+                    "warnings": [],
+                    "mechanical": {},
+                    "needs_visual_review": True,
+                    "review": None,
+                }
+
+            common = dict(
+                samples=6, columns=3, frame_width=320, start=None, end=None,
+                allow_install=False, ytdlp="yt-dlp", ffmpeg="/usr/bin/ffmpeg", ffprobe="/usr/bin/ffprobe", timeout=60,
+            )
+            with mock.patch.object(sa, "ytdlp_probe", return_value=dict(probe)), mock.patch.object(
+                sa.visual, "fetch_thumbnail", side_effect=fake_fetch
+            ), mock.patch.object(sa.visual, "build_visual_evidence", side_effect=fake_build), mock.patch.object(
+                sa, "_download_preview_clip_segments", return_value=([{"path": "seg1.mp4"}], [])
+            ):
+                frames_result = sa._preview_remote_target(
+                    "https://example.test/v", out, thumbnail_only=False, **common
+                )
+                self.assertEqual(frames_result["visual"]["evidence_type"], "video_frames")
+                frames_sheet = Path(frames_result["contact_sheet"])
+                self.assertTrue(frames_sheet.is_file())
+                frames_bytes = frames_sheet.read_bytes()
+                thumb_result = sa._preview_remote_target(
+                    "https://example.test/v", out, thumbnail_only=True, **common
+                )
+            self.assertEqual(thumb_result["visual"]["evidence_type"], "thumbnail_only")
+            self.assertEqual([item[1] for item in build_dirs], ["video_frames", "thumbnail_only"])
+            frames_dir, _ = build_dirs[0]
+            thumb_dir, _ = build_dirs[1]
+            self.assertNotEqual(frames_dir, thumb_dir)
+            self.assertIn("thumbnail", thumb_dir.name)
+            self.assertEqual(frames_sheet.read_bytes(), frames_bytes)  # previous frame sheet not overwritten
+            self.assertNotEqual(Path(thumb_result["contact_sheet"]), frames_sheet)
+            self.assertTrue(Path(thumb_result["contact_sheet"]).is_file())
 
     def test_preview_remote_reports_unresolvable_target(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sa, "find_ytdlp", return_value=None):

@@ -2551,6 +2551,27 @@ def detect_low_value_flags(
     return unique
 
 
+def misleading_resolution_is_egregious(claim: Any, height: Any) -> bool:
+    """True when a title's resolution overclaim is far beyond ordinary marketing.
+
+    A 4K title on a real 1080p clip is only a penalty/demotion; claims such as
+    4K at <=720p or 8K at <=1440p (or any claim >= 3x the real height) remain
+    blocking even when the height itself clears --min-height.
+    """
+    try:
+        claimed = int(claim.get("height") if isinstance(claim, dict) else claim)
+        actual = int(height)
+    except (TypeError, ValueError):
+        return False
+    if claimed <= 0 or actual <= 0 or claimed <= actual:
+        return False
+    if claimed >= 2160 and actual <= 720:
+        return True
+    if claimed >= 4320 and actual <= 1440:
+        return True
+    return actual * 3 <= claimed
+
+
 def quality_info(candidate: dict, intent: Optional[Intent] = None) -> dict:
     """JSON-friendly resolution, content-type and title-quality metadata for a candidate."""
     res = resolution_from_candidate(candidate)
@@ -2559,6 +2580,7 @@ def quality_info(candidate: dict, intent: Optional[Intent] = None) -> dict:
     flags = detect_low_value_flags(candidate, intent, content=content)
     claim = title_resolution_claim(candidate.get("title") or "")
     misleading = bool(claim and height and height < claim["height"])
+    misleading_egregious = bool(misleading and misleading_resolution_is_egregious(claim, height))
     if misleading:
         flags.append({
             "code": "misleading_resolution",
@@ -2598,6 +2620,7 @@ def quality_info(candidate: dict, intent: Optional[Intent] = None) -> dict:
             "claimed": claim["label"] if claim else None,
             "claimed_height": claim["height"] if claim else None,
             "misleading_claim": misleading,
+            "misleading_egregious": misleading_egregious,
         },
         "flags": [flag["code"] for flag in flags],
         "flag_details": flags,

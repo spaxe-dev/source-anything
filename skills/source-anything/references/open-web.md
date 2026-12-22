@@ -66,13 +66,13 @@ When a query is present, `discover` expands it into up to `--queries` variants (
 
 For each seed (provider hit, `--url`, or `--url-file` entry):
 
-- **Direct media / stream URLs** (`.mp4`, `.webm`, `.mov`, `.mkv`, `.avi`, `.m3u8`, `.mpd`, audio, images, …) become candidates immediately; they are listed, not downloaded.
-- **Player links** (YouTube/Vimeo/Dailymotion/Twitch/etc. single videos, social reels/posts) become `embed` candidates. Channel/profile pages are not treated as media. Archive.org item pages are fetched as HTML so their embedded/download media is extracted.
+- **Direct media / stream URLs** (`.mp4`, `.webm`, `.mov`, `.mkv`, `.avi`, `.m3u8`, `.mpd`, audio, images, …) become candidates, are **validated** with a bounded HEAD request then a tiny `Range: bytes=0-0` GET fallback (timeout capped, at most 30 direct/stream candidates per run), and are listed, not downloaded. A 2xx/206 with a matching media `Content-Type` (or stream extension with a plausible stream/plain type, or generic octet-stream with a media extension) stays; HTTP errors, HTML/text pages and kind mismatches move to `skipped` with `source: "validation"` and the probe evidence in `validation`. Validation marks are attached as each candidate's `validation` object.
+- **Player links** (YouTube/Vimeo/Dailymotion/Twitch/etc. single videos, social reels/posts) become `embed` candidates. Channel/profile pages are not treated as media. Archive.org `/details/<identifier>` pages are crawled as HTML so their embedded/download media is extracted; `/details/<identifier>/<file>.mp4` is never promoted to a direct file, and `/embed/<identifier>[/<file>]` becomes an `iframe` lead. Archive `/download/<identifier>/<file>` variants of the same base file (e.g. `_512kb`, `.ogv`/`.mp4` derivatives) are merged into one candidate with `variants`, `archive_identifier` and `archive_file`. During validation, if the primary Archive file is dead, a live variant is promoted and the dead URL is recorded in `skipped`.
 - **HTML pages** are fetched with a descriptive User-Agent and parsed with `embed.extract_embedded()` (Open Graph/Twitter, JSON-LD `VideoObject`, `<video>/<source>`, JWPlayer/video.js/Brightcove configs, inline scripts, iframes, blob/MSE detection), `research.parse_html()` (links/feeds/sitemaps) and a meta extractor (title/description/og:site_name/og:image).
-- **Images:** non-icon `<img>` tags (including `srcset`/lazy `data-src`) with image extensions are collected as low-priority `direct`/`image` candidates when relevant to the query or clearly media-related; UI images, icons, badges, thumbnails, sprites and trackers are filtered.
-- **Relevant links** are followed up to `--depth` hops (default 1) with a query/media-term relevance score, dedupe and page budget. By default strongly relevant cross-site links may also be fetched; `--same-site` restricts following to the seed's site. A link to another page is followed only when it passes the score gate; noise/navigation/share links are skipped.
-- **RSS/Atom feeds** linked from pages (except comments feeds) are fetched at the same hop depth; feed enclosures become media candidates and relevant item pages can be followed.
-- **XML sitemaps** (`<link rel="sitemap">` or seed sitemap URLs, including sitemap indexes) are parsed when a page exposes no embedded media; direct media URLs and relevant matching page URLs are queued within the page budget.
+- **Images:** non-icon `<img>` tags (including `srcset`/lazy `data-src`) with image extensions are collected as low-priority `direct`/`image` candidates when relevant to the query or clearly media-related; UI images, icons, badges, `/images/cc/` and licence badge paths, thumbnails, sprites and trackers are filtered.
+- **Relevant links** are followed up to `--depth` hops (default 1) with a query/media-term relevance score, dedupe and page budget. By default strongly relevant cross-site links may also be fetched; `--same-site` restricts following to the seed's site. A link to another page is followed only when it passes the score gate; noise/navigation/share links, feed endpoints, homepage-heavy nav and WordPress boilerplate (`hello-world`, `lorem-ipsum`/lorem placeholder posts, sample/test posts) are skipped. Feed/sitemap child pages are queued with their own `kind`, and queued links are prioritised by anchor/URL query relevance.
+- **RSS/Atom feeds** linked from pages (except comments feeds) or supplied as seeds are fetched with a separate **feed endpoint budget** (up to 8 per run); they do not consume `--max-pages` HTML page slots. Feed enclosures become media candidates, boilerplate/irrelevant item pages are filtered, and relevant item pages are prioritised by relevance.
+- **XML sitemaps** (`<link rel="sitemap">` or seed sitemap URLs, including sitemap indexes) use a separate **sitemap endpoint budget** (up to 5 per run, child indexes included); they do not consume `--max-pages` HTML slots. Direct media URLs and relevant matching page URLs are queued within the HTML budget.
 - **Optional `--render`:** JS-only/MSE pages (or pages with no static candidates) can be rendered with an optional user-installed Playwright or Obscura backend (`--render-backend auto|playwright|obscura`). Renderers are never auto-installed; no stealth, logins, cookies or challenge bypass is used. Rendering errors are recorded and the crawl continues.
 
 Each page/feed/sitemap fetch is preceded by a cached `robots.txt` check (disallowed paths are skipped; origins with missing/blocked robots rules are skipped conservatively), a per-host delay (`--delay`, default 0.25 s), bounded response sizes, and challenge/login detection. HTTP 401/403/407/429/451 responses are reported as blocked and never bypassed; redirects to logins are skipped. Plain `http://`/`https://` only — legacy `ftp://` links are not fetched.
@@ -86,7 +86,7 @@ Each page/feed/sitemap fetch is preceded by a cached `robots.txt` check (disallo
 | `--url-file PATH` | — | File (repeatable) containing one URL per line, pasted text/search results with URLs, Markdown links, or JSON results. `-` reads stdin. Relative paths inside a file are resolved safely. |
 | `--limit N` | `15` | Max web-search results to collect (`1-50`), spread across expanded queries. Also caps provider results. |
 | `--queries N` | `3` | Number of provider query expansions (`1-4`): raw query, quoted + media terms, mp4/archive terms, raw/b-roll terms. |
-| `--max-pages N` | `15` | Max HTML/feed/sitemap URLs to fetch (`1-40`); direct media seeds don't consume fetches. Remaining queued URLs are reported under `skipped`. |
+| `--max-pages N` | `15` | Max HTML pages to fetch (`1-40`). Direct media seeds don't consume HTML fetches; feeds and sitemaps have separate endpoint budgets (8 feeds, 5 sitemaps), and up to 30 direct/stream candidates are content-type validated. Remaining queued URLs are reported under `skipped`. |
 | `--depth N` | `1` | Follow relevant links from seeds up to N hops (`0-2`). Feeds/sitemaps are traversed at the same hop depth as the page that referenced them. |
 | `--same-site` | off | Follow only links within the same registrable site as the referring page. By default strongly relevant cross-site pages are also eligible. |
 | `--render` | off | Render JS-only pages with an optional browser backend (Playwright or Obscura; user-installed, never auto-installed). |
@@ -117,17 +117,27 @@ Each page/feed/sitemap fetch is preceded by a cached `robots.txt` check (disallo
     "evidence": "embedded: og:video", "reason": "embedded: og:video; matched query terms: ...",
     "page_url": "https://example.org/page", "page_title": "...", "page_origin": "https://example.org",
     "matched_terms": ["..."], "media_terms": ["..."], "provider_query": "...", "provider_rank": 1,
-    "provider_engine": "...", "note": null
+    "provider_engine": "...", "note": null,
+    "validation": {"status": "valid|invalid|not_checked", "ok": true, "method": "HEAD|GET range",
+                   "http_status": 200, "content_type": "video/mp4", "final_url": "..."},
+    "also_found_on": ["..."], "also_found_via": ["..."],
+    "variants": [{"url": "https://archive.org/download/id/file.ogv", "extension": ".ogv", "media_kind": "video", "discovered_via": "link"}],
+    "archive_identifier": "id", "archive_file": "file"
   }],
   "errors": [{"source": "fetch|provider|render|parse|robot", "url": "...", "message": "..."}],
-  "skipped": [{"url": "...", "source": "seed|link|robots|content_type|budget", "reason": "..."}],
-  "stats": {"provider_results": 12, "seed_urls": 12, "pages_fetched": 7, "pages_queued_left": 3, "media_candidates": 8},
+  "skipped": [{"url": "...", "source": "seed|link|robots|content_type|budget|validation", "reason": "...", "validation": {"...": "..."}}],
+  "stats": {"provider_results": 12, "seed_urls": 12, "pages_fetched": 7, "html_pages_fetched": 4,
+            "feed_endpoints_fetched": 1, "sitemap_endpoints_fetched": 1, "pages_queued_left": 3,
+            "validated_direct_candidates": 3, "validation_invalid": 1, "validation_not_checked": 0,
+            "media_candidates": 8},
   "limits": {"search_limit": 15, "queries": 3, "max_pages": 15, "depth": 1, "same_site_only": false, "timeout": 15, "delay": 0.25, "render": false, "truncated_candidates": 0},
   "note": "Open-web discovery lists candidates only; ..."
 }
 ```
 
-Candidates are ranked by heuristic score (media kind/base evidence + media terms + query-token matches) and assigned `confidence` (`0.22 + 0.085 × score`, bounded 0.10–0.96). Duplicates (same normalized URL) are merged with `also_found_on`/`also_found_via`. These are discovery-confidence heuristics, not authenticity or quality proof. `pages[].candidate_urls` lists media candidates found on each page (embedded/linked), and `pages[].embedded_candidates` counts embedded/media-tag candidates before link dedupe.
+Candidates are ranked by heuristic score (media kind/base evidence + media terms + query-token matches) and assigned `confidence` (`0.22 + 0.085 × score`, bounded 0.10–0.96). Duplicates (same normalized URL) are merged with `also_found_on`/`also_found_via`; Archive derivative URLs are merged via `variants`/`archive_identifier`/`archive_file`. Direct/stream candidates carry `validation` from bounded HEAD/GET-range probes. `pages[].candidate_urls` lists media candidates found on each page (embedded/linked), and `pages[].embedded_candidates` counts embedded/media-tag candidates before link dedupe.
+
+**Schema note:** `discover` candidates are discovery-stage records (`kind`, `media_kind`, `extension`, `discovered_via`, `evidence`, `validation`, …). They are intentionally **not** the same schema as `find` candidates (which add `id`, `channel`, `quality`, `confidence` from verification scoring, `auto_download`, etc.); pass discovered URLs to `preview`/`inspect`/`download` rather than treating discovery confidence as verification confidence.
 
 ## Workflow after discovery
 
@@ -139,11 +149,11 @@ Candidates are ranked by heuristic score (media kind/base evidence + media terms
 ## Limits (read this)
 
 - **Not a complete web index.** Coverage is whatever your host agent's search/provider returns plus bounded pages you feed it. Source Anything does not scrape Google/Bing/DuckDuckGo and does not have a bundled web index.
-- **Bounded crawl, not a site mirror.** Defaults allow 15 page fetches and 1 hop; use `--max-pages 40 --depth 2` for harder hunts, but crawls remain finite. Pages/levels outside the budget are listed in `skipped`.
+- **Bounded crawl, not a site mirror.** Defaults allow 15 HTML page fetches and 1 hop, plus separate small capacities for feeds (8) and sitemaps (5) and up to 30 bounded direct-candidate validations; use `--max-pages 40 --depth 2` for harder hunts, but crawls remain finite. Pages/levels outside the budget are listed in `skipped`. Boilerplate/UI filtering and relevance scoring are heuristic and can miss a relevant page or drop a low-information path.
 - **Search provider optional.** Without a configured provider or supplied URLs, there is no search. `--url-file -` accepts host-agent search output (plain text, Markdown, or JSON).
 - **Public pages only, robots/challenge aware.** No login, paywall, cookies, stealth, CAPTCHA or DRM bypass; robots-disallowed paths and blocked origins are skipped and reported. HTTP 403/401/407/429/451 stop that request.
 - **Static extraction plus optional render.** JS-only/encrypted MSE/DRM players may need `--render` (user-installed Playwright/Obscura) or fail; `--render` is not always available.
 - **Social platforms are not crawled.** Direct single post/reel/video URLs from your search are mapped as candidates; profile/channel pages are not followed.
 - **Search-provider API limits and terms apply.** SearXNG/Brave/Tavily keys or instance policies still govern requests; provider failures are surfaced per query and never sink the crawl.
-- **Relevance scoring is heuristic.** A weird page can score high on media terms, an image can look like content, or a valuable page can be missed if link text/URL lacks query/media keywords. Use more queries and URLs rather than trusting rank alone. Visual/identity verification is still separate (`preview`/`review`).
+- **Relevance scoring and validation are heuristic.** A weird page can score high on media terms, an image can look like content, a server can omit or mislabel Content-Type, or a valuable page can be missed if link text/URL lacks query/media keywords. Validation checks content type/availability only — not identity, frame content or licence. Use more queries and URLs rather than trusting rank alone; visual/identity verification is still separate (`preview`/`review`).
 - **No licence clearance.** Discovery only lists URLs/pages. Rights evidence must still be checked at the source and the user makes the licensing call.

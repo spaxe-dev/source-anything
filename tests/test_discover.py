@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -40,14 +41,32 @@ def not_found(url, status=404):
 
 
 class FakeTransport:
-    """Route table with an in-memory call log; raises FetchError(404) by default."""
+    """Route table with an in-memory call log; raises FetchError(404) by default.
+
+    Direct/stream candidates are validated with bounded HEAD (or tiny Range GET)
+    requests. When no explicit route matches a probe of a media-looking URL, the
+    fake behaves like a healthy CDN and returns a matching media Content-Type so
+    unrelated crawl tests do not need to register every synthetic media URL.
+    """
+
+    MEDIA_TYPES = {
+        ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime",
+        ".m4v": "video/mp4", ".ogv": "video/ogg", ".mkv": "video/x-matroska",
+        ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4",
+        ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+        ".webp": "image/webp", ".gif": "image/gif", ".m3u8": "application/vnd.apple.mpegurl",
+        ".mpd": "application/dash+xml",
+    }
 
     def __init__(self, routes=None):
         self.routes = list(routes or [])
         self.calls = []
 
-    def __call__(self, url, *, accept=None, timeout=15, max_bytes=3_000_000):
-        self.calls.append({"url": url, "accept": accept, "timeout": timeout, "max_bytes": max_bytes})
+    def __call__(self, url, *, accept=None, timeout=15, max_bytes=3_000_000, method="GET", range_bytes=False):
+        self.calls.append({
+            "url": url, "accept": accept, "timeout": timeout, "max_bytes": max_bytes,
+            "method": method, "range_bytes": bool(range_bytes),
+        })
         for matcher, value in self.routes:
             if callable(matcher):
                 matched = matcher(url)
@@ -62,6 +81,11 @@ class FakeTransport:
             if isinstance(value, Exception):
                 raise value
             return dict(value)
+        if method == "HEAD" or (method == "GET" and range_bytes):
+            suffix = Path(urllib.parse.urlsplit(url).path).suffix.lower()
+            ctype = self.MEDIA_TYPES.get(suffix)
+            if ctype:
+                return response(url, "", ctype, bytes=0)
         raise not_found(url)
 
     def urls(self):
@@ -304,7 +328,11 @@ class CrawlDiscoveryTests(unittest.TestCase):
         self.assertEqual(len(payload["pages"]), 0)
         self.assertEqual(payload["candidates"][0]["url"], "https://cdn.example.org/direct.mp4")
         self.assertEqual(payload["candidates"][0]["discovered_via"], "seed")
-        self.assertEqual(transport.calls, [])  # direct media seed is listed, not fetched
+        self.assertEqual(payload["candidates"][0]["validation"]["status"], "valid")
+        # direct media seed is validated with a bounded probe, not downloaded as a page
+        self.assertTrue(transport.calls)
+        self.assertTrue(all(call["method"] == "HEAD" or call["range_bytes"] for call in transport.calls))
+        self.assertTrue(all(call["url"] == "https://cdn.example.org/direct.mp4" for call in transport.calls))
 
     def test_media_content_type_endpoint_recognised_without_body(self) -> None:
         routes = [
@@ -519,6 +547,173 @@ class CrawlDiscoveryTests(unittest.TestCase):
         self.assertEqual(len(payload["pages"]), 1)
         self.assertIn("https://archive.org/download/demo/file.mp4", {c["url"] for c in payload["candidates"]})
 
+    def test_direct_candidate_validation_rejects_404_and_html_and_keeps_media(self) -> None:
+        page = """<html><head><title>Rare archive footage</title></head><body>
+        <video src="/media/good.mp4"></video>
+        <video src="/media/fake.mp4"></video>
+        <a href="https://example.org/missing.mp4">missing rare archive footage download</a>
+        </body></html>"""
+        routes = [
+            ("https://example.org/post", response("https://example.org/post", page)),
+            ("https://example.org/media/good.mp4", response("https://example.org/media/good.mp4", "", "video/mp4")),
+            ("https://example.org/media/fake.mp4", response("https://example.org/media/fake.mp4", "<html>challenge</html>", "text/html")),
+            ("https://example.org/missing.mp4", not_found("https://example.org/missing.mp4", 404)),
+        ]
+        payload, transport = self._run(
+            routes,
+            query="rare archive footage",
+            seeds=["https://example.org/post", "https://example.org/missing.mp4"],
+            depth=0,
+            max_pages=3,
+        )
+        by_url = {item["url"]: item for item in payload["candidates"]}
+        self.assertIn("https://example.org/media/good.mp4", by_url)
+        self.assertEqual(by_url["https://example.org/media/good.mp4"]["validation"]["status"], "valid")
+        self.assertNotIn("https://example.org/media/fake.mp4", by_url)
+        self.assertNotIn("https://example.org/missing.mp4", by_url)
+        invalid = [item for item in payload["skipped"] if item.get("source") == "validation"]
+        invalid_urls = {item["url"] for item in invalid}
+        self.assertEqual(invalid_urls, {"https://example.org/media/fake.mp4", "https://example.org/missing.mp4"})
+        self.assertTrue(any("404" in str(item.get("reason")) for item in invalid if item["url"].endswith("missing.mp4")))
+        self.assertTrue(any("not media" in str(item.get("reason")) for item in invalid if item["url"].endswith("fake.mp4")))
+        self.assertEqual(payload["stats"]["validation_invalid"], 2)
+        # HEAD validation was used; no page body was fetched for the direct media URLs.
+        head_urls = {call["url"] for call in transport.calls if call["method"] == "HEAD"}
+        self.assertIn("https://example.org/media/good.mp4", head_urls)
+        self.assertIn("https://example.org/media/fake.mp4", head_urls)
+        self.assertIn("https://example.org/missing.mp4", head_urls)
+
+    def test_validation_falls_back_to_range_get_when_head_is_rejected(self) -> None:
+        def reject_head(url):
+            # Simulate a CDN that rejects HEAD with 405, then serves a valid Range GET.
+            raise research.FetchError("HTTP 405 Method Not Allowed", status=405)
+
+        class MethodAwareTransport(FakeTransport):
+            def __call__(self, url, *, accept=None, timeout=15, max_bytes=3_000_000, method="GET", range_bytes=False):
+                if method == "HEAD" and url.endswith("clip.mp4"):
+                    self.calls.append({"url": url, "method": method, "range_bytes": False})
+                    return reject_head(url)
+                return super().__call__(url, accept=accept, timeout=timeout, max_bytes=max_bytes, method=method, range_bytes=range_bytes)
+
+        transport = MethodAwareTransport([
+            ("https://cdn.example.org/clip.mp4", lambda url, **kw: response(url, "", "video/mp4", bytes=0)),
+        ])
+        payload = discover.discover_web(
+            "rare clip", seed_urls=["https://cdn.example.org/clip.mp4"], use_provider=False,
+            max_pages=1, depth=0, delay=0, transport=transport,
+        )
+        candidate = payload["candidates"][0]
+        self.assertEqual(candidate["validation"]["status"], "valid")
+        self.assertEqual(candidate["validation"]["method"], "GET range")
+        self.assertTrue(any(call.get("range_bytes") for call in transport.calls))
+
+    def test_archive_details_embed_ui_badge_and_variant_dedupe(self) -> None:
+        page = """<html><head><title>After the San Francisco Earthquake 1906</title></head><body>
+        <a href="/details/MyFilm/earthquake.mp4">earthquake details mp4</a>
+        <a href="/embed/MyFilm/earthquake.mp4">earthquake embed player</a>
+        <a href="/download/MyFilm/earthquake.mp4">earthquake download mp4</a>
+        <a href="/download/MyFilm/earthquake_512kb.mp4">earthquake 512kb mp4</a>
+        <a href="/download/MyFilm/earthquake.ogv">earthquake ogv</a>
+        <img src="https://archive.org/images/cc/by.png" alt="CC BY badge">
+        <img src="https://archive.org/images/cc/by-sa.png" alt="CC BY-SA badge">
+        </body></html>"""
+        routes = [
+            ("https://archive.org/details/MyFilm", response("https://archive.org/details/MyFilm", page)),
+        ]
+        payload, _transport = self._run(
+            routes,
+            query="san francisco earthquake 1906",
+            seeds=["https://archive.org/details/MyFilm", "https://archive.org/embed/MyFilm/earthquake.mp4"],
+            depth=0,
+            max_pages=2,
+        )
+        urls = {item["url"]: item for item in payload["candidates"]}
+        # Archive /details/<file>.mp4 is never promoted to a direct media candidate.
+        self.assertFalse(any("/details/" in url for url in urls))
+        # /embed/ URLs become iframe/player leads instead of direct downloads.
+        embed = urls["https://archive.org/embed/MyFilm/earthquake.mp4"]
+        self.assertEqual(embed["kind"], "iframe")
+        self.assertEqual(embed["media_kind"], "video")
+        archive_downloads = [item for url, item in urls.items() if "/download/" in url]
+        self.assertEqual(len(archive_downloads), 1)
+        merged = archive_downloads[0]
+        self.assertEqual(merged["archive_identifier"], "MyFilm")
+        self.assertEqual(merged["archive_file"], "earthquake")
+        variant_urls = {item["url"] for item in merged.get("variants") or []}
+        all_download_urls = {
+            "https://archive.org/download/MyFilm/earthquake.mp4",
+            "https://archive.org/download/MyFilm/earthquake_512kb.mp4",
+            "https://archive.org/download/MyFilm/earthquake.ogv",
+        }
+        self.assertEqual({merged["url"]} | variant_urls, all_download_urls)
+        self.assertEqual(len(variant_urls), 2)
+        # License/CC badge UI images are not media candidates.
+        self.assertFalse(any("/images/cc/" in url for url in urls))
+
+    def test_feed_and_sitemap_endpoints_have_separate_budget_and_filter_boilerplate(self) -> None:
+        page = """<html><head><title>Rare rocket archive</title>
+        <link rel="alternate" type="application/rss+xml" href="/feed/">
+        <link rel="sitemap" href="/sitemap.xml">
+        </head><body>
+        <a href="/hello-world/">Hello world rocket test post</a>
+        <a href="/lorem-ipsum-dolor/">Lorem ipsum rocket placeholder</a>
+        <a href="/rocket-footage">more rare rocket footage</a>
+        </body></html>"""
+        feed = """<?xml version="1.0"?><rss version="2.0"><channel><title>Rare rocket feed</title>
+        <item><title>Hello world!</title><link>https://example.org/hello-world/</link></item>
+        <item><title>Lorem ipsum dolor sit amet</title><link>https://example.org/lorem-ipsum/</link></item>
+        <item><title>Rare rocket launch footage</title><link>https://example.org/rocket-launch</link>
+        <enclosure url="https://cdn.example.org/rocket-launch.mp4" type="video/mp4"/></item>
+        </channel></rss>"""
+        sitemap = """<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+        <url><loc>https://example.org/hello-world/</loc></url>
+        <url><loc>https://example.org/rocket-pad-footage</loc><title>Rare rocket pad footage</title></url>
+        </urlset>"""
+        routes = [
+            ("https://example.org/home", response("https://example.org/home", page)),
+            ("https://example.org/feed/", response("https://example.org/feed/", feed, "application/rss+xml")),
+            ("https://example.org/sitemap.xml", response("https://example.org/sitemap.xml", sitemap, "application/xml")),
+            ("https://example.org/rocket-launch", response("https://example.org/rocket-launch", "<html><body><video src='/launch.mp4'></video></body></html>")),
+            ("https://example.org/rocket-pad-footage", response("https://example.org/rocket-pad-footage", "<html><body><video src='/pad.mp4'></video></body></html>")),
+            ("https://example.org/rocket-footage", response("https://example.org/rocket-footage", "<html><body><video src='/more.mp4'></video></body></html>")),
+        ]
+        # One HTML page budget: seed + feed + sitemap endpoints still all fetch.
+        payload, _transport = self._run(
+            routes,
+            query="rare rocket footage",
+            seeds=["https://example.org/home", "https://example.org/feed/", "https://example.org/sitemap.xml"],
+            depth=0,
+            max_pages=1,
+        )
+        stats = payload["stats"]
+        self.assertEqual(stats["html_pages_fetched"], 1)
+        self.assertEqual(stats["feed_endpoints_fetched"], 1)
+        self.assertEqual(stats["sitemap_endpoints_fetched"], 1)
+        self.assertEqual(stats["pages_fetched"], 3)
+        fetched = {page["url"] for page in payload["pages"]}
+        self.assertEqual(fetched, {"https://example.org/home", "https://example.org/feed/", "https://example.org/sitemap.xml"})
+        candidates = {item["url"] for item in payload["candidates"]}
+        self.assertIn("https://cdn.example.org/rocket-launch.mp4", candidates)
+        # Boilerplate pages are never queued even when query terms appear in their anchor text.
+        skipped_urls = {item.get("url") for item in payload["skipped"]}
+        self.assertFalse(any("hello-world" in str(url) or "lorem-ipsum" in str(url) for url in fetched | skipped_urls))
+
+        # Depth 1: boilerplate links/feed items are filtered; relevant feed item + sitemap URL queue.
+        payload2, transport2 = self._run(
+            routes,
+            query="rare rocket footage",
+            seeds=["https://example.org/home", "https://example.org/feed/", "https://example.org/sitemap.xml"],
+            depth=1,
+            max_pages=4,
+        )
+        urls_requested = transport2.urls()
+        self.assertFalse(any("hello-world" in url or "lorem-ipsum" in url for url in urls_requested))
+        candidates2 = {item["url"] for item in payload2["candidates"]}
+        self.assertIn("https://cdn.example.org/rocket-launch.mp4", candidates2)
+        self.assertIn("https://example.org/pad.mp4", candidates2)
+        self.assertIn("https://example.org/more.mp4", candidates2)
+        self.assertEqual(payload2["stats"]["html_pages_fetched"], 4)
+
     def test_render_markdown_includes_provider_candidates_pages_and_errors(self) -> None:
         payload = {
             "query": "rare film",
@@ -544,6 +739,7 @@ class DefaultTransportTests(unittest.TestCase):
         routes = {
             "/robots.txt": (404, "text/plain", b"not found", {}),
             "/page": (200, "text/html; charset=utf-8", body_html, {"Content-Encoding": "gzip"}),
+            "/clip.mp4": (200, "video/mp4", b"x" * 200000, {}),
             "/media": (200, "video/mp4", b"x" * 200000, {}),
             "/media-size": (200, "video/mp4", b"x" * 200000, {}),
         }
@@ -552,7 +748,7 @@ class DefaultTransportTests(unittest.TestCase):
             def log_message(self, format, *args):  # noqa: A002
                 pass
 
-            def do_GET(self):  # noqa: N802
+            def _headers(self, send_body=True):
                 status, ctype, body, extra = routes.get(self.path, (404, "text/plain", b"no", {}))
                 self.send_response(status)
                 self.send_header("Content-Type", ctype)
@@ -560,7 +756,14 @@ class DefaultTransportTests(unittest.TestCase):
                 for key, value in extra.items():
                     self.send_header(key, value)
                 self.end_headers()
-                self.wfile.write(body)
+                if send_body:
+                    self.wfile.write(body)
+
+            def do_GET(self):  # noqa: N802
+                self._headers(send_body=True)
+
+            def do_HEAD(self):  # noqa: N802
+                self._headers(send_body=False)
 
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)

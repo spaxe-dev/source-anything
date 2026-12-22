@@ -2480,6 +2480,40 @@ def _domain_blocked(host: str, key: str) -> bool:
     return False
 
 
+def _seed_url_priority(url: str, subject: str) -> float:
+    """Prefer entity-specific article/mission URLs over broad audience or index paths."""
+    try:
+        parts = urllib.parse.urlsplit(str(url or ""))
+    except ValueError:
+        return 0.0
+    path = urllib.parse.unquote(parts.path or "").lower()
+    if not path:
+        return 0.0
+    words = [
+        word for word in re.findall(r"[a-z0-9]+", str(subject or "").lower())
+        if len(word) >= 2 and word not in _MEDIA_GENERIC_WORDS
+    ]
+    compact_subject = "".join(words)
+    compact_path = re.sub(r"[^a-z0-9]+", "", path)
+    score = 0.0
+    if compact_subject and len(compact_subject) >= 4 and compact_subject in compact_path:
+        score += 3.0
+    for word in words:
+        if word in path or (len(word) >= 4 and word in compact_path):
+            score += 1.0 if len(word) >= 4 else 0.5
+    segments = [segment for segment in path.split("/") if segment]
+    score += min(1.0, 0.15 * len(segments))
+    if any(segment in ("index.html", "index.htm", "index.php") for segment in segments):
+        score -= 0.4
+    if any(part in path for part in ("/audience/", "/forstudents/", "/kids/", "/teachers/", "/education/")):
+        score -= 0.5
+    if path.endswith((".pdf", ".doc", ".docx", ".ppt", ".pptx", ".zip")):
+        score -= 0.8
+    if re.search(r"(?:^|[/_.-])(?:audio|anniversary)(?:[/_.-]|$)", path):
+        score -= 0.4
+    return round(score, 3)
+
+
 def _candidate_domains_from_extlinks(extlinks: list[str], subject: str, entity_name: str = "") -> list[dict]:
     """Fallback when Wikidata has no P856: a domain clearly linked to the entity.
 
@@ -2521,7 +2555,7 @@ def _candidate_domains_from_extlinks(extlinks: list[str], subject: str, entity_n
             if _text_matches_token(path_text, tok):
                 entry["path_match"] = True
                 url_matches = True
-        if url_matches and url not in entry["matched_urls"] and len(entry["matched_urls"]) < 3:
+        if url_matches and url not in entry["matched_urls"]:
             entry["matched_urls"].append(url)
     ranked: list[dict] = []
     for entry in counts.values():
@@ -2541,7 +2575,10 @@ def _candidate_domains_from_extlinks(extlinks: list[str], subject: str, entity_n
         else:
             host = sorted(hosts.items(), key=lambda pair: (-pair[1], pair[0]))[0][0]
         evidence = "domain name" if entry["domain_match"] else "linked URL path"
-        seed_urls = list(entry["matched_urls"])
+        seed_urls = sorted(
+            entry["matched_urls"],
+            key=lambda url: (-_seed_url_priority(url, subject_text), url),
+        )[:3]
         if not seed_urls and entry["domain_match"]:
             # Domain-name match: the homepage itself is the likely entity site.
             seed_urls = [f"https://{host}/"]
@@ -3167,18 +3204,21 @@ def probe_site(
         "sitemaps": [], "feeds": [], "pages_inspected": [], "profiles": [], "skipped": [],
         "error": None, "short_circuit": None, "skipped_embedded": 0, "elapsed_ms": 0,
     }
+    context_subject = subject or (str((entity or {}).get("subject") or "") if isinstance(entity, dict) else "")
     seed_urls_clean: list[str] = []
     for raw_seed in seed_urls or []:
         seed = canonical_url(str(raw_seed or ""))
         if seed and seed not in seed_urls_clean:
             seed_urls_clean.append(seed)
+    seed_urls_clean.sort(key=lambda url: (-_seed_url_priority(url, context_subject), url))
     if seed_urls_clean:
         site["seed_urls"] = seed_urls_clean[:3]
     candidates: list[dict] = []
     error_entries: list[dict] = []
     error_keys: set[tuple[str, str]] = set()
-    context_subject = subject or (str((entity or {}).get("subject") or "") if isinstance(entity, dict) else "")
     tokens = _relevance_tokens(context_subject, entity)
+    entity_name = str((entity or {}).get("name") or "") if isinstance(entity, dict) else ""
+    strict_tokens = _relevance_tokens(context_subject, {"name": entity_name} if entity_name else None) or tokens
     explicit_url = bool(isinstance(entity, dict) and entity.get("query_type") == "url")
 
     def add_error(stage: str, message: str) -> None:
@@ -3328,8 +3368,15 @@ def probe_site(
             same = _same_site(url, domain_key)
             if same and not allowed(url):
                 continue
-            if not official and not page_title_relevant and not is_relevant_page(text or page_title, url):
-                continue
+            if not official:
+                if probed_probable:
+                    # Probable-official links must carry a primary subject term in
+                    # link text/URL, never merely inherit relevance from the seed
+                    # page header/domain (alias words alone are not enough here).
+                    if not strict_tokens or not _matches_any_token([text or "", url], strict_tokens):
+                        continue
+                elif not page_title_relevant and not is_relevant_page(text or page_title, url):
+                    continue
             cls = classify_link(url, text, same_site=same)
             if cls is None:
                 if not same:
@@ -3407,13 +3454,14 @@ def probe_site(
                 continue
             if any(c.get("url") == seed for c in candidates):
                 continue
+            seed_score = round(2.0 + min(2.0, _seed_url_priority(seed, context_subject) * 0.25), 2)
             cls = {
-                "kind": "page", "category": "web", "score": 2.0, "keywords": [],
+                "kind": "page", "category": "web", "score": seed_score, "keywords": [],
                 "downloadable": True, "download_mode": "embedded", "media_kind": None, "note": None,
             }
             candidates.append(_make_candidate(
                 seed, cls, title=_title_from_url(seed),
-                confidence=_confidence(base_conf, 2.0),
+                confidence=_confidence(base_conf, seed_score),
                 reason="Wikipedia external-link seed page for subject (probable-official site; strict relevance)",
                 found_on=seed_from or site_url, source_type="seed", official=False,
                 site_source=source, page_title=site.get("title"), page_origin=_origin(seed),
@@ -3726,6 +3774,7 @@ def probe_site(
         if current is None or (cand["confidence"], cand["score"]) > (current["confidence"], current["score"]):
             page_pool_map[key] = cand
     page_pool = sorted(page_pool_map.values(), key=lambda c: (-c["confidence"], -c["score"], c["url"]))
+    failed_seed_keys: set[str] = set()
     inspected = 0
     for page_cand in page_pool:
         if inspected >= max(0, int(inspect_quota)):
@@ -3801,8 +3850,21 @@ def probe_site(
         except FetchError as exc:
             clean = _clean_fetch_error(exc)
             info["error"] = _truncate(clean, 200)
+            if from_seed and (
+                getattr(exc, "status", None) in (404, 410)
+                or re.search(r"\b(?:404|410)\b", clean)
+            ):
+                failed_seed_keys.add(_dedupe_key(page_url))
             add_error("inspect", f"{page_url}: {clean}")
         site["pages_inspected"].append(info)
+    if failed_seed_keys:
+        candidates = [
+            cand for cand in candidates
+            if not (
+                cand.get("source_type") == "seed"
+                and _dedupe_key(str(cand.get("url") or "")) in failed_seed_keys
+            )
+        ]
 
     site["profiles"] = profiles
     if len(candidates) > MAX_CANDIDATES_PER_SITE:

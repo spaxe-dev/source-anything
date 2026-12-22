@@ -415,6 +415,44 @@ class CommonsMetadataTests(unittest.TestCase):
         self.assertIn("UsageTerms", signal["reason"])
         self.assertIn("not legal clearance", signal["reason"])
 
+    def test_commons_extmetadata_readable_creator_from_credit_when_artist_is_url(self) -> None:
+        parsed = licensing.parse_commons_extmetadata(
+            {
+                "LicenseShortName": {"value": "Public Domain"},
+                "UsageTerms": {"value": "Creative Commons Public Domain Dedication"},
+                "Copyrighted": {"value": "True"},
+                "Artist": {"value": "https://archive.org/movies/details-db.php?collection=prelinger&collectionid=20191"},
+                "Credit": {
+                    "value": "This file is from the Prelinger Archives , which released it explicitly into the public domain, using the Creative Commons Public Domain Dedication . To the uploader: Please provide as parameter the…"
+                },
+            },
+            page_url=self.SF_PAGE_URL,
+            page_title="File:San Francisco Earthquake aftermath, 1906.ogv",
+        )
+        self.assertEqual(parsed["creator"], "Prelinger Archives")
+        self.assertIn("archive.org", parsed["artist"])
+        self.assertIn("Prelinger Archives", parsed["credit"])
+        self.assertEqual(parsed["signal"]["confidence"], "high")
+        self.assertEqual(parsed["signal"]["source"], "wikimedia:extmetadata")
+        # A URL-only artist with a short library credit falls back to the credit text.
+        via_credit = licensing.parse_commons_extmetadata(
+            {
+                "LicenseShortName": {"value": "Public domain"},
+                "Artist": {"value": "https://example.org/contributor/123"},
+                "Credit": {"value": "Library of Congress"},
+            }
+        )
+        self.assertEqual(via_credit["creator"], "Library of Congress")
+        # A readable Artist still wins over Credit.
+        artist_wins = licensing.parse_commons_extmetadata(
+            {
+                "LicenseShortName": {"value": "CC BY 4.0"},
+                "Artist": {"value": "Jane Doe"},
+                "Credit": {"value": "This file is from the Prelinger Archives , which released it."},
+            }
+        )
+        self.assertEqual(artist_wins["creator"], "Jane Doe")
+
     def test_commons_extmetadata_only_copyrighted_false_and_empty(self) -> None:
         parsed = licensing.parse_commons_extmetadata({"Copyrighted": {"value": "False"}})
         self.assertEqual(parsed["creator"], None)

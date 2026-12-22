@@ -49,7 +49,11 @@ MAX_DEPTH = 2
 MAX_SEED_URLS = 200
 MAX_CANDIDATES = 120
 MAX_CANDIDATES_PER_PAGE = 40
+MAX_DIRECT_VALIDATIONS = 30
+VALIDATION_MAX_TIMEOUT = 8.0
 MAX_LINKS_PER_PAGE = 250
+MAX_FEED_ENDPOINTS = 8
+MAX_SITEMAP_ENDPOINTS = 5
 MAX_FEEDS_PER_PAGE = 5
 MAX_SITEMAPS_PER_PAGE = 3
 MAX_CHILD_SITEMAPS = 4
@@ -109,6 +113,24 @@ _FEED_PATH_RE = re.compile(r"(?:^|/)(?:feed|feeds|rss|atom|rss2|feed\.xml|rss\.x
 _SITEMAP_PATH_RE = re.compile(r"(?:sitemap[^/]*\.xml(?:\.gz)?|sitemap_index\.xml)(?:$|\?)", re.I)
 _ROBOTS_PATH_RE = re.compile(r"/robots\.txt$", re.I)
 _TRACKING_PATH_PARTS = ("/share", "/sharer", "/intent/", "/submit", "/pin/create", "/dialog/")
+_UI_PATH_RE = re.compile(
+    r"/(?:images?/cc|images?/licen[cs]e|licen[cs]es?|badges?|icons?|sprites?|avatars?|emoji|services/img)(?:/|$)",
+    re.I,
+)
+_ARCHIVE_DERIVATIVE_RE = re.compile(
+    r"(?:[_.-](?:\d+kb(?:ps)?|vbr|ia|derivative|h\.?264[^.]*|mpeg4[^.]*|vp9[^.]*|hires|std))+$",
+    re.I,
+)
+_BOILERPLATE_PATH_RE = re.compile(
+    r"(?:^|/)(?:hello[-_]?world|lorem[-_]?ipsum(?:[-_]?dolor)?|sample[-_]page|test[-_]post(?:-[a-z0-9-]+)?|"
+    r"uncategorized|(?:lorem|ipsum|ridiculus|sodales|tincidunt|curabitur|ornare)(?:[-_/]|$))(?:/|$|[-_])",
+    re.I,
+)
+_BOILERPLATE_TEXT_RE = re.compile(
+    r"\b(?:hello[\s_-]*world|lorem[\s_-]+ipsum|dolor[\s_-]+sit[\s_-]+amet|ornare[\s_-]+ridiculus|"
+    r"ridiculus[\s_-]+sodales|proin[\s_-]+tincidunt|consectetur[\s_-]+adipiscing)\b",
+    re.I,
+)
 
 HTML_ACCEPT = (
     "text/html,application/xhtml+xml,application/xml;q=0.9,text/xml;q=0.9,"
@@ -312,6 +334,8 @@ _UI_IMAGE_TOKENS = (
 def _is_icon_or_thumb(url: str, text: str = "") -> bool:
     if embed.is_tracker_url(url) or embed.is_thumbnail_url(url):
         return True
+    if _is_ui_asset_path(url):
+        return True
     lowered = urllib.parse.unquote(url or "").lower()
     if any(token in lowered for token in ("track_js", "tracking", "analytics", "pixel.gif", "1x1.gif")):
         return True
@@ -319,9 +343,126 @@ def _is_icon_or_thumb(url: str, text: str = "") -> bool:
     if research._is_icon_like(filename):
         return True
     stem = filename.lower().rsplit(".", 1)[0]
-    if stem in ("0", "cc", "cc0", "pd", "blank", "spacer", "transparent", "pixel", "1x1"):
+    if stem in (
+        "0", "cc", "cc0", "pd", "blank", "spacer", "transparent", "pixel", "1x1",
+        "by", "by-sa", "by-nc", "by-nd", "by-nc-sa", "by-nc-nd",
+        "cc-by", "cc-by-sa", "cc-by-nc", "cc-by-nd", "cc-by-nc-sa", "cc-by-nc-nd",
+        "zero", "publicdomain", "public-domain",
+    ):
         return True
     return any(token in stem for token in _UI_IMAGE_TOKENS)
+
+
+def _is_ui_asset_path(url: str) -> bool:
+    path = urllib.parse.unquote(_path(url) or "")
+    return bool(_UI_PATH_RE.search(path))
+
+
+def _is_boilerplate(url: str, text: str = "") -> bool:
+    raw_path = urllib.parse.unquote(_path(url) or "")
+    if _BOILERPLATE_PATH_RE.search(raw_path):
+        return True
+    title = str(text or "")
+    return bool(title and _BOILERPLATE_TEXT_RE.search(title))
+
+
+def _archive_route(url: str) -> Optional[dict]:
+    """Parse bare archive.org details/embed/download URL forms (not CDN hosts)."""
+    host = _host(url)
+    if host not in ("archive.org", "www.archive.org"):
+        return None
+    parts = [urllib.parse.unquote(part) for part in _path(url).split("/") if part]
+    if len(parts) < 2:
+        return None
+    route = parts[0].lower()
+    if route not in ("details", "embed", "download"):
+        return None
+    return {
+        "route": route,
+        "identifier": parts[1],
+        "file": "/".join(parts[2:]) if len(parts) > 2 else None,
+    }
+
+
+def _archive_identity(url: str) -> Optional[dict]:
+    """Collapse Archive /download/<id>/<derivative file> variants of one base file."""
+    route = _archive_route(url)
+    if not route or route["route"] != "download" or not route.get("file"):
+        return None
+    name = urllib.parse.unquote(route["file"].split("/")[-1])
+    if "." not in name:
+        return None
+    stem, _ext = name.rsplit(".", 1)
+    base = stem
+    previous = None
+    while previous != base:
+        previous = base
+        base = _ARCHIVE_DERIVATIVE_RE.sub("", base)
+    base_key = re.sub(r"[^a-z0-9]+", "-", base.lower()).strip("-")
+    if not base_key:
+        return None
+    return {
+        "identity": f"archive:{route['identifier'].lower()}:{base_key}",
+        "identifier": route["identifier"],
+        "base_file": base_key,
+    }
+
+
+def _variant_entry(item: dict) -> dict:
+    return {
+        "url": item.get("url"),
+        "extension": item.get("extension"),
+        "media_kind": item.get("media_kind"),
+        "discovered_via": item.get("discovered_via"),
+    }
+
+
+def _merge_archive_variant(existing: dict, incoming: dict, identity: dict) -> None:
+    """Merge Archive derivative variants of the same movie into one candidate."""
+    existing_variants = [
+        dict(v) for v in (existing.get("variants") or []) if isinstance(v, dict) and v.get("url")
+    ]
+    incoming_variants = [
+        dict(v) for v in (incoming.get("variants") or []) if isinstance(v, dict) and v.get("url")
+    ]
+    old_primary = dict(existing)
+    all_variants = existing_variants + incoming_variants
+    existing_rank = (float(existing.get("score") or 0.0), float(existing.get("confidence") or 0.0))
+    incoming_rank = (float(incoming.get("score") or 0.0), float(incoming.get("confidence") or 0.0))
+    if incoming_rank > existing_rank:
+        primary = dict(incoming)
+        loser = old_primary
+    else:
+        primary = old_primary
+        loser = incoming
+    pages: List[str] = []
+    for page in [*(existing.get("also_found_on") or []), existing.get("page_url"),
+                 *(incoming.get("also_found_on") or []), incoming.get("page_url")]:
+        if page and page != primary.get("page_url") and page not in pages:
+            pages.append(page)
+    vias: List[str] = []
+    for via in [*(existing.get("also_found_via") or []), existing.get("discovered_via"),
+                *(incoming.get("also_found_via") or []), incoming.get("discovered_via")]:
+        if via and via != primary.get("discovered_via") and via not in vias:
+            vias.append(via)
+    variant_pool = [*all_variants, _variant_entry(loser)]
+    variants: List[dict] = []
+    seen_urls = {primary.get("url")}
+    for variant in variant_pool:
+        url = variant.get("url")
+        if not url or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        variants.append(variant)
+    existing.clear()
+    existing.update(primary)
+    existing["archive_identifier"] = identity.get("identifier")
+    existing["archive_file"] = identity.get("base_file")
+    existing["variants"] = variants[:8]
+    if pages:
+        existing["also_found_on"] = pages[:8]
+    if vias:
+        existing["also_found_via"] = vias[:6]
 
 
 def _query_tokens(query: str) -> List[str]:
@@ -640,18 +781,24 @@ def default_http_transport(
     accept: Optional[str] = None,
     timeout: float = DEFAULT_TIMEOUT,
     max_bytes: int = MAX_PAGE_BYTES,
+    method: str = "GET",
+    range_bytes: bool = False,
 ) -> dict:
     """Fetch one URL, reading bodies only for text/HTML/XML/JSON types.
 
-    Binary media responses return headers/content-type without reading the
-    body, so discovery can recognise media endpoints without downloading them.
+    ``HEAD`` and tiny ``Range: bytes=0-0`` GET probes return headers/content-type
+    without downloading media. Binary media responses on normal GETs also
+    return headers/content-type without reading the body.
     """
+    http_method = str(method or "GET").upper()
     headers = {
         "User-Agent": research._user_agent(),
         "Accept": accept or HTML_ACCEPT,
         "Accept-Language": "en-US,en;q=0.8",
     }
-    request = urllib.request.Request(url, headers=headers, method="GET")
+    if range_bytes:
+        headers["Range"] = "bytes=0-0"
+    request = urllib.request.Request(url, headers=headers, method=http_method)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             status = getattr(response, "status", 200) or 200
@@ -660,6 +807,15 @@ def default_http_transport(
             ctype = (response.headers.get_content_type() or "").lower()
             charset = response.headers.get_content_charset()
             encoding = (response.headers.get("Content-Encoding") or "").lower()
+            if http_method == "HEAD":
+                return {
+                    "status": status,
+                    "final_url": final_url,
+                    "content_type": ctype or content_type,
+                    "text": "",
+                    "bytes": 0,
+                    "truncated": False,
+                }
             readable = (
                 not ctype
                 or ctype.startswith("text/")
@@ -736,7 +892,7 @@ def default_http_transport(
 
 
 class WebFetcher:
-    """Small bounded GET client with counters and injectable transport."""
+    """Small bounded HTTP client with counters and injectable transport."""
 
     def __init__(
         self,
@@ -749,13 +905,15 @@ class WebFetcher:
         self.requests = 0
         self.bytes = 0
 
-    def fetch(
+    def _call(
         self,
         url: str,
         *,
         accept: Optional[str] = None,
         timeout: Optional[float] = None,
         max_bytes: int = MAX_PAGE_BYTES,
+        method: str = "GET",
+        range_bytes: bool = False,
     ) -> dict:
         if not _is_http_url(url):
             raise research.FetchError(f"not an http(s) URL: {url!r}")
@@ -766,6 +924,8 @@ class WebFetcher:
                 accept=accept or HTML_ACCEPT,
                 timeout=float(timeout or self.timeout),
                 max_bytes=int(max_bytes),
+                method=method,
+                range_bytes=bool(range_bytes),
             )
         except research.FetchError:
             raise
@@ -781,6 +941,19 @@ class WebFetcher:
         response.setdefault("bytes", len(str(response.get("text") or "").encode("utf-8", errors="replace")))
         response.setdefault("truncated", False)
         self.bytes += int(response.get("bytes") or 0)
+        return response
+
+    def fetch(
+        self,
+        url: str,
+        *,
+        accept: Optional[str] = None,
+        timeout: Optional[float] = None,
+        max_bytes: int = MAX_PAGE_BYTES,
+    ) -> dict:
+        response = self._call(
+            url, accept=accept, timeout=timeout, max_bytes=max_bytes, method="GET", range_bytes=False
+        )
         final_url = str(response.get("final_url") or url)
         ctype = str(response.get("content_type") or "").lower()
         text = str(response.get("text") or "")
@@ -794,6 +967,57 @@ class WebFetcher:
                     f"redirected to a login page ({final_url}); skipped (never bypassed)"
                 )
         return response
+
+    def probe(self, url: str, *, timeout: Optional[float] = None) -> dict:
+        """Bounded HEAD + tiny Range GET fallback for direct-candidate validation."""
+        probe_timeout = min(self.timeout, VALIDATION_MAX_TIMEOUT)
+        if timeout is not None:
+            probe_timeout = min(float(timeout), VALIDATION_MAX_TIMEOUT)
+        head_error: Optional[research.FetchError] = None
+        try:
+            response = self._call(
+                url, accept="*/*", timeout=probe_timeout, max_bytes=2048, method="HEAD", range_bytes=False
+            )
+        except research.FetchError as exc:
+            status = getattr(exc, "status", None)
+            if status in (400, 403, 405, 501):
+                head_error = exc
+            else:
+                return {
+                    "ok": False, "method": "HEAD", "status": status,
+                    "error": research._one_line(str(exc), 240),
+                }
+        else:
+            ctype = str(response.get("content_type") or "").strip()
+            status = int(response.get("status") or 200)
+            if status in (400, 403, 405, 501) or not ctype:
+                if status not in (400, 403, 405, 501) and ctype:
+                    return {
+                        "ok": True, "method": "HEAD", "status": status,
+                        "final_url": response.get("final_url") or url,
+                        "content_type": ctype,
+                    }
+                head_error = research.FetchError(f"HEAD HTTP {status}", status=status)
+            else:
+                return {
+                    "ok": True, "method": "HEAD", "status": status,
+                    "final_url": response.get("final_url") or url,
+                    "content_type": ctype,
+                }
+        try:
+            response = self._call(
+                url, accept="*/*", timeout=probe_timeout, max_bytes=2048, method="GET", range_bytes=True
+            )
+        except research.FetchError as exc:
+            return {
+                "ok": False, "method": "GET range", "status": getattr(exc, "status", None),
+                "error": research._one_line(str(exc), 240),
+            }
+        return {
+            "ok": True, "method": "GET range", "status": int(response.get("status") or 200),
+            "final_url": response.get("final_url") or url,
+            "content_type": str(response.get("content_type") or "").strip(),
+        }
 
 
 class RobotsPolicy:
@@ -965,6 +1189,10 @@ def _should_follow_link(
 ) -> Optional[dict]:
     if _is_login_like_url(url) or _is_share_or_tracker_url(url):
         return None
+    if _feed_or_sitemap_url(url):
+        return None
+    if _is_boilerplate(url, text):
+        return None
     if _is_social_host(url) and _social_media_url(url) is not True:
         return None
     if not cross_site and not same_site_bonus:
@@ -993,6 +1221,8 @@ def _should_follow_link(
         score += 0.25
     if not cross_site:
         score -= 1.2
+    if path_low in ("", "/"):
+        score -= 0.6  # homepages rarely hold the specific media; prefer deeper subject pages
     threshold = 0.8 if query else 0.45
     # A query match or a strong media hint can carry a link; pure same-site nav cannot.
     if not hits and not hint_words:
@@ -1112,6 +1342,24 @@ def _guess_media_candidate(url: str, text: str = "") -> Optional[dict]:
 
 
 def _classify_url(url: str, text: str = "") -> Optional[dict]:
+    if _is_ui_asset_path(url) or _is_boilerplate(url, text):
+        return None
+    archive = _archive_route(url)
+    if archive:
+        if archive["route"] == "details":
+            # Archive item pages are HTML (crawl them); /details/<file>.mp4 is never direct media.
+            return None
+        if archive["route"] == "embed":
+            return {
+                "kind": "iframe", "media_kind": "video", "extension": None,
+                "downloadable": True, "base_score": 2.2,
+                "note": "Archive.org embed page (iframe/player), not a direct media file",
+            }
+        if archive["route"] == "download" and archive.get("file"):
+            media = _guess_media_candidate(url, text)
+            if media and media.get("kind") != "document":
+                return media
+        return None
     player = _guess_player_candidate(url, text)
     if player:
         return player
@@ -1304,6 +1552,14 @@ def _sorted_media_from_embedded(
         if not url or _is_login_like_url(url):
             continue
         ext = _extension(url) or (str(candidate.get("extension") or "").lower() or "")
+        if _is_ui_asset_path(url) or _is_icon_or_thumb(url, page_title):
+            continue
+        archive = _archive_route(url)
+        if archive:
+            if archive["route"] == "details":
+                continue
+            if archive["route"] == "embed":
+                kind = "iframe"
         if kind in ("direct", "media"):
             if ext in STREAM_EXTS:
                 kind = "stream"
@@ -1360,12 +1616,23 @@ def _feed_candidates_and_links(
     candidates: List[dict] = []
     queued = 0
     feed_title = _one_line(feed.get("title"), 180) or _fallback_title(feed_url)
-    for item in feed.get("items") or []:
-        if not isinstance(item, dict):
-            continue
+    raw_items = [item for item in (feed.get("items") or []) if isinstance(item, dict)]
+    if query:
+        # Process the most query-relevant feed items first so a long feed cannot
+        # crowd the page queue with low-relevance entries before useful ones.
+        def _scored_feed_item(pair: Tuple[int, dict]) -> Tuple[float, int]:
+            pos, item = pair
+            score, _hits, _words = _link_relevance(
+                str(item.get("url") or ""), str(item.get("title") or "") + " " + str(item.get("content") or ""), query
+            )
+            return (-round(score, 4), pos)
+        raw_items = [item for _rank, item in sorted(enumerate(raw_items), key=_scored_feed_item)]
+    for item in raw_items:
         title = _one_line(item.get("title"), 180)
         item_url = _canonical(item.get("url"), feed_url)
         content = _one_line(item.get("content"), 300)
+        if _is_boilerplate(item_url or "", title) or _is_boilerplate(feed_url, title):
+            continue
         for media in item.get("media") or []:
             if not isinstance(media, dict):
                 continue
@@ -1424,7 +1691,7 @@ def _sitemap_links_or_candidates(
             same_site = research.site_key(_host(loc)) == research.site_key(_host(sitemap_url))
             if not follow_cross_site and not same_site:
                 continue
-            if enqueue(loc, depth, sitemap_url, "sitemap", 0.7, None):
+            if enqueue(loc, depth, sitemap_url, "sitemap", 0.7, {"kind": "sitemap", "title": _fallback_title(loc)}):
                 count += 1
         return 0, count
     ranked: List[Tuple[float, str, str, List[str]]] = []
@@ -1435,6 +1702,8 @@ def _sitemap_links_or_candidates(
         if not loc or _is_login_like_url(loc):
             continue
         title = _one_line(entry.get("title"), 180)
+        if _is_boilerplate(loc, title):
+            continue
         media_cls = _guess_media_candidate(loc, title)
         if media_cls and media_cls.get("kind") != "document":
             add_candidate(
@@ -1465,6 +1734,146 @@ def _sitemap_links_or_candidates(
         if enqueue(loc, depth + 1, sitemap_url, "sitemap_item", priority, {"seed": {"title": title or None, "source": "sitemap"}}):
             queued += 1
     return 0, queued
+
+
+def _probe_media_candidate(
+    fetcher: "WebFetcher",
+    url: str,
+    *,
+    extension: Optional[str],
+    expected_kind: Optional[str],
+) -> dict:
+    """Bounded content-type validation for one direct/stream candidate."""
+    try:
+        probe = fetcher.probe(url)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "status": "invalid", "ok": False, "method": "probe", "http_status": None,
+            "content_type": None, "reason": f"validation error: {_one_line(str(exc), 200)}",
+        }
+    method = str(probe.get("method") or "probe")
+    status = probe.get("status")
+    if not probe.get("ok"):
+        detail = _one_line(probe.get("error"), 220) or "request failed"
+        return {
+            "status": "invalid", "ok": False, "method": method, "http_status": status,
+            "content_type": None,
+            "reason": f"validation failed ({method}" + (f" HTTP {status}" if status else "") + f"): {detail}",
+        }
+    ctype_raw = str(probe.get("content_type") or "").strip()
+    ctype = ctype_raw.lower().split(";")[0].strip()
+    final_url = str(probe.get("final_url") or url)
+    resolved_ext = (extension or _extension(final_url) or "").lower()
+    http_status = int(status) if isinstance(status, (int, float)) and not isinstance(status, bool) else None
+    result: dict = {
+        "status": "valid", "ok": True, "method": method, "http_status": http_status,
+        "content_type": ctype_raw or None, "final_url": final_url,
+    }
+    if http_status is not None and not (200 <= http_status < 300):
+        return {**result, "status": "invalid", "ok": False, "reason": f"validation got HTTP {http_status}"}
+    media_kind = _media_kind_for_content_type(ctype)
+    generic_types = {
+        "", "application/octet-stream", "binary/octet-stream", "application/binary",
+        "application/x-download", "application/download", "application/force-download",
+    }
+    if media_kind:
+        if expected_kind and media_kind != expected_kind:
+            return {
+                **result, "status": "invalid", "ok": False,
+                "reason": f"validation content-type {ctype or 'missing'} does not match expected {expected_kind}",
+            }
+        return result
+    if resolved_ext in STREAM_EXTS and ctype in ("text/plain", "application/octet-stream", "binary/octet-stream", ""):
+        return result
+    if ctype in generic_types and resolved_ext and (_media_kind_for_ext(resolved_ext) or resolved_ext in STREAM_EXTS):
+        return result
+    return {
+        **result, "status": "invalid", "ok": False,
+        "reason": f"validation content-type {ctype or 'missing'} is not media",
+    }
+
+
+def _validate_direct_candidates(
+    fetcher: "WebFetcher",
+    ordered: Sequence[dict],
+    skipped: List[dict],
+) -> Tuple[List[dict], dict]:
+    """Validate direct/stream candidates with bounded probes; drop invalid ones."""
+    stats = {"validated": 0, "invalid": 0, "not_checked": 0, "skipped": 0}
+    valid: List[dict] = []
+    for item in ordered:
+        if item.get("kind") not in ("direct", "stream"):
+            valid.append(item)
+            continue
+        if stats["validated"] >= MAX_DIRECT_VALIDATIONS:
+            item["validation"] = {
+                "status": "not_checked",
+                "reason": f"validation limit {MAX_DIRECT_VALIDATIONS} reached",
+            }
+            stats["not_checked"] += 1
+            valid.append(item)
+            continue
+        stats["validated"] += 1
+        result = _probe_media_candidate(
+            fetcher,
+            str(item.get("url") or ""),
+            extension=item.get("extension"),
+            expected_kind=item.get("media_kind"),
+        )
+        if not result.get("ok") and item.get("variants"):
+            dead_variants: List[dict] = []
+            for variant in list(item.get("variants") or []):
+                if not isinstance(variant, dict) or not variant.get("url"):
+                    continue
+                if stats["validated"] >= MAX_DIRECT_VALIDATIONS:
+                    break
+                stats["validated"] += 1
+                variant_result = _probe_media_candidate(
+                    fetcher,
+                    str(variant["url"]),
+                    extension=variant.get("extension"),
+                    expected_kind=variant.get("media_kind"),
+                )
+                if variant_result.get("ok"):
+                    old_url = item.get("url")
+                    dead_variants.append({"url": old_url, "validation": result})
+                    item["url"] = variant["url"]
+                    item["extension"] = variant.get("extension") or _extension(str(variant["url"])) or item.get("extension")
+                    item["media_kind"] = variant.get("media_kind") or item.get("media_kind")
+                    item["downloadable"] = True
+                    item["note"] = "Archive.org direct file (validated variant)"
+                    remaining = [
+                        v for v in item.get("variants") or []
+                        if not (isinstance(v, dict) and v.get("url") == variant["url"])
+                    ]
+                    if remaining:
+                        item["variants"] = remaining
+                    else:
+                        item.pop("variants", None)
+                    result = variant_result
+                    break
+            for dead in dead_variants:
+                stats["skipped"] += 1
+                skipped.append(
+                    {
+                        "url": dead["url"], "source": "validation",
+                        "reason": dead["validation"].get("reason") or "validation failed",
+                        "validation": dead["validation"], "kind": "direct", "media_kind": item.get("media_kind"),
+                    }
+                )
+        item["validation"] = result
+        if result.get("ok"):
+            valid.append(item)
+            continue
+        stats["invalid"] += 1
+        skipped.append(
+            {
+                "url": item.get("url"), "source": "validation",
+                "reason": result.get("reason") or "validation failed",
+                "validation": result, "kind": item.get("kind"), "media_kind": item.get("media_kind"),
+            }
+        )
+    return valid, stats
 
 
 def discover_web(
@@ -1514,6 +1923,7 @@ def discover_web(
     pages: List[dict] = []
     candidates: List[dict] = []
     candidate_index: Dict[str, dict] = {}
+    archive_index: Dict[str, dict] = {}
     provider_summary: dict = {
         "name": None, "configured": False, "enabled": False, "queries": [],
         "results_count": 0, "errors": [], "note": None,
@@ -1582,6 +1992,12 @@ def discover_web(
         "feed_items_seen": 0,
         "sitemap_urls_seen": 0,
         "media_candidates": 0,
+        "html_pages_fetched": 0,
+        "feed_endpoints_fetched": 0,
+        "sitemap_endpoints_fetched": 0,
+        "validated_direct_candidates": 0,
+        "validation_invalid": 0,
+        "validation_not_checked": 0,
         "requests": 0,
         "bytes_read": 0,
     }
@@ -1616,11 +2032,12 @@ def discover_web(
         return True
 
     def add_candidate(item: dict) -> None:
-        nonlocal candidate_index
         if not isinstance(item, dict):
             return
         canon = _canonical(item.get("url"))
         if not canon:
+            return
+        if _is_ui_asset_path(canon) or _is_boilerplate(canon, str(item.get("title") or "")):
             return
         item = dict(item)
         item["url"] = canon
@@ -1631,6 +2048,17 @@ def discover_web(
         if existing is not None:
             _merge_candidate(existing, item)
             return
+        identity = _archive_identity(canon)
+        if identity:
+            existing_archive = archive_index.get(identity["identity"])
+            if existing_archive is not None:
+                _merge_archive_variant(existing_archive, item, identity)
+                # Exact-URL lookups should reach the surviving merged record too.
+                candidate_index[key] = existing_archive
+                return
+            item["archive_identifier"] = identity.get("identifier")
+            item["archive_file"] = identity.get("base_file")
+            archive_index[identity["identity"]] = item
         candidate_index[key] = item
         candidates.append(item)
 
@@ -1678,7 +2106,8 @@ def discover_web(
             continue
         push(url, 0, None, "seed", 5.0, {"kind": "page", "seed": seed})
 
-    while heap and stats["pages_fetched"] < max_pages:
+    deferred_budget: List[Tuple[int, float, int, dict]] = []
+    while heap:
         item_depth, _neg_priority, _order, queued = heapq.heappop(heap)
         url = queued["url"]
         key = _canonical_key(url)
@@ -1688,9 +2117,26 @@ def discover_web(
         if _is_login_like_url(url):
             skipped.append({"url": url, "source": queued.get("via") or "discover", "reason": "login/challenge URL skipped"})
             continue
-        kind = queued.get("kind") or "page"
+        kind = queued.get("kind") or _feed_or_sitemap_url(url) or "page"
         if kind == "feed" and _extension(url) in (".xml", ".rss", ".atom"):
             kind = "xml"
+        if kind in ("feed", "xml"):
+            if stats["feed_endpoints_fetched"] >= MAX_FEED_ENDPOINTS:
+                skipped.append({
+                    "url": url, "source": "budget",
+                    "reason": f"feed/sitemap endpoint budget ({MAX_FEED_ENDPOINTS} feeds) reached; not fetched",
+                })
+                continue
+        elif kind == "sitemap":
+            if stats["sitemap_endpoints_fetched"] >= MAX_SITEMAP_ENDPOINTS:
+                skipped.append({
+                    "url": url, "source": "budget",
+                    "reason": f"sitemap endpoint budget ({MAX_SITEMAP_ENDPOINTS} sitemaps) reached; not fetched",
+                })
+                continue
+        elif stats["html_pages_fetched"] >= max_pages:
+            deferred_budget.append((item_depth, _neg_priority, _order, queued))
+            continue
         allowed, reason = robots.allows(url)
         if not allowed:
             stats["pages_skipped"] += 1
@@ -1709,6 +2155,12 @@ def discover_web(
                 skipped.append({"url": url, "source": queued.get("via") or "discover", "reason": message})
             continue
         stats["pages_fetched"] += 1
+        if kind in ("feed", "xml"):
+            stats["feed_endpoints_fetched"] += 1
+        elif kind == "sitemap":
+            stats["sitemap_endpoints_fetched"] += 1
+        else:
+            stats["html_pages_fetched"] += 1
         stats["requests"] = client.requests
         stats["bytes_read"] = client.bytes
         final_url = _canonical(response.get("final_url") or url) or url
@@ -2037,19 +2489,32 @@ def discover_web(
         _ = before_count
 
     if heap:
-        stats["pages_queued_left"] = len(heap)
-    for queued in list(heap)[:10]:
-        _d, _prio, _seq, item = queued
-        skipped.append(
-            {
-                "url": item.get("url"),
-                "source": "budget",
-                "reason": f"not fetched: page limit {max_pages} reached (depth {item.get('depth')})",
-            }
-        )
+        deferred_budget.extend(list(heap))
+    if deferred_budget:
+        stats["pages_queued_left"] = len(deferred_budget)
+        for _depth, _prio, _seq, item in deferred_budget[:10]:
+            skipped.append(
+                {
+                    "url": item.get("url"),
+                    "source": "budget",
+                    "reason": f"not fetched: page limit {max_pages} reached (depth {item.get('depth')})",
+                }
+            )
 
-    ranked = sorted(
+    pre_ranked = sorted(
         candidates,
+        key=lambda item: (
+            -float(item.get("score") or 0.0),
+            0 if item.get("kind") in ("direct", "stream") else 1,
+            str(item.get("url") or ""),
+        ),
+    )
+    validated_items, validation_stats = _validate_direct_candidates(client, pre_ranked, skipped)
+    stats["validated_direct_candidates"] = validation_stats.get("validated", 0)
+    stats["validation_invalid"] = validation_stats.get("invalid", 0)
+    stats["validation_not_checked"] = validation_stats.get("not_checked", 0)
+    ranked = sorted(
+        validated_items,
         key=lambda item: (
             -float(item.get("score") or 0.0),
             0 if item.get("kind") in ("direct", "stream") else 1,

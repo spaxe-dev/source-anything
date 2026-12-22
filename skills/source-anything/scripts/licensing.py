@@ -1351,6 +1351,59 @@ def _extmetadata_url(value: Optional[str]) -> Optional[str]:
     return text
 
 
+def _looks_like_url_text(value: Any) -> bool:
+    text = str(value or "").strip()
+    if not text:
+        return False
+    return bool(
+        re.match(r"^(?:https?:)?//\S+$", text, re.I)
+        or re.match(r"^www\.\S+$", text, re.I)
+        or re.match(r"^[a-z0-9.-]+\.[a-z]{2,}(?:/\S*)?$", text, re.I)
+    )
+
+
+def _creator_from_credit(credit: Optional[str]) -> Optional[str]:
+    text = str(credit or "").strip()
+    if not text:
+        return None
+    patterns = (
+        r"(?i)\bthis file (?:is |was )?from (?:the )?(.+?)(?=\s*(?:,|;|\(|\bwhich\b|\bwho\b|\bthat\b|\band\s+(?:released|has|have|is|was)\b|$))",
+        r"(?i)\b(?:courtesy of|credit:\s*|source:\s*|from)\s*(?:the\s+)?(.+?)(?=\s*(?:,|;|\.|\(|$))",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, text)
+        if not match:
+            continue
+        candidate = match.group(1).strip(" .,:;")
+        if (
+            candidate
+            and len(candidate) <= 120
+            and not _looks_like_url_text(candidate)
+            and not candidate.lower().startswith(("this file", "to the uploader"))
+        ):
+            return candidate
+    stripped = text.strip(" .,:;")
+    if (
+        len(stripped) <= 80
+        and not _looks_like_url_text(stripped)
+        and not stripped.lower().startswith(("this file", "to the uploader"))
+    ):
+        return stripped
+    return None
+
+
+def _readable_creator(artist: Optional[str], credit: Optional[str]) -> Optional[str]:
+    """Prefer a readable Artist name; fall back to a parsed Credit when Artist is a URL."""
+    if artist and not _looks_like_url_text(artist):
+        return artist
+    from_credit = _creator_from_credit(credit)
+    if from_credit:
+        return from_credit
+    if credit and len(credit) <= 120 and not _looks_like_url_text(credit):
+        return credit
+    return None
+
+
 def parse_commons_extmetadata(
     extmetadata: Any,
     *,
@@ -1373,7 +1426,7 @@ def parse_commons_extmetadata(
     description = _extmetadata_value(meta, "ImageDescription", 300)
     date_value = _extmetadata_value(meta, "DateTimeOriginal", 80)
     license_url = _extmetadata_url(_extmetadata_value(meta, "LicenseUrl", 500))
-    creator = artist or credit
+    creator = _readable_creator(artist, credit)
 
     evidence_bits: list[str] = []
     if license_short:

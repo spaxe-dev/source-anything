@@ -2120,6 +2120,72 @@ class ResearchCorrectnessRegressionTests(unittest.TestCase):
         self.assertEqual(blocked["sites"], [])
         self.assertEqual(blocked["skipped_sites"], [])
 
+    def test_probable_official_filters_nav_links_removes_404_seed_and_prioritizes_entity_seed(self):
+        site = "https://www.nasa.gov"
+        bad_seed = site + "/audience/forstudents/5-8/features/F_Apollo_35th_Anniversary.html"
+        good_seed = site + "/mission_pages/apollo/missions/apollo11.html"
+        self.assertGreater(
+            research._seed_url_priority(good_seed, "Apollo 11"),
+            research._seed_url_priority(bad_seed, "Apollo 11"),
+        )
+        apollo = wiki_page_payload(
+            "Apollo 11", "Q43653", "First crewed Moon landing", "Apollo 11 was a spaceflight.",
+            extlinks=[bad_seed, good_seed],
+        )
+        wd = wikidata_payload("Q43653", "Apollo 11", "first Moon landing", websites=[])
+        home = (
+            '<html><head><title>NASA</title></head><body>'
+            '<nav><a href="/media-resources/">Media Resources</a>'
+            '<a href="/news/">News &amp; Events</a><a href="/images/">Images</a></nav>'
+            '</body></html>'
+        )
+        seed = (
+            '<html><head><title>Apollo 11 Mission Overview</title></head><body>'
+            '<nav><a href="/media-resources/">Media Resources</a>'
+            '<a href="/news/">News &amp; Events</a><a href="/images/">Images</a></nav>'
+            '<video controls><source src="/media/apollo-11.mp4" type="video/mp4"></video>'
+            '<a href="/apollo-11/updates">Mission updates</a>'
+            '<a href="/mission-updates">Apollo 11 mission updates</a>'
+            '<a href="/careers">Careers</a>'
+            '</body></html>'
+        )
+        routes = [
+            (is_wiki_page, make_response("", apollo)),
+            (is_wikidata, make_response("", wd)),
+            (site + "/robots.txt", make_response(site + "/robots.txt", "User-agent: *\nAllow: /\n", "text/plain")),
+            (site + "/", make_response(site + "/", home, "text/html")),
+            (good_seed, make_response(good_seed, seed, "text/html")),
+        ]
+        web = FakeWeb(routes)
+        payload = self._run("Apollo 11", web, inspect_pages=2, probe_probable_official=True)
+        self.assertEqual(payload["skipped_sites"], [])
+        site_record = payload["sites"][0]
+        self.assertTrue(site_record["probable_official_probe"])
+        self.assertEqual(site_record["seed_urls"], [good_seed, bad_seed])
+        inspected = site_record["pages_inspected"]
+        self.assertEqual([page["url"] for page in inspected], [good_seed, bad_seed])
+        self.assertIsNone(inspected[0]["error"])
+        self.assertIn("404", inspected[1]["error"])
+        urls = {item["url"] for item in payload["candidates"]}
+        self.assertNotIn(bad_seed, urls)  # 404 seed candidate removed after failed inspection
+        self.assertNotIn(site + "/media-resources/", urls)
+        self.assertNotIn(site + "/news/", urls)
+        self.assertNotIn(site + "/images/", urls)
+        self.assertNotIn(site + "/careers/", urls)
+        self.assertIn(site + "/media/apollo-11.mp4", urls)
+        self.assertIn(site + "/apollo-11/updates", urls)  # subject in URL
+        self.assertIn(site + "/mission-updates", urls)  # subject in link text
+        self.assertTrue(any("404" in str(error.get("message")) for error in payload["errors"]))
+        # The bad seed was not enqueued as a candidate before inspection.
+        with mock.patch.object(research, "_http_request", FakeWeb(routes)):
+            site_candidates = research.probe_site(
+                site + "/", research.Fetcher(), inspect_quota=2, source="wikipedia_external_links",
+                subject="Apollo 11", entity={"subject": "Apollo 11", "query_type": "event"},
+                seed_urls=[good_seed, bad_seed], probe_probable_official=True,
+            )
+        seeded = [c for c in site_candidates["candidates"] if c.get("source_type") == "seed"]
+        self.assertEqual([c["url"] for c in seeded], [good_seed])
+
     def test_youtube_fallback_from_wikipedia_external_links_when_p2397_missing(self):
         wiki = wiki_page_payload(
             "Apollo 11", "Q43653", "First crewed Moon landing", "Apollo 11 was a spaceflight.",

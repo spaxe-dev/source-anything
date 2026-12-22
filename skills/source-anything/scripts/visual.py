@@ -48,6 +48,13 @@ ANALYSIS_DETAIL_THRESHOLD = 1.5
 ANALYSIS_STATIC_MOTION_THRESHOLD = 0.35
 ANALYSIS_STATIC_RATIO_THRESHOLD = 0.8
 ANALYSIS_BAR_THRESHOLD_PCT = 8.0
+FRAME_SIGNATURE_GRID = 8
+FRAME_NEAR_DUPLICATE_DIFF = 7.5
+FRAME_LOW_DETAIL_THRESHOLD = 3.0
+FRAME_LOW_ENTROPY_THRESHOLD = 2.6
+FRAME_BLANK_BRIGHTNESS = 12.0
+FRAME_BLANK_CONTRAST = 12.0
+FRAME_SEVERE_ENTROPY = 1.0
 
 THUMBNAIL_UA = "source-anything (open-source agent skill; visual frame preview)"
 THUMBNAIL_MAX_BYTES = 8_000_000
@@ -567,6 +574,134 @@ def analyze_pixels(
     }
 
 
+def analyze_frame_image(
+    source: Any,
+    *,
+    ffmpeg: Optional[str] = None,
+    timeout: int = 20,
+) -> Dict[str, Any]:
+    """Measure one extracted frame: detail, entropy, Laplacian variance and 8x8 signature.
+
+    These per-frame metrics drive near-duplicate/blank frame removal and
+    low-information warnings; they are objective pixel checks, not semantic
+    review.
+    """
+    binary = find_ffmpeg(ffmpeg)
+    if not binary:
+        return {"available": False, "reason": "ffmpeg is not on PATH"}
+    src = _source_text(source)
+    width, height = ANALYSIS_WIDTH, ANALYSIS_HEIGHT
+    command = [
+        binary, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", src,
+        "-frames:v", "1", "-vf", f"scale={width}:{height}:flags=area,format=gray",
+        "-f", "rawvideo", "-",
+    ]
+    try:
+        code, raw, stderr = _run(command, timeout=timeout, binary=True)
+    except VisualError as exc:
+        return {"available": False, "reason": _one_line(exc, 180)}
+    if isinstance(raw, str):
+        raw = raw.encode("latin-1", errors="replace")
+    if code != 0:
+        detail = _stderr_summary(stderr) or f"ffmpeg exited {code}"
+        return {"available": False, "reason": f"frame pixel decode failed: {detail}"}
+    size = width * height
+    data = bytes(raw[:size])
+    if len(data) < size:
+        return {"available": False, "reason": "frame pixel decode returned too few bytes"}
+    values = list(data)
+    total = sum(values)
+    mean = total / float(size)
+    variance = sum((value - mean) ** 2 for value in values) / float(size)
+    bins = [0] * 32
+    for value in values:
+        bins[value // 8] += 1
+    entropy = 0.0
+    for count in bins:
+        if count:
+            probability = count / float(size)
+            entropy -= probability * math.log2(probability)
+    horizontal = 0
+    for y in range(height):
+        row = values[y * width : (y + 1) * width]
+        horizontal += sum(abs(row[x + 1] - row[x]) for x in range(width - 1))
+    vertical = 0
+    for y in range(height - 1):
+        upper = values[y * width : (y + 1) * width]
+        lower = values[(y + 1) * width : (y + 2) * width]
+        vertical += sum(abs(lower[x] - upper[x]) for x in range(width))
+    detail = (horizontal + vertical) / float((width - 1) * height + (height - 1) * width)
+    laplacian: List[float] = []
+    for y in range(1, height - 1):
+        for x in range(1, width - 1):
+            index = y * width + x
+            laplacian.append(
+                4.0 * values[index] - values[index - 1] - values[index + 1]
+                - values[index - width] - values[index + width]
+            )
+    lap_mean = sum(laplacian) / len(laplacian) if laplacian else 0.0
+    lap_variance = (
+        sum((value - lap_mean) ** 2 for value in laplacian) / len(laplacian) if laplacian else 0.0
+    )
+    grid = FRAME_SIGNATURE_GRID
+    xs = [int(index * width / grid) for index in range(grid + 1)]
+    ys = [int(index * height / grid) for index in range(grid + 1)]
+    signature: List[float] = []
+    for by in range(grid):
+        y0 = ys[by]
+        y1 = max(y0 + 1, ys[by + 1])
+        for bx in range(grid):
+            x0 = xs[bx]
+            x1 = max(x0 + 1, xs[bx + 1])
+            block_total = 0
+            block_count = 0
+            for y in range(y0, min(y1, height)):
+                for x in range(x0, min(x1, width)):
+                    block_total += values[y * width + x]
+                    block_count += 1
+            signature.append(round(block_total / float(max(1, block_count)), 1))
+    brightness_std = math.sqrt(variance)
+    low_detail = bool(
+        detail < FRAME_LOW_DETAIL_THRESHOLD or entropy < FRAME_LOW_ENTROPY_THRESHOLD
+    )
+    severe_blank = bool(
+        (mean < FRAME_BLANK_BRIGHTNESS and brightness_std < FRAME_BLANK_CONTRAST)
+        or entropy < FRAME_SEVERE_ENTROPY
+        or (detail < 0.8 and brightness_std < 8.0)
+    )
+    return {
+        "available": True,
+        "method": "ffmpeg per-frame greyscale metrics",
+        "mean_brightness": round(mean, 2),
+        "brightness_std": round(brightness_std, 2),
+        "entropy": round(entropy, 2),
+        "detail": round(detail, 2),
+        "laplacian_variance": round(lap_variance, 1),
+        "signature_grid": f"{grid}x{grid}",
+        "signature": signature,
+        "low_detail": low_detail,
+        "severe_blank": severe_blank,
+    }
+
+
+def _signature_distance(left: Sequence[float], right: Sequence[float]) -> float:
+    if not left or not right or len(left) != len(right):
+        return float("inf")
+    return sum(abs(float(a) - float(b)) for a, b in zip(left, right)) / float(len(left))
+
+
+def _frame_metrics_summary(metrics: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not isinstance(metrics, dict) or not metrics.get("available"):
+        return None
+    return {
+        key: metrics.get(key)
+        for key in (
+            "mean_brightness", "brightness_std", "entropy", "detail",
+            "laplacian_variance", "signature_grid", "signature", "low_detail", "severe_blank",
+        )
+    }
+
+
 def _merge_mechanical(results: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
     usable = [item for item in results if isinstance(item, dict) and item.get("available")]
     if not usable:
@@ -810,6 +945,112 @@ def build_visual_evidence(
     if not extracted:
         detail = "; ".join(extraction_errors[:3]) or "ffmpeg could not extract any frame"
         raise VisualError(f"frame extraction failed: {detail}")
+
+    # Per-frame pixel metrics: signature-dedupe near-identical frames, drop
+    # severe blank/dark frames when other frames exist, and warn on low-info frames.
+    for frame in extracted:
+        try:
+            metrics = analyze_frame_image(frame["path"], ffmpeg=binary_ffmpeg, timeout=min(20, max(5, timeout)))
+        except Exception as exc:  # noqa: BLE001 - metrics are supplemental
+            metrics = {"available": False, "reason": _one_line(exc, 180)}
+        frame["metrics"] = _frame_metrics_summary(metrics)
+    dropped_frames: List[Dict[str, Any]] = []
+    if len(extracted) > 1:
+        kept: List[Dict[str, Any]] = []
+        remaining = len(extracted)
+        for frame in extracted:
+            metrics = frame.get("metrics") or {}
+            if metrics.get("severe_blank") and remaining > 1:
+                dropped_frames.append(
+                    {
+                        "index": frame["index"],
+                        "timecode": frame["timecode"],
+                        "reason": "severe_blank",
+                        "metrics": {
+                            key: metrics.get(key)
+                            for key in ("mean_brightness", "entropy", "detail", "laplacian_variance")
+                        },
+                    }
+                )
+                remaining -= 1
+                continue
+            kept.append(frame)
+        deduped: List[Dict[str, Any]] = []
+        for frame in kept:
+            metrics = frame.get("metrics") or {}
+            signature = metrics.get("signature")
+            duplicate_of: Optional[Dict[str, Any]] = None
+            duplicate_distance = 0.0
+            if isinstance(signature, list) and signature:
+                for earlier in deduped:
+                    earlier_signature = (earlier.get("metrics") or {}).get("signature")
+                    if not isinstance(earlier_signature, list) or len(earlier_signature) != len(signature):
+                        continue
+                    distance = _signature_distance(signature, earlier_signature)
+                    if distance <= FRAME_NEAR_DUPLICATE_DIFF:
+                        duplicate_of = earlier
+                        duplicate_distance = distance
+                        break
+            if duplicate_of is not None:
+                dropped_frames.append(
+                    {
+                        "index": frame["index"],
+                        "timecode": frame["timecode"],
+                        "reason": "near_duplicate",
+                        "duplicate_of_frame": duplicate_of["index"],
+                        "duplicate_of_timecode": duplicate_of.get("timecode"),
+                        "signature_distance": round(duplicate_distance, 2),
+                    }
+                )
+                continue
+            deduped.append(frame)
+        if deduped:
+            kept_ids = {id(frame) for frame in deduped}
+            for frame in extracted:
+                if id(frame) not in kept_ids:
+                    try:
+                        Path(frame["path"]).unlink()
+                    except OSError:
+                        pass
+            for new_index, frame in enumerate(deduped, 1):
+                old_path = Path(frame["path"])
+                new_path = output_path / f"frame-{new_index:02d}.jpg"
+                if old_path != new_path:
+                    try:
+                        old_path.replace(new_path)
+                    except OSError:
+                        pass
+                    frame["path"] = new_path
+                frame["index"] = new_index
+            extracted = deduped
+    dropped_blank = [item for item in dropped_frames if item.get("reason") == "severe_blank"]
+    dropped_duplicates = [item for item in dropped_frames if item.get("reason") == "near_duplicate"]
+    if dropped_blank:
+        all_warnings.append(
+            f"dropped {len(dropped_blank)} severe blank/dark frame(s) from the contact sheet "
+            f"(e.g. {dropped_blank[0].get('timecode') or 'unknown time'})"
+        )
+    if dropped_duplicates:
+        first = dropped_duplicates[0]
+        all_warnings.append(
+            f"dropped {len(dropped_duplicates)} near-duplicate frame(s) from the contact sheet "
+            f"({first.get('timecode') or 'frame'} ≈ {first.get('duplicate_of_timecode') or 'earlier frame'}, "
+            f"signature diff {first.get('signature_distance')})"
+        )
+    low_info_frames = []
+    for frame in extracted:
+        metrics = frame.get("metrics") or {}
+        if metrics.get("low_detail") or metrics.get("severe_blank"):
+            low_info_frames.append(
+                f"{Path(frame['path']).name} (detail {metrics.get('detail')}, "
+                f"entropy {metrics.get('entropy')}, brightness {metrics.get('mean_brightness')})"
+            )
+    if low_info_frames:
+        all_warnings.append(
+            "low-information frame(s) kept on the sheet — may be blurred/dark/blank: "
+            + ", ".join(low_info_frames)
+        )
+
     rows = tile_frames(
         output_path,
         len(extracted),
@@ -898,9 +1139,11 @@ def build_visual_evidence(
                 "timestamp": frame["timestamp"],
                 "timecode": frame["timecode"],
                 "source_label": frame["source_label"],
+                "metrics": frame.get("metrics"),
             }
             for frame in extracted
         ],
+        "dropped_frames": dropped_frames,
         "media": media,
         "mechanical": mechanical,
         "warnings": unique_warnings,

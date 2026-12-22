@@ -2456,6 +2456,61 @@ class FindQualityGateTests(unittest.TestCase):
         self.assertFalse(entity_gate["allowed"])
         self.assertTrue(any("below --min-confidence 0.60" in r for r in entity_gate["reasons"]))
 
+    def test_1080p_clip_with_4k_title_claim_is_penalised_not_blocked(self) -> None:
+        # A 4K title on a real 1080p clip is an overclaim to penalise, not an egregious fake.
+        self.assertFalse(verify.misleading_resolution_is_egregious({"height": 2160, "label": "4K"}, 1080))
+        self.assertFalse(verify.misleading_resolution_is_egregious({"height": 1440, "label": "1440p"}, 1080))
+        self.assertTrue(verify.misleading_resolution_is_egregious({"height": 2160, "label": "4K"}, 720))
+        self.assertTrue(verify.misleading_resolution_is_egregious({"height": 4320, "label": "8K"}, 1440))
+        self.assertFalse(verify.misleading_resolution_is_egregious({"height": 1080, "label": "1080p"}, 1080))
+
+        generic = verify.parse_intent("rainy city street at night b-roll", "neon")
+        claimed = make_candidate(
+            "Neon Rain Walk in the City at Night 4K", id="dph4k000001", channel="DPH",
+            duration=45, width=1920, height=1080,
+        )
+        honest = make_candidate(
+            "Neon Rain Walk in the City at Night", id="dphhd000001", channel="DPH",
+            duration=45, width=1920, height=1080,
+        )
+        claimed_result = verify.verify_candidate(claimed, generic)
+        honest_result = verify.verify_candidate(honest, generic)
+        quality = verify.quality_info(claimed, generic)
+        self.assertIn("misleading_resolution", quality["flags"])
+        self.assertTrue(quality["resolution"]["misleading_claim"])
+        self.assertFalse(quality["resolution"]["misleading_egregious"])
+        self.assertLess(claimed_result["confidence"], honest_result["confidence"])
+        item = {**claimed, "confidence": 0.574, "quality": quality}
+        gate = sa._auto_download_gate(item, intent=generic, min_height=1080)
+        self.assertTrue(gate["allowed"])
+        self.assertTrue(any("penalised in ranking but not blocked" in note for note in gate["notes"]))
+        self.assertFalse(any("misleading resolution claim:" in reason for reason in gate["reasons"]))
+
+        # Even with a relaxed height gate, an egregious 4K-at-720p claim stays blocked.
+        egregious = make_candidate(
+            "4K Free Stock Footage Rainy City Street", id="fake7200001", channel="Stock",
+            duration=45, width=1280, height=720,
+        )
+        egregious_quality = verify.quality_info(egregious, generic)
+        self.assertTrue(egregious_quality["resolution"]["misleading_egregious"])
+        egregious_gate = sa._auto_download_gate(
+            {**egregious, "confidence": 0.9, "quality": egregious_quality}, intent=generic, min_height=720,
+        )
+        self.assertFalse(egregious_gate["allowed"])
+        self.assertTrue(any("misleading resolution claim:" in reason for reason in egregious_gate["reasons"]))
+
+        # Generic/b-roll resolution skips do not suggest lowering a gate for "archive footage".
+        sd = make_candidate(
+            "Rainy city street b-roll", id="rainsky00001", channel="Stock", duration=20,
+            width=640, height=360,
+        )
+        sd_item = {**sd, "confidence": 0.9, "quality": verify.quality_info(sd, generic)}
+        sd_gate = sa._auto_download_gate(sd_item, intent=generic, min_height=1080)
+        self.assertFalse(sd_gate["allowed"])
+        joined = " ".join(sd_gate["reasons"])
+        self.assertIn("below --min-height 1080px", joined)
+        self.assertNotIn("archive footage", joined)
+
     def test_run_find_generic_broll_downloads_loop_and_skips_blocked_candidates(self) -> None:
         raw = [
             {

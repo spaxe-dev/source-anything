@@ -570,6 +570,77 @@ class LocalDownloadTests(unittest.TestCase):
         self._probe.stop()
         self._tmp.cleanup()
 
+    def test_download_open_result_promotes_commons_extmetadata_and_cleans_title_creator(self) -> None:
+        page_url = "https://commons.wikimedia.org/wiki/File:San_Francisco_Earthquake_aftermath,_1906.ogv"
+        parsed = sa.licensing.parse_commons_extmetadata(
+            {
+                "LicenseShortName": {"value": "Public Domain"},
+                "UsageTerms": {"value": "Creative Commons Public Domain Dedication"},
+                "Copyrighted": {"value": "True"},
+                "Artist": {"value": "https://archive.org/movies/details-db.php?collection=prelinger&collectionid=20191"},
+                "Credit": {"value": "This file is from the Prelinger Archives , which released it explicitly into the public domain, using the Creative Commons Public Domain Dedication . To the uploader: Please provide as parameter the…"},
+            },
+            page_url=page_url,
+            page_title="File:San Francisco Earthquake aftermath, 1906.ogv",
+        )
+        context = {
+            "kind": "commons",
+            "page_url": page_url,
+            "page_title": "File:San Francisco Earthquake aftermath, 1906.ogv",
+            "publisher": "Wikimedia Commons",
+            "creator": parsed["creator"],
+            "signals": [parsed["signal"]],
+            "primary": parsed["signal"],
+            "license_url": None,
+            "error": None,
+            "parsed": parsed,
+        }
+        result = {
+            "source": "wikimedia",
+            "kind": "video",
+            "title": "File:San Francisco Earthquake aftermath, 1906",
+            "page_url": page_url,
+            "media_url": self.base + "/clip.mp4",
+            "author": "https://archive.org/movies/details-db.php?collection=prelinger&collectionid=20191",
+            "license": "Public domain",
+            "provider": "Wikimedia Commons",
+            "width": 640,
+            "height": 368,
+            "duration": 10,
+        }
+        with mock.patch.object(sa, "_fetch_source_page_context", return_value=context) as fetch_ctx:
+            record = sa.download_open_result(result, self.out)
+        self.assertEqual(fetch_ctx.call_args.args[0], page_url)
+        entry = record["entry"]
+        self.assertEqual(entry["title"], "San Francisco Earthquake aftermath, 1906")
+        self.assertFalse(str(entry["title"]).lower().startswith("file:"))
+        self.assertEqual(
+            sa._readable_media_title(
+                "File:San Francisco Earthquake aftermath, 1906.ogv",
+                "https://commons.wikimedia.org/wiki/File:San_Francisco_Earthquake_aftermath,_1906.ogv",
+            ),
+            "San Francisco Earthquake aftermath, 1906",
+        )
+        self.assertEqual(entry["creator"], "Prelinger Archives")
+        self.assertEqual(entry["publisher"], "Wikimedia Commons")
+        self.assertEqual(entry["origin_page"], page_url)
+        self.assertEqual(entry["license_source"], "wikimedia:extmetadata")
+        self.assertEqual(entry["license_scope"], "page-level")
+        self.assertEqual(entry["license_confidence"], "high")
+        self.assertEqual(entry["license_rights_basis"], "underlying-work")
+        self.assertIn("Wikimedia Commons page", entry["license"])
+        self.assertIn("Also recorded (secondary):", entry["license"])
+        sources = [(signal.get("source"), signal.get("scope")) for signal in entry["license_signals"]]
+        self.assertIn(("wikimedia:extmetadata", "page-level"), sources)
+        self.assertIn(("open-source:wikimedia", "media-level"), sources)
+        manifest_path, credits_path = sa.write_manifest(self.out, [entry])
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["assets"][0]["license_source"], "wikimedia:extmetadata")
+        credits = credits_path.read_text(encoding="utf-8")
+        self.assertIn("Prelinger Archives", credits)
+        self.assertIn("wikimedia:extmetadata", credits)
+        self.assertIn("Also recorded (secondary signal)", credits)
+
     def test_download_direct_media_ok(self) -> None:
         record = sa.download_direct(self.base + "/clip.mp4", self.out)
         self.assertTrue(Path(record["path"]).exists())
@@ -1772,6 +1843,149 @@ class OpenArchiveGateTests(unittest.TestCase):
         ))
         downloader.assert_not_called()
 
+
+    def test_open_budget_exhaustion_reports_and_does_not_fall_through_to_conditional(self) -> None:
+        open_hd = self._result(
+            "wikimedia", "San Francisco earthquake and fire, April 18, 1906",
+            "https://commons.wikimedia.org/wiki/File:Fire.webm", "https://upload.wikimedia.org/fire.webm",
+            "Public domain", 1920, 1080, duration=757, size_bytes=488 * 1024 * 1024,
+        )
+        conditional = self._result(
+            "archive", "Was the 1906 San Francisco Earthquake a DEW Attack Event",
+            "https://archive.org/details/dew-attack", "https://archive.org/download/dew-attack/film.mp4",
+            "CC BY-NC-ND 4.0", 1920, 1080, duration=120, size_bytes=20 * 1024 * 1024,
+            license_url="https://creativecommons.org/licenses/by-nc-nd/4.0/",
+        )
+        open_payload = {
+            "query": "1906 San Francisco earthquake", "kind": "video",
+            "results": [open_hd, conditional], "errors": [],
+        }
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            sa.scout, "scout", return_value=open_payload
+        ), mock.patch.object(sa, "download_open_result") as downloader:
+            payload = sa.run_find(
+                "1906 San Francisco earthquake", sources=["wikimedia", "archive"], kind="video",
+                download_open_n=1, total_mb=400, min_height=480,
+                out_dir=str(Path(tmp) / "out"), allow_install=False,
+            )
+        downloader.assert_not_called()
+        self.assertEqual(payload["downloads"], [])
+        self.assertEqual(payload["plan"] if "plan" in payload else [], [])
+        results = payload["open"]["results"]
+        by_source = {item["source"]: item for item in results}
+        self.assertEqual(by_source["wikimedia"]["download_skipped"]["reason"], "total_budget")
+        self.assertEqual(by_source["archive"]["download_skipped"]["reason"], "license_tier")
+        self.assertEqual(str(by_source["archive"]["license_tier"]).lower(), "conditional")
+        self.assertEqual(payload["open"]["skipped_license_tier"], 1)
+        skip_by_url = {skip.get("url"): skip for skip in payload["download_skips"]}
+        self.assertEqual(skip_by_url["https://commons.wikimedia.org/wiki/File:Fire.webm"]["reason"], "total_budget")
+        self.assertEqual(skip_by_url["https://archive.org/details/dew-attack"]["reason"], "license_tier")
+        messages = " ".join(str(error.get("message") or "") for error in payload["download_errors"])
+        self.assertIn("--total-mb 400", messages)
+        self.assertIn("--allow-conditional", messages)
+        self.assertNotIn("dew-attack/film.mp4", json.dumps(payload["downloads"]))
+        markdown = sa.render_find_markdown(payload)
+        self.assertIn("--allow-conditional", markdown)
+
+    def test_open_download_prefers_fitting_open_candidate_over_conditional(self) -> None:
+        open_big = self._result(
+            "wikimedia", "San Francisco earthquake and fire, April 18, 1906.webm",
+            "https://commons.wikimedia.org/wiki/File:Fire.webm", "https://upload.wikimedia.org/fire.webm",
+            "Public domain", 1920, 1080, duration=757, size_bytes=200 * 1024 * 1024,
+        )
+        open_small = self._result(
+            "wikimedia", "San Francisco earthquake 1906 newsreel",
+            "https://commons.wikimedia.org/wiki/File:Newsreel.webm", "https://upload.wikimedia.org/newsreel.webm",
+            "CC BY 4.0", 1280, 720, duration=60, size_bytes=5 * 1024 * 1024,
+            license_url="https://creativecommons.org/licenses/by/4.0/",
+        )
+        conditional = self._result(
+            "archive", "San Francisco earthquake 1906 DEW attack",
+            "https://archive.org/details/dew-attack", "https://archive.org/download/dew-attack/film.mp4",
+            "CC BY-NC-ND 4.0", 1920, 1080, duration=60, size_bytes=2 * 1024 * 1024,
+        )
+        open_payload = {
+            "query": "1906 San Francisco earthquake", "kind": "video",
+            "results": [open_big, open_small, conditional], "errors": [],
+        }
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            sa.scout, "scout", return_value=open_payload
+        ), mock.patch.object(sa, "download_open_result") as downloader:
+            payload = sa.run_find(
+                "1906 San Francisco earthquake", sources=["wikimedia", "archive"], kind="video",
+                download_open_n=1, total_mb=50, min_height=480, dry_run=True,
+                out_dir=str(Path(tmp) / "out"), allow_install=False,
+            )
+        downloader.assert_not_called()
+        self.assertEqual(len(payload["plan"]), 1)
+        planned = payload["plan"][0]
+        self.assertEqual(planned["source"], "wikimedia")
+        self.assertEqual(planned["url"], "https://commons.wikimedia.org/wiki/File:Newsreel.webm")
+        self.assertEqual(planned["projected_bytes"], 5 * 1024 * 1024)
+        skip_by_url = {skip.get("url"): skip for skip in payload["download_skips"]}
+        self.assertEqual(skip_by_url["https://commons.wikimedia.org/wiki/File:Fire.webm"]["reason"], "total_budget")
+        self.assertEqual(skip_by_url["https://archive.org/details/dew-attack"]["reason"], "license_tier")
+        self.assertEqual(payload["open"]["skipped_license_tier"], 1)
+
+    def test_open_conditional_and_unknown_tiers_require_allow_conditional(self) -> None:
+        conditional = self._result(
+            "archive", "San Francisco earthquake 1906 conditional clip",
+            "https://archive.org/details/conditional", "https://archive.org/download/conditional/film.mp4",
+            "CC BY-NC-ND 4.0", 1920, 1080, duration=40, size_bytes=3 * 1024 * 1024,
+        )
+        unknown = self._result(
+            "archive", "San Francisco earthquake 1906 unknown clip",
+            "https://archive.org/details/unknown", "https://archive.org/download/unknown/film.mp4",
+            "unknown — check the item page", 1920, 1080, duration=40, size_bytes=2 * 1024 * 1024,
+        )
+        open_payload = {
+            "query": "1906 San Francisco earthquake", "kind": "video",
+            "results": [conditional, unknown], "errors": [],
+        }
+        def fresh_payload(*args, **kwargs):
+            return json.loads(json.dumps(open_payload))
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            sa.scout, "scout", side_effect=fresh_payload
+        ), mock.patch.object(sa, "download_open_result") as downloader:
+            blocked = sa.run_find(
+                "1906 San Francisco earthquake", sources=["archive"], kind="video",
+                download_open_n=2, min_height=480, dry_run=True,
+                out_dir=str(Path(tmp) / "blocked"), allow_install=False,
+            )
+            allowed = sa.run_find(
+                "1906 San Francisco earthquake", sources=["archive"], kind="video",
+                download_open_n=2, min_height=480, dry_run=True, allow_conditional=True,
+                out_dir=str(Path(tmp) / "allowed"), allow_install=False,
+            )
+        downloader.assert_not_called()
+        self.assertEqual(blocked["plan"], [])
+        self.assertEqual(blocked["open"]["skipped_license_tier"], 2)
+        tiers = {item["page_url"]: item["download_skipped"]["license_tier"] for item in blocked["open"]["results"]}
+        self.assertEqual(tiers["https://archive.org/details/conditional"], "conditional")
+        self.assertEqual(tiers["https://archive.org/details/unknown"], "unknown")
+        self.assertTrue(any("--allow-conditional" in reason for skip in blocked["download_skips"] for reason in skip["reasons"]))
+        self.assertEqual(len(allowed["plan"]), 2)
+        self.assertNotIn("skipped_license_tier", allowed["open"])
+        self.assertTrue(allowed["open"]["allow_conditional"])
+        # Non-dry-run report names the licence gate clearly when no open-tier item exists.
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            sa.scout, "scout", return_value={
+                "query": "1906 San Francisco earthquake", "kind": "video",
+                "results": [dict(conditional)], "errors": [],
+            }
+        ), mock.patch.object(sa, "download_open_result") as dl2:
+            failed = sa.run_find(
+                "1906 San Francisco earthquake", sources=["archive"], kind="video",
+                download_open_n=1, min_height=480,
+                out_dir=str(Path(tmp) / "failed"), allow_install=False,
+            )
+        dl2.assert_not_called()
+        self.assertEqual(failed["downloads"], [])
+        self.assertTrue(any(
+            "--allow-conditional" in str(error.get("message") or "")
+            for error in failed["download_errors"]
+        ))
 
 class FindBudgetDryRunTests(unittest.TestCase):
     def test_dry_run_plans_selections_and_projected_sizes_without_fetching(self) -> None:
