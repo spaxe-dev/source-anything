@@ -1,8 +1,8 @@
 # Source Anything evals report - offline fixture baseline
 
 - **Mode:** Offline fixture mode: candidates are hand-authored mock results for scorer/harness regression; they are NOT a measurement of live retrieval quality. Local-loopback CLI fixture checks replaced the supplied observations for the 8 behaviour cases.
-- **Generated (UTC):** 2026-12-22T16:04:09Z
-- **Code commit:** `dddac46` (clean)
+- **Generated (UTC):** 2026-12-22T16:06:59Z
+- **Code commit:** `7d2513b` (clean)
 - **Environment:** Python 3.14.10 on Linux 7.3.8-arch1-1 (x86_64)
 - **Dataset:** 87 cases in `evals/cases.jsonl` (sha256 `08d8099be40b`)
 - **Scorer:** `heuristic-keyword-v1`
@@ -21,7 +21,7 @@
 | Confidence gate pass rate | 100.0% (3/3) | Auto-download gate cases where the simulated gate allows/blocks as expected at min_confidence |
 | Behaviour pass rate | 96.5% (84/87) | Evaluated cases matching expected CLI behaviour (pack/angles/sources, embedded extraction, download provenance) plus research/licence/quality/confidence guards |
 | Source error count | 1 across 1 case(s) | Sum of CLI-reported error entries (plus runner timeouts/crashes); not averaged |
-| Latency (ms) | mean 283.2 · median 234.5 · p95 480.6 · max 480.6 | Wall-clock per evaluated case (n=8) |
+| Latency (ms) | mean 296.3 · median 246.8 · p95 494.1 · max 494.1 | Wall-clock per evaluated case (n=8) |
 | Evaluated / skipped / errored | 87 / 0 / 0 of 87 cases | Skipped cases are excluded from rate denominators |
 
 ## By category
