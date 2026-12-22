@@ -25,8 +25,9 @@ Design rules:
   search because rights are unclear; the user decides.
 
 Public API:
-    research(subject, limit=12, timeout=10, inspect_pages=3, env=None)
-    resolve_entity(subject, fetcher) -> (entity, sources)
+    research(subject, limit=12, timeout=10, inspect_pages=3, env=None,
+             entity_override=None, probe_probable_official=False)
+    resolve_entity(subject, fetcher, errors=None, entity_override=None) -> (entity, sources, site_inputs)
     probe_site(site_url, fetcher, ...) -> {"site", "candidates", "errors"}
     parse_html(html_text, base_url) -> {"title", "links", "feeds", "sitemaps"}
     classify_link(url, text="", same_site=True) -> dict | None
@@ -385,6 +386,58 @@ _EVENT_WORDS = {
     "update", "updates",
 }
 
+_NEWS_CUE_WORDS = {
+    "breaking", "news", "latest", "today", "yesterday", "tomorrow", "live", "update", "updates",
+}
+
+# Event words that commonly denote a named historical occurrence (disaster, mission,
+# battle, ...), used to tell "1906 San Francisco earthquake"-style historical event
+# requests apart from vague breaking-news queries. Ambiguous news words such as
+# "protest" or "strike" stay out so live-news requests keep skipping entity resolution.
+_HISTORICAL_EVENT_WORDS = {
+    "earthquake", "earthquakes", "hurricane", "hurricanes", "cyclone", "cyclones", "typhoon",
+    "typhoons", "tsunami", "tsunamis", "wildfire", "wildfires", "flood", "floods", "eruption",
+    "eruptions", "disaster", "disasters", "landing", "landings", "moonwalk", "moonwalks",
+    "launch", "launches", "mission", "missions", "spaceflight", "spaceflights", "expedition",
+    "expeditions", "battle", "battles", "siege", "sieges", "massacre", "massacres", "bombing",
+    "bombings", "attack", "attacks", "assassination", "assassinations", "crash", "crashes",
+    "shooting", "shootings", "explosion", "explosions", "war", "wars", "revolution",
+    "revolutions", "uprising", "uprisings", "coup", "coups", "treaty", "treaties",
+    "coronation", "coronations", "pandemic", "pandemics", "epidemic", "epidemics", "famine",
+    "famines", "drought", "droughts", "olympics", "championship", "championships", "final",
+    "finals", "premiere", "premieres", "release", "releases",
+}
+
+_EVENT_SUITABLE_RE = re.compile(
+    r"\b(?:earthquakes?|disasters?|hurricanes?|cyclones?|typhoons?|tsunamis?|tornadoes?|wildfires?|"
+    r"floods?|eruptions?|famines?|droughts?|pandemics?|epidemics?|storms?|fires?|battles?|wars?|"
+    r"sieges?|massacres?|bombings?|attacks?|shootings?|assassinations?|coups?|revolutions?|"
+    r"uprisings?|rebellions?|expeditions?|missions?|spaceflights?|landings?|moonwalks?|launches?|"
+    r"flights?|voyages?|elections?|referendums?|summits?|conferences?|treaties?|crises?|"
+    r"recessions?|crashes?|accidents?|explosions?|derailments?|sinkings?|trials?|hearings?|"
+    r"coronations?|funerals?|premieres?|releases?|olympics?|championships?|tournaments?|"
+    r"competitions?|films?|movies?|documentaries?|albums?|events?|incidents?|tragedies?)\b",
+    re.IGNORECASE,
+)
+
+_EVENT_UNSUITABLE_DESC_RE = re.compile(
+    r"\b(?:football club|soccer club|sports club|association football|footballer|soccer player|"
+    r"rugby club|rugby league club|basketball team|baseball team|ice hockey team|political party|"
+    r"company|corporation|organization|organisation|non-profit|university|college|band|"
+    r"musical group|record label|newspaper|magazine|website|video game|airline|broadcaster|"
+    r"television network|publisher|record producer)\b",
+    re.IGNORECASE,
+)
+
+_EVENT_PERSON_DESC_RE = re.compile(
+    r"\b(?:actor|actress|politician|singer|musician|footballer|soccer player|athlete|astronaut|"
+    r"racing driver|businessman|businesswoman|entrepreneur|writer|author|journalist|director|"
+    r"producer|rapper|comedian|model|monarch|king|queen|emperor|empress|soldier|scientist)\b",
+    re.IGNORECASE,
+)
+
+_YEAR_TOKEN_RE = re.compile(r"^(?:1[5-9]\d{2}|20\d{2})$")
+
 _GENERIC_QUERY_PHRASES: list[tuple[str, ...]] = [
     ("b", "roll"), ("broll",), ("footage",), ("stock", "footage"), ("stock", "video"),
     ("video", "clip"), ("clips",), ("clip",), ("background", "video"), ("background", "footage"),
@@ -469,11 +522,14 @@ def _matches_any_token(texts: list[Any], tokens: set[str]) -> list[str]:
 
 
 def classify_subject(subject: str) -> dict:
-    """Classify a research subject as entity, event/news, generic media or URL.
+    """Classify a research subject as entity, event, generic media or URL.
 
-    Event/news and generic/b-roll requests are not resolved to a bare
-    Wikipedia entity and do not trigger official-site probing; they return
-    provider leads only.
+    Event subjects are split into ``historical_named`` (an explicit historical
+    year or historical event term with a named phrase; resolution is attempted
+    with strict exact/near-exact event-type acceptance) and ``vague_news``
+    (recent news events/protests/strikes; skipped without entity resolution).
+    Generic/b-roll requests are never resolved to a bare Wikipedia entity and
+    do not trigger official-site probing; they return provider leads only.
     """
     text = _one_line(subject)
     if _is_http_url(text):
@@ -510,7 +566,22 @@ def classify_subject(subject: str) -> dict:
     if event_hits:
         event_reasons.append("event/news term: " + ", ".join(event_hits[:3]))
     if event_reasons:
-        return {"type": "event", "reasons": event_reasons, "tokens": tokens}
+        current_year = datetime.now(timezone.utc).year
+        year_value = int(year_match.group(0)) if year_match else None
+        dated_recent = bool(months or _DATE_RE.search(lower)) and year_value is not None and year_value >= current_year - 1
+        news_cues = sorted(token_set & _NEWS_CUE_WORDS)
+        historical_terms = sorted(token_set & _HISTORICAL_EVENT_WORDS)
+        historical_year = year_value is not None and year_value <= current_year - 1 and not dated_recent
+        named_historical = (not dated_recent) and (
+            historical_year or (bool(historical_terms) and not news_cues)
+        )
+        return {
+            "type": "event",
+            "reasons": event_reasons,
+            "tokens": tokens,
+            "event_class": "historical_named" if named_historical else "vague_news",
+            "resolution_candidate": named_historical,
+        }
     return {"type": "entity", "reasons": ["named entity/topic query"], "tokens": tokens}
 
 
@@ -569,8 +640,12 @@ def assess_auto_download(candidate: dict, entity: Optional[dict], subject: str) 
     if candidate.get("kind") not in ("page", "media", "embed", "stream"):
         reasons.append(f"kind {candidate.get('kind')!r} is not auto-downloaded")
     query_type = entity.get("query_type")
-    if query_type in ("event", "generic"):
-        reasons.append(f"{query_type} query: leads only, no entity resolution")
+    if query_type == "generic":
+        reasons.append("generic query: leads only, no entity resolution")
+    elif query_type == "event":
+        historical_resolved = bool(entity.get("resolved")) and entity.get("event_class") == "historical_named"
+        if not historical_resolved:
+            reasons.append("event/news query: leads only, no entity resolution")
     elif entity and not entity.get("resolved", False):
         reasons.append("entity is not resolved")
     if not candidate.get("official"):
@@ -1547,6 +1622,7 @@ def _sync_entity_profiles(entity: dict, sources: list[dict]) -> None:
                 channel_id = None
                 if handle and str(handle).startswith("UC") and "/channel/" in url:
                     channel_id = str(source.get("handle") or handle)
+                    handle = None
                 yt = {"channel_id": channel_id, "handle": handle, "url": url}
                 entity["youtube"] = yt
             elif isinstance(yt, dict) and not yt.get("handle") and handle:
@@ -1562,6 +1638,58 @@ def _sync_entity_profiles(entity: dict, sources: list[dict]) -> None:
                     seen_social.add(key)
                     socials.append({"platform": platform, "handle": handle, "url": profile.get("url")})
     entity["social"] = socials
+
+
+def _youtube_fallback_from_extlinks(extlinks: list[str], label: str) -> Optional[tuple[dict, dict]]:
+    """Find a YouTube channel/profile in Wikipedia external links (no P2397 needed).
+
+    Only recognises channel/profile URLs (``/channel/``, ``/c/``, ``/user/``,
+    ``/@handle``) via :func:`profile_from_url`; single-video links and other
+    social platforms are ignored. No YouTube page is fetched.
+    """
+    ranked: list[tuple[int, int, dict]] = []
+    seen: set[str] = set()
+    for index, raw in enumerate(extlinks or []):
+        url = canonical_url(raw)
+        if not url:
+            continue
+        profile = profile_from_url(url)
+        if not profile or profile.get("platform") != "youtube":
+            continue
+        profile_url = canonical_url(str(profile.get("url") or ""))
+        if not profile_url or profile_url in seen:
+            continue
+        seen.add(profile_url)
+        handle = str(profile.get("handle") or "")
+        if "/channel/" in profile_url:
+            priority = 3
+        elif "/@" in profile_url:
+            priority = 2
+        else:
+            priority = 1
+        ranked.append((priority, index, {"profile": profile, "url": profile_url, "handle": handle}))
+    if not ranked:
+        return None
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    chosen = ranked[0][2]
+    profile_url = chosen["url"]
+    handle = chosen["handle"]
+    channel_id = None
+    entity_handle: Optional[str] = handle or None
+    if handle and handle.startswith("UC") and "/channel/" in profile_url:
+        channel_id = handle
+        entity_handle = None
+    youtube = {"channel_id": channel_id, "handle": entity_handle, "url": profile_url}
+    source = {
+        "type": "youtube",
+        "url": profile_url,
+        "title": f"{label or 'Entity'} on YouTube",
+        "confidence": 0.72,
+        "reason": "YouTube channel linked from Wikipedia external links (fallback; no Wikidata P2397)",
+        "official": False,
+        "handle": handle,
+    }
+    return youtube, source
 
 
 # --------------------------------------------------------------------------
@@ -2108,6 +2236,128 @@ def _assess_search_page(subject: str, page: dict) -> tuple[bool, str, dict]:
     return True, "entity title, context and type corroborated", checks
 
 
+def _simple_stem(token: str) -> str:
+    tok = str(token or "").lower()
+    if len(tok) > 6 and tok.endswith("ing"):
+        return tok[:-3]
+    if len(tok) > 5 and tok.endswith("ied"):
+        return tok[:-3] + "y"
+    if len(tok) > 5 and tok.endswith("ed"):
+        return tok[:-2]
+    if len(tok) > 4 and tok.endswith("ies"):
+        return tok[:-3] + "y"
+    if len(tok) > 4 and tok.endswith("es"):
+        return tok[:-2]
+    if len(tok) > 3 and tok.endswith("s") and not tok.endswith("ss"):
+        return tok[:-1]
+    return tok
+
+
+def _event_token_match(a: str, b: str) -> bool:
+    if _tokens_match(a, b):
+        return True
+    stem_a, stem_b = _simple_stem(a), _simple_stem(b)
+    if stem_a == stem_b:
+        return True
+    return min(len(stem_a), len(stem_b)) >= 4 and (stem_a in stem_b or stem_b in stem_a)
+
+
+def _event_page_suitable(page: dict) -> tuple[bool, str]:
+    pageprops = page.get("pageprops") or {}
+    title = str(page.get("title") or "")
+    desc = str(pageprops.get("wikibase-shortdesc") or "").strip()
+    extract = str(page.get("extract") or "")
+    text = " ".join(part for part in (title, desc, extract) if part)
+    desc_lower = desc.lower()
+    if desc_lower and _EVENT_UNSUITABLE_DESC_RE.search(desc_lower):
+        return False, "page description is a sports club/organisation, not a historical event"
+    if desc_lower and _EVENT_PERSON_DESC_RE.search(desc_lower):
+        return False, "page description is a person, not a historical event"
+    if not desc_lower and extract:
+        first = extract.split(".", 1)[0].lower()
+        if re.search(
+            r"\b(?:is|was) an? [^.]*\b(?:actor|actress|politician|singer|musician|footballer|"
+            r"soccer player|athlete|businessman|businesswoman|entrepreneur|writer|author|journalist|"
+            r"director|producer|rapper|comedian|model|monarch|president|prime minister|king|queen)\b",
+            first,
+        ):
+            return False, "page extract describes a person, not a historical event"
+        if re.search(
+            r"\b(?:is|was) an? [^.]*\b(?:football club|soccer club|company|corporation|organization|"
+            r"organisation|political party|band|website|video game|newspaper|magazine)\b",
+            first,
+        ):
+            return False, "page extract describes an organisation/product, not a historical event"
+    if _EVENT_SUITABLE_RE.search(text):
+        return True, "event/historical page type corroborated"
+    return False, "page type is not a historical event, disaster, mission, film or similar"
+
+
+def _assess_event_page(subject: str, page: dict) -> tuple[bool, str, dict]:
+    title = str(page.get("title") or "")
+    subj_tokens = _meaningful_tokens(subject)
+    if not subj_tokens:
+        return False, "subject has no meaningful tokens", {}
+    core_tokens = [
+        tok for tok in subj_tokens
+        if not _YEAR_TOKEN_RE.match(tok) and tok not in _MONTH_WORDS and tok not in _EVENT_WORDS
+    ]
+    if not core_tokens:
+        core_tokens = subj_tokens
+    subj_norm = _norm_title(subject)
+    title_norm = _norm_title(title)
+    subj_seq = _raw_tokens(subj_norm)
+    title_seq = _raw_tokens(title_norm)
+    pageprops = page.get("pageprops") or {}
+    page_text = " ".join(
+        part for part in (
+            title, str(pageprops.get("wikibase-shortdesc") or ""), str(page.get("extract") or "")
+        ) if part
+    )
+    page_tokens = _raw_tokens(page_text)
+    title_matches = [tok for tok in core_tokens if any(_event_token_match(tok, tt) for tt in title_seq)]
+    combined_matches = [tok for tok in core_tokens if any(_event_token_match(tok, tt) for tt in page_tokens)]
+    title_coverage = len(title_matches) / len(core_tokens)
+    combined_coverage = len(combined_matches) / len(core_tokens)
+    title_prefix = bool(title_seq and subj_seq) and (
+        subj_seq[: len(title_seq)] == title_seq or title_seq[: len(subj_seq)] == subj_seq
+    )
+    exact_norm = bool(subj_norm and title_norm) and subj_norm == title_norm
+    similar = bool(subj_norm and title_norm) and difflib.SequenceMatcher(None, title_norm, subj_norm).ratio() >= 0.82
+    checks: dict = {
+        "entity_match": "event title match",
+        "entity_coverage": round(combined_coverage, 2),
+        "title_coverage": round(title_coverage, 2),
+        "title_exact": exact_norm,
+        "title_prefix": title_prefix,
+    }
+    if not title_matches:
+        checks["type"] = "not evaluated: title shares no subject tokens"
+        return False, "event title shares no subject tokens", checks
+    suitable, type_note = _event_page_suitable(page)
+    checks["type"] = type_note
+    if not suitable:
+        return False, type_note, checks
+    if not (exact_norm or title_prefix or similar or title_coverage >= 0.75):
+        return (
+            False,
+            f"event title match is not near-exact (title covers {int(round(title_coverage * 100))}% of subject tokens)",
+            checks,
+        )
+    if not (
+        exact_norm
+        or combined_coverage >= 0.75
+        or (title_prefix and title_coverage >= 0.5 and combined_coverage >= 0.5)
+    ):
+        return (
+            False,
+            f"event match covers only {int(round(combined_coverage * 100))}% of subject tokens",
+            checks,
+        )
+    checks["event_class"] = "historical/named event"
+    return True, "historical/named event title, type and coverage corroborated", checks
+
+
 def _claim_values(wikidata_entity: dict, prop: str) -> list[Any]:
     values: list[tuple[int, Any]] = []
     for position, claim in enumerate((wikidata_entity.get("claims") or {}).get(prop) or []):
@@ -2254,18 +2504,25 @@ def _candidate_domains_from_extlinks(extlinks: list[str], subject: str, entity_n
             continue
         entry = counts.setdefault(
             key,
-            {"key": key, "count": 0, "hosts": {}, "domain_match": False, "path_match": False},
+            {
+                "key": key, "count": 0, "hosts": {}, "domain_match": False, "path_match": False,
+                "matched_urls": [],
+            },
         )
         entry["count"] += 1
         entry["hosts"][host] = entry["hosts"].get(host, 0) + 1
         parts = urllib.parse.urlsplit(url)
         path_text = urllib.parse.unquote((parts.path or "") + " " + (parts.query or ""))
         compact_domain = re.sub(r"[^a-z0-9]+", "", key)
+        url_matches = False
         for tok in subject_tokens:
             if _tokens_match(tok, compact_domain) or (len(tok) >= 4 and tok in compact_domain):
                 entry["domain_match"] = True
             if _text_matches_token(path_text, tok):
                 entry["path_match"] = True
+                url_matches = True
+        if url_matches and url not in entry["matched_urls"] and len(entry["matched_urls"]) < 3:
+            entry["matched_urls"].append(url)
     ranked: list[dict] = []
     for entry in counts.values():
         key = entry["key"]
@@ -2284,10 +2541,15 @@ def _candidate_domains_from_extlinks(extlinks: list[str], subject: str, entity_n
         else:
             host = sorted(hosts.items(), key=lambda pair: (-pair[1], pair[0]))[0][0]
         evidence = "domain name" if entry["domain_match"] else "linked URL path"
+        seed_urls = list(entry["matched_urls"])
+        if not seed_urls and entry["domain_match"]:
+            # Domain-name match: the homepage itself is the likely entity site.
+            seed_urls = [f"https://{host}/"]
         ranked.append({
             "site_url": f"https://{host}/",
             "domain": key,
             "count": entry["count"],
+            "seed_urls": seed_urls[:3],
             "priority": entry["count"] + (2.5 if entry["domain_match"] else 0.0) + (1.0 if entry["path_match"] else 0.0),
             "reason": f"external domain linked from the Wikipedia article with entity-name match in {evidence} (no Wikidata P856); probed as a likely official site",
         })
@@ -2300,16 +2562,32 @@ def resolve_entity(
     fetcher: Fetcher,
     *,
     errors: Optional[list[dict]] = None,
+    entity_override: Optional[str] = None,
 ) -> tuple[dict, list[dict], list[dict]]:
     """Resolve a subject via Wikipedia + Wikidata.
 
     Returns ``(entity, sources, site_inputs)``. ``site_inputs`` are official
     websites from Wikidata P856 (or fallback domains from Wikipedia external
     links) to probe. Errors are appended to ``errors``.
+
+    ``entity_override`` (CLI ``--entity`` / ``--as-entity``) forces resolution
+    against the supplied phrase even when the subject itself would be skipped
+    as an event/generic query. Historical/named event subjects also attempt
+    resolution, but only accept near-exact titles whose page type is a
+    historical event/disaster/mission/film/etc.; vague news events still skip.
     """
     errors = errors if errors is not None else []
     subject = _one_line(subject)
     query_info = classify_subject(subject)
+    forced = bool(_one_line(entity_override))
+    lookup_subject = _one_line(entity_override) if forced else subject
+    original_query_type = query_info["type"]
+    query_type = "entity" if forced else query_info["type"]
+    strict_event = (not forced) and query_type == "event" and bool(query_info.get("resolution_candidate"))
+    query_type_reasons = (
+        [f"entity resolution forced by --entity/--as-entity override: {lookup_subject}"]
+        if forced else list(query_info["reasons"])
+    )
     entity: dict = {
         "subject": subject,
         "name": subject,
@@ -2317,8 +2595,8 @@ def resolve_entity(
         "summary": None,
         "aliases": [],
         "resolved": False,
-        "query_type": query_info["type"],
-        "query_type_reasons": query_info["reasons"],
+        "query_type": query_type,
+        "query_type_reasons": query_type_reasons,
         "resolution": {
             "status": "unresolved",
             "method": None,
@@ -2336,6 +2614,10 @@ def resolve_entity(
         "alternatives": [],
         "sources": [],
     }
+    if query_type == "event":
+        entity["event_class"] = query_info.get("event_class") or "vague_news"
+    if forced and original_query_type != query_type:
+        entity["original_query_type"] = original_query_type
     sources: list[dict] = []
     site_inputs: list[dict] = []
 
@@ -2362,9 +2644,14 @@ def resolve_entity(
             site_inputs.append({"url": url, "source": "subject_url", "reason": "subject given as URL"})
         return entity, sources, site_inputs
 
-    if query_info["type"] in ("event", "generic"):
-        kind = query_info["type"]
+    skip_event = query_type == "event" and not strict_event
+    if query_type == "generic" or skip_event:
+        kind = query_type
         detail = "; ".join(query_info["reasons"])
+        checks: dict = {"query_type": kind, "entity_resolution": "skipped for non-entity request"}
+        if kind == "event":
+            checks["event_class"] = "vague_news"
+            checks["entity_resolution"] = "skipped for vague news/event request"
         entity["resolution"] = {
             "status": "skipped",
             "method": None,
@@ -2373,7 +2660,7 @@ def resolve_entity(
                 f"{kind} request detected ({detail}); Wikipedia/Wikidata entity resolution and "
                 "official-site probing skipped — returning honest leads only"
             ),
-            "checks": {"query_type": kind, "entity_resolution": "skipped for non-entity request"},
+            "checks": checks,
         }
         errors.append({
             "source": "entity",
@@ -2388,13 +2675,28 @@ def resolve_entity(
     search_results: list[dict] = []
     resolution_method: Optional[str] = None
     resolution_checks: dict = {}
+    if forced:
+        resolution_checks["entity_override"] = lookup_subject
+        resolution_checks["original_query_type"] = original_query_type
     try:
-        page = _wiki_fetch_page(fetcher, subject)
+        page = _wiki_fetch_page(fetcher, lookup_subject)
     except Exception as exc:  # noqa: BLE001
         errors.append({"source": "wikipedia", "message": f"lookup failed: {str(exc)[:240]}"})
     if page is not None and "disambiguation" in (page.get("pageprops") or {}):
         page = None
-    if page is not None:
+    if page is not None and strict_event:
+        ok, why, event_checks = _assess_event_page(subject, page)
+        if not ok:
+            errors.append({
+                "source": "wikipedia",
+                "message": f"exact event title '{page.get('title') or lookup_subject}' rejected: {why}",
+            })
+            page = None
+        else:
+            resolution_method = "exact_title"
+            resolution_checks = event_checks
+            resolution_checks["entity_match"] = "exact Wikipedia title / redirect (historical event)"
+    elif page is not None:
         resolution_method = "exact_title"
         resolution_checks = {
             "entity_match": "exact Wikipedia title (redirects followed)",
@@ -2404,13 +2706,17 @@ def resolve_entity(
 
     if page is None:
         try:
-            search_results = _wiki_search(fetcher, subject)
+            search_results = _wiki_search(fetcher, lookup_subject)
         except Exception as exc:  # noqa: BLE001
             errors.append({"source": "wikipedia", "message": f"search failed: {str(exc)[:240]}"})
         if search_results:
             ranked = sorted(
                 enumerate(search_results),
-                key=lambda pair: (-_score_wiki_result(subject, str(pair[1].get("title") or ""), pair[0]), pair[0]),
+                key=lambda pair: (
+                    -_score_wiki_result(lookup_subject, str(pair[1].get("title") or ""), pair[0]),
+                    0 if "(" not in str(pair[1].get("title") or "") else 1,
+                    pair[0],
+                ),
             )
             non_disambig = [
                 (pair[0], pair[1]) for pair in ranked
@@ -2424,7 +2730,7 @@ def resolve_entity(
             chosen_reason = ""
             for idx, row in non_disambig[:3]:
                 title = str(row.get("title") or "")
-                score = _score_wiki_result(subject, title, idx)
+                score = _score_wiki_result(lookup_subject, title, idx)
                 try:
                     candidate_page = _wiki_fetch_page(fetcher, title)
                 except Exception as exc:  # noqa: BLE001
@@ -2432,7 +2738,10 @@ def resolve_entity(
                     continue
                 if candidate_page is None or "disambiguation" in (candidate_page.get("pageprops") or {}):
                     continue
-                ok, why, checks = _assess_search_page(subject, candidate_page)
+                if strict_event:
+                    ok, why, checks = _assess_event_page(subject, candidate_page)
+                else:
+                    ok, why, checks = _assess_search_page(lookup_subject, candidate_page)
                 if not ok:
                     rejected_matches.append({"title": title, "reason": why})
                     continue
@@ -2441,9 +2750,15 @@ def resolve_entity(
                     other_title = str(other_row.get("title") or "")
                     if not other_title or other_title == title:
                         continue
-                    if _title_token_coverage(subject, other_title) < 0.75:
+                    if strict_event:
+                        same_norm = _norm_title(other_title) == _norm_title(title)
+                        if not same_norm and _title_token_coverage(subject, other_title) < 0.75:
+                            continue
+                        if same_norm and "(" in title and "(" not in other_title:
+                            continue
+                    elif _title_token_coverage(lookup_subject, other_title) < 0.75:
                         continue
-                    plausible_others.append((_score_wiki_result(subject, other_title, other_idx), other_title))
+                    plausible_others.append((_score_wiki_result(lookup_subject, other_title, other_idx), other_title))
                 if plausible_others:
                     other_score, other_title = max(plausible_others, key=lambda pair: pair[0])
                     if score - other_score < 0.8:
@@ -2473,15 +2788,21 @@ def resolve_entity(
                         f"{rejected_matches[0]['reason']}"
                     )
                 elif not non_disambig:
-                    reason = f"only disambiguation pages matched '{subject}'"
+                    reason = f"only disambiguation pages matched '{lookup_subject}'"
                 else:
                     reason = "no credible Wikipedia search result could be loaded"
+                resolution_meta: dict = {"query_type": query_type, "rejected_matches": rejected_matches[:3]}
+                if query_type == "event":
+                    resolution_meta["event_class"] = "historical_named"
+                if forced:
+                    resolution_meta["entity_override"] = lookup_subject
+                    resolution_meta["original_query_type"] = original_query_type
                 entity["resolution"] = {
                     "status": "ambiguous" if ambiguous_info is not None else "unresolved",
                     "method": "search",
                     "confidence": 0.0,
                     "reason": reason + "; not resolved, no official-site probing",
-                    "checks": {"query_type": "entity", "rejected_matches": rejected_matches[:3]},
+                    "checks": resolution_meta,
                 }
                 if ambiguous_info is not None:
                     entity["resolution"]["checks"]["candidates"] = [ambiguous_info["title"], ambiguous_info["other_title"]]
@@ -2507,11 +2828,11 @@ def resolve_entity(
                     "message": reason + "; left unresolved instead of forcing a wrong entity",
                 })
         elif not any(err.get("source") == "wikipedia" for err in errors):
-            errors.append({"source": "wikipedia", "message": f"no Wikipedia article matched '{subject}'"})
+            errors.append({"source": "wikipedia", "message": f"no Wikipedia article matched '{lookup_subject}'"})
 
     if page is not None:
         pageprops = page.get("pageprops") or {}
-        page_title = str(page.get("title") or subject)
+        page_title = str(page.get("title") or lookup_subject)
         page_url = page.get("fullurl") or ("https://en.wikipedia.org/wiki/" + urllib.parse.quote(page_title.replace(" ", "_"), safe="()_,!$&'()*+,;=:@"))
         entity["wikipedia"] = {
             "language": "en", "title": page_title, "url": page_url, "pageid": page.get("pageid"),
@@ -2520,14 +2841,32 @@ def resolve_entity(
         entity["summary"] = _one_line(page.get("extract") or "", 480) or None
         entity["description"] = _one_line(pageprops.get("wikibase-shortdesc") or "", 200) or None
         entity["resolved"] = True
+        if strict_event:
+            accepted_norm = _norm_title(page_title) == _norm_title(subject)
+            resolved_confidence = 0.95 if accepted_norm else 0.8
+            resolved_reason = (
+                "exact Wikipedia title match (historical/named event)"
+                if accepted_norm
+                else "Wikipedia title match corroborated by event title coverage and page type"
+            )
+        else:
+            exact_method = (resolution_method or "exact_title") == "exact_title"
+            resolved_confidence = 0.95 if exact_method else 0.8
+            resolved_reason = (
+                "exact Wikipedia title match" if exact_method
+                else "Wikipedia search match corroborated by title tokens and page type"
+            )
+        resolution_checks.setdefault("query_type", query_type)
+        if query_type == "event":
+            resolution_checks.setdefault("event_class", "historical_named")
+        if forced:
+            resolution_checks.setdefault("entity_override", lookup_subject)
+            resolution_checks.setdefault("original_query_type", original_query_type)
         entity["resolution"] = {
             "status": "resolved",
             "method": resolution_method or "exact_title",
-            "confidence": 0.95 if (resolution_method or "exact_title") == "exact_title" else 0.8,
-            "reason": (
-                "exact Wikipedia title match" if (resolution_method or "exact_title") == "exact_title"
-                else "Wikipedia search match corroborated by title tokens and page type"
-            ),
+            "confidence": resolved_confidence,
+            "reason": resolved_reason,
             "accepted_title": page_title,
             "checks": resolution_checks,
         }
@@ -2543,7 +2882,7 @@ def resolve_entity(
         extlinks = []
         page_title = subject
         if not any(err.get("source") in ("wikipedia", "entity") for err in errors):
-            errors.append({"source": "wikipedia", "message": f"no Wikipedia article matched '{subject}'"})
+            errors.append({"source": "wikipedia", "message": f"no Wikipedia article matched '{lookup_subject}'"})
 
     if page is not None and search_results:
         alternatives = []
@@ -2661,6 +3000,14 @@ def resolve_entity(
                         "handle": social["handle"],
                     })
 
+    if not entity.get("youtube") and extlinks:
+        youtube_fallback = _youtube_fallback_from_extlinks(extlinks, label)
+        if youtube_fallback is not None:
+            youtube, youtube_source = youtube_fallback
+            entity["youtube"] = youtube
+            entity["sources"].append("wikipedia_youtube")
+            sources.append(youtube_source)
+
     if not site_inputs and extlinks:
         fallback = _candidate_domains_from_extlinks(extlinks, subject, entity_name=label)
         for rank, item in enumerate(fallback[:1]):
@@ -2670,10 +3017,15 @@ def resolve_entity(
                 "title": item["domain"], "confidence": 0.6,
                 "reason": item["reason"], "official": False,
             })
-            site_inputs.append({
+            site_input = {
                 "url": item["site_url"], "source": "wikipedia_external_links",
                 "reason": item["reason"],
-            })
+            }
+            if item.get("seed_urls"):
+                site_input["seed_urls"] = list(item["seed_urls"])
+            if page_url:
+                site_input["seed_from"] = page_url
+            site_inputs.append(site_input)
             site_inputs[-1]["domain"] = item["domain"]
 
     if not entity.get("resolution", {}).get("status") or entity["resolution"].get("reason") == "not resolved yet":
@@ -2797,6 +3149,9 @@ def probe_site(
     source: str = "wikidata_p856",
     subject: Optional[str] = None,
     entity: Optional[dict] = None,
+    seed_urls: Optional[list[str]] = None,
+    seed_from: Optional[str] = None,
+    probe_probable_official: bool = False,
 ) -> dict:
     """Probe one official site. Returns ``{"site", "candidates", "errors"}``."""
     started = time.time()
@@ -2808,9 +3163,17 @@ def probe_site(
     origin = f"{parsed_input.scheme}://{parsed_input.netloc}"
     site: dict = {
         "url": site_url, "final_url": None, "domain": domain_key, "title": None, "source": source,
+        "status": "probed", "skipped_reason": None, "homepage_relevant": None,
         "sitemaps": [], "feeds": [], "pages_inspected": [], "profiles": [], "skipped": [],
         "error": None, "short_circuit": None, "skipped_embedded": 0, "elapsed_ms": 0,
     }
+    seed_urls_clean: list[str] = []
+    for raw_seed in seed_urls or []:
+        seed = canonical_url(str(raw_seed or ""))
+        if seed and seed not in seed_urls_clean:
+            seed_urls_clean.append(seed)
+    if seed_urls_clean:
+        site["seed_urls"] = seed_urls_clean[:3]
     candidates: list[dict] = []
     error_entries: list[dict] = []
     error_keys: set[tuple[str, str]] = set()
@@ -2848,6 +3211,7 @@ def probe_site(
             if _is_access_blocked(exc) or _is_tls_error(exc):
                 # A blocked or TLS-broken site is not probed further; nothing is bypassed.
                 site["error"] = f"robots.txt: {clean}"
+                site["status"] = "error"
                 site["elapsed_ms"] = int((time.time() - started) * 1000)
                 return {"site": site, "candidates": candidates, "errors": _group_probe_errors(error_entries)}
 
@@ -2890,6 +3254,7 @@ def probe_site(
     except FetchError as exc:
         clean = _clean_fetch_error(exc)
         site["error"] = clean
+        site["status"] = "error"
         add_error("site", f"{site_url}: {clean}")
         site["elapsed_ms"] = int((time.time() - started) * 1000)
         return {"site": site, "candidates": candidates, "errors": _group_probe_errors(error_entries)}
@@ -2903,11 +3268,28 @@ def probe_site(
 
     # Fallback domains from Wikipedia external links are only probed when the
     # homepage itself matches the subject; an unrelated organisation/lab homepage
-    # is not crawled further.
-    if not official and not is_relevant_page(site.get("title"), final_url):
-        site["short_circuit"] = "homepage is not subject-relevant; fallback Wikipedia external-link site not probed further"
+    # is not crawled further. With probe_probable_official=True the fallback is
+    # still strict: only subject-relevant seed URLs/links are probed, never the
+    # unrelated homepage media, site structure or default probes.
+    homepage_relevant = is_relevant_page(site.get("title"), final_url)
+    site["homepage_relevant"] = homepage_relevant
+    probed_probable = bool(probe_probable_official and not official and not homepage_relevant)
+    if not official and not homepage_relevant and not probe_probable_official:
+        reason = "homepage is not subject-relevant; fallback Wikipedia external-link site not probed further"
+        site["status"] = "skipped"
+        site["skipped_reason"] = (
+            reason + " (pass --probe-probable-official to probe only subject-relevant seed URLs/links)"
+        )
+        site["short_circuit"] = reason
         site["elapsed_ms"] = int((time.time() - started) * 1000)
         return {"site": site, "candidates": candidates, "errors": _group_probe_errors(error_entries)}
+    if probed_probable:
+        site["homepage_relevant"] = False
+        site["probable_official_probe"] = True
+        site["note"] = (
+            "homepage is not subject-relevant; probing only subject-relevant "
+            "Wikipedia external-link seed URLs and links on this probable-official site"
+        )
 
     profiles: list[dict] = []
     seen_profiles: set[tuple[str, str]] = set()
@@ -2933,6 +3315,7 @@ def probe_site(
         *,
         page_title: Optional[str] = None,
         page_origin: Optional[str] = None,
+        page_title_relevant: bool = False,
     ) -> int:
         added = 0
         for link in parsed.get("links") or []:
@@ -2945,7 +3328,7 @@ def probe_site(
             same = _same_site(url, domain_key)
             if same and not allowed(url):
                 continue
-            if not official and not is_relevant_page(text or page_title, url):
+            if not official and not page_title_relevant and not is_relevant_page(text or page_title, url):
                 continue
             cls = classify_link(url, text, same_site=same)
             if cls is None:
@@ -3000,33 +3383,67 @@ def probe_site(
             site_source=source, page_title=parsed_home.get("title"), page_origin=final_origin,
         ))
 
-    # Homepage links.
-    process_links(
-        parsed_home, final_url, base_conf, "official_site", "homepage link", MAX_LINKS_PER_PAGE,
-        page_title=parsed_home.get("title"), page_origin=final_origin,
-    )
+    # Homepage links. On a subject-irrelevant fallback homepage under
+    # --probe-probable-official we do not crawl the unrelated homepage nav.
+    if not probed_probable:
+        process_links(
+            parsed_home, final_url, base_conf, "official_site", "homepage link", MAX_LINKS_PER_PAGE,
+            page_title=parsed_home.get("title"), page_origin=final_origin,
+        )
 
-    # 3. Sitemaps
+    # Subject-relevant Wikipedia external-link seed URLs (probable-official
+    # fallback only). They are the only pages inspected when the homepage is not
+    # subject-relevant, and remain strict: same site, robots-allowed, token match.
+    if not official and probe_probable_official and seed_urls_clean:
+        seed_added = 0
+        for seed in seed_urls_clean[:3]:
+            if seed_added >= 2:
+                break
+            if seed in (final_url, site_url) or not _same_site(seed, domain_key):
+                continue
+            if not allowed(seed):
+                continue
+            if not is_relevant_page(None, seed):
+                continue
+            if any(c.get("url") == seed for c in candidates):
+                continue
+            cls = {
+                "kind": "page", "category": "web", "score": 2.0, "keywords": [],
+                "downloadable": True, "download_mode": "embedded", "media_kind": None, "note": None,
+            }
+            candidates.append(_make_candidate(
+                seed, cls, title=_title_from_url(seed),
+                confidence=_confidence(base_conf, 2.0),
+                reason="Wikipedia external-link seed page for subject (probable-official site; strict relevance)",
+                found_on=seed_from or site_url, source_type="seed", official=False,
+                site_source=source, page_title=site.get("title"), page_origin=_origin(seed),
+            ))
+            seed_added += 1
+
+    # 3. Sitemaps (skipped on a subject-irrelevant probable-official fallback:
+    # only subject-relevant seed pages are probed, no site-wide default probes).
+    skip_site_structure = bool(probed_probable)
     sitemap_entries: list[dict] = []
     seen_sm_init: set[str] = set()
-    for sm_url, via in robots_sitemaps:
-        if sm_url not in seen_sm_init:
-            seen_sm_init.add(sm_url)
-            sitemap_entries.append({"url": sm_url, "found_via": "robots.txt"})
-    for sm_url in parsed_home.get("sitemaps") or []:
-        if sm_url not in seen_sm_init:
-            seen_sm_init.add(sm_url)
-            sitemap_entries.append({"url": sm_url, "found_via": "homepage <link rel=sitemap>"})
-    for link in parsed_home.get("links") or []:
-        if _looks_like_sitemap_url(link["url"]):
-            sm_url = canonical_url(link["url"])
-            if sm_url and _same_site(sm_url, domain_key) and sm_url not in seen_sm_init:
+    if not skip_site_structure:
+        for sm_url, via in robots_sitemaps:
+            if sm_url not in seen_sm_init:
                 seen_sm_init.add(sm_url)
-                sitemap_entries.append({"url": sm_url, "found_via": "homepage sitemap link"})
-    sitemap_entries = sitemap_entries[:MAX_SITEMAP_DOCS_PER_SITE]
-    if not sitemap_entries:
-        for path in ("/sitemap.xml", "/sitemap_index.xml", "/wp-sitemap.xml"):
-            sitemap_entries.append({"url": canonical_url(final_origin + path) or (final_origin + path), "found_via": "probe (/sitemap.xml, /sitemap_index.xml, /wp-sitemap.xml)"})
+                sitemap_entries.append({"url": sm_url, "found_via": "robots.txt"})
+        for sm_url in parsed_home.get("sitemaps") or []:
+            if sm_url not in seen_sm_init:
+                seen_sm_init.add(sm_url)
+                sitemap_entries.append({"url": sm_url, "found_via": "homepage <link rel=sitemap>"})
+        for link in parsed_home.get("links") or []:
+            if _looks_like_sitemap_url(link["url"]):
+                sm_url = canonical_url(link["url"])
+                if sm_url and _same_site(sm_url, domain_key) and sm_url not in seen_sm_init:
+                    seen_sm_init.add(sm_url)
+                    sitemap_entries.append({"url": sm_url, "found_via": "homepage sitemap link"})
+        sitemap_entries = sitemap_entries[:MAX_SITEMAP_DOCS_PER_SITE]
+        if not sitemap_entries:
+            for path in ("/sitemap.xml", "/sitemap_index.xml", "/wp-sitemap.xml"):
+                sitemap_entries.append({"url": canonical_url(final_origin + path) or (final_origin + path), "found_via": "probe (/sitemap.xml, /sitemap_index.xml, /wp-sitemap.xml)"})
 
     sm_queue: list[dict] = list(sitemap_entries)
     sm_seen: set[str] = set()
@@ -3142,22 +3559,23 @@ def probe_site(
     # 4. Feeds
     feed_entries: list[dict] = []
     seen_feed_init: set[str] = set()
-    for feed_url in parsed_home.get("feeds") or []:
-        if feed_url not in seen_feed_init and _same_site(feed_url, domain_key):
-            seen_feed_init.add(feed_url)
-            feed_entries.append({"url": feed_url, "found_via": "homepage feed link"})
-    for link in parsed_home.get("links") or []:
-        if _looks_like_feed_url(link["url"]):
-            feed_url = canonical_url(link["url"])
-            if feed_url and _same_site(feed_url, domain_key) and feed_url not in seen_feed_init:
+    if not skip_site_structure:
+        for feed_url in parsed_home.get("feeds") or []:
+            if feed_url not in seen_feed_init and _same_site(feed_url, domain_key):
                 seen_feed_init.add(feed_url)
-                feed_entries.append({"url": feed_url, "found_via": "homepage <a> feed link"})
-    if not feed_entries:
-        for path in ("/feed", "/feed/", "/rss.xml"):
-            feed_url = canonical_url(final_origin + path) or (final_origin + path)
-            if feed_url not in seen_feed_init:
-                seen_feed_init.add(feed_url)
-                feed_entries.append({"url": feed_url, "found_via": "probe (/feed, /feed/, /rss.xml)"})
+                feed_entries.append({"url": feed_url, "found_via": "homepage feed link"})
+        for link in parsed_home.get("links") or []:
+            if _looks_like_feed_url(link["url"]):
+                feed_url = canonical_url(link["url"])
+                if feed_url and _same_site(feed_url, domain_key) and feed_url not in seen_feed_init:
+                    seen_feed_init.add(feed_url)
+                    feed_entries.append({"url": feed_url, "found_via": "homepage <a> feed link"})
+        if not feed_entries:
+            for path in ("/feed", "/feed/", "/rss.xml"):
+                feed_url = canonical_url(final_origin + path) or (final_origin + path)
+                if feed_url not in seen_feed_init:
+                    seen_feed_init.add(feed_url)
+                    feed_entries.append({"url": feed_url, "found_via": "probe (/feed, /feed/, /rss.xml)"})
     feeds_used = 0
     feed_probe_hit = False
     feed_probe_failures = 0
@@ -3316,10 +3734,13 @@ def probe_site(
         if not allowed(page_url):
             continue
         inspected += 1
+        from_seed = page_cand.get("source_type") == "seed"
         info: dict = {
             "url": page_url, "final_url": page_url, "title": None, "confidence": page_cand["confidence"],
             "embedded_found": 0, "license_url": None, "error": None,
         }
+        if from_seed:
+            info["seed"] = True
         try:
             resp = fetcher.request(page_url, accept=HTML_ACCEPT, max_bytes=HTML_MAX_BYTES, truncate=True)
             ctype = str(resp.get("content_type") or "")
@@ -3331,6 +3752,8 @@ def probe_site(
             page_html = str(resp.get("text") or "")
             page_parsed = parse_html(page_html, page_final)
             info["title"] = page_parsed.get("title")
+            if from_seed and info["title"]:
+                page_cand["title"] = _truncate(info["title"], 160)
             try:
                 extracted = embed.extract_embedded(page_html, page_final) or {}
             except Exception:  # noqa: BLE001
@@ -3368,6 +3791,7 @@ def probe_site(
             process_links(
                 page_parsed, page_final, 0.56, "inspect", "link on inspected page", 15,
                 page_title=info["title"], page_origin=page_origin,
+                page_title_relevant=from_seed,
             )
             # One-hop links must never outrank the inspected page that revealed them.
             child_cap = round(max(0.05, page_conf - 0.03), 2)
@@ -3518,11 +3942,19 @@ def research(
     inspect_pages: int = DEFAULT_INSPECT_PAGES,
     env: Optional[dict] = None,
     fetcher: Optional[Fetcher] = None,
+    entity_override: Optional[str] = None,
+    probe_probable_official: bool = False,
 ) -> dict:
     """Resolve an entity and discover official sources and page/media candidates.
 
     Never raises for network/API failures: every failure is recorded in
     ``payload["errors"]`` and the remaining stages continue.
+
+    ``entity_override`` forces Wikipedia/Wikidata resolution for a supplied
+    phrase (``sa.py research --entity NAME`` / ``--as-entity NAME``).
+    ``probe_probable_official`` allows bounded, strict subject-relevance probing
+    of Wikipedia-external-link fallback domains (never treating them as
+    confirmed official sites).
     """
     started = time.time()
     subject = _one_line(subject)
@@ -3537,6 +3969,7 @@ def research(
         inspect_total = max(0, min(MAX_INSPECT_TOTAL, int(inspect_pages)))
     except (TypeError, ValueError):
         inspect_total = DEFAULT_INSPECT_PAGES
+    entity_override = _one_line(entity_override) or None
     env_map = os.environ if env is None else env
     fetcher = fetcher or Fetcher(timeout=timeout)
     errors: list[dict] = []
@@ -3551,7 +3984,9 @@ def research(
     site_inputs: list[dict] = []
     provider_result: dict
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        entity_future = pool.submit(resolve_entity, subject, fetcher, errors=errors)
+        entity_future = pool.submit(
+            resolve_entity, subject, fetcher, errors=errors, entity_override=entity_override
+        )
         provider_future = pool.submit(run_search_provider, provider_config, subject, limit, timeout)
         try:
             entity, entity_sources, site_inputs = entity_future.result()
@@ -3573,10 +4008,15 @@ def research(
     all_candidates: list[dict] = []
 
     # Probe official sites (bounded concurrency; one-hop inspection split across sites).
-    # Never probe for event/generic/unresolved queries: those return leads only.
-    site_inputs = site_inputs[:MAX_SITES] if (
-        entity.get("resolved") and entity.get("query_type") in ("entity", "url", None)
-    ) else []
+    # Event/generic/unresolved queries normally return leads only; a resolved
+    # historical/named event may probe its official sites.
+    probe_allowed = bool(entity.get("resolved")) and (
+        entity.get("query_type") in ("entity", "url", None)
+        or (entity.get("query_type") == "event" and entity.get("event_class") == "historical_named")
+    )
+    raw_site_inputs = list(site_inputs)
+    site_inputs = raw_site_inputs[:MAX_SITES] if probe_allowed else []
+    dropped_site_inputs = raw_site_inputs[MAX_SITES:] if probe_allowed else raw_site_inputs
     sites: list[dict] = []
     if site_inputs:
         count = len(site_inputs)
@@ -3589,6 +4029,9 @@ def research(
                 item["url"], fetcher, inspect_quota=quotas[idx],
                 source=str(item.get("source") or "wikidata_p856"),
                 subject=subject, entity=entity,
+                seed_urls=item.get("seed_urls"),
+                seed_from=item.get("seed_from"),
+                probe_probable_official=bool(probe_probable_official),
             )
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, count)) as pool:
@@ -3643,8 +4086,35 @@ def research(
 
     ranked = rank_candidates(all_candidates, limit)
     _annotate_candidates(ranked, entity, subject)
-    download_candidates = [c["url"] for c in ranked if c.get("auto_download")]
+    download_candidates = [dict(c) for c in ranked if c.get("auto_download")]
     leads = [c["url"] for c in ranked if not c.get("auto_download")]
+    skipped_sites: list[dict] = []
+    for site in sites:
+        status = str(site.get("status") or "")
+        if status == "skipped" or (site.get("short_circuit") and not site.get("probable_official_probe")):
+            reason = str(site.get("skipped_reason") or site.get("short_circuit") or "skipped")
+            skipped_sites.append({
+                "url": site.get("url"),
+                "domain": site.get("domain"),
+                "source": site.get("source"),
+                "reason": reason,
+                "count": 1,
+            })
+    for item in dropped_site_inputs:
+        url = str(item.get("url") or "")
+        if not url:
+            continue
+        if probe_allowed:
+            reason = f"site probe budget (max {MAX_SITES} sites) exceeded"
+        else:
+            reason = "entity or query type not eligible for official-site probing"
+        skipped_sites.append({
+            "url": url,
+            "domain": site_key(_host(url)),
+            "source": str(item.get("source") or "site"),
+            "reason": reason,
+            "count": 1,
+        })
 
     type_order = {
         "official_website": 0, "probable_official_website": 1, "wikipedia": 2, "wikidata": 3,
@@ -3656,15 +4126,25 @@ def research(
     pages_inspected = sum(len(site.get("pages_inspected") or []) for site in sites)
     sitemaps_parsed = sum(1 for site in sites for sm in (site.get("sitemaps") or []) if not sm.get("error"))
     feeds_parsed = sum(1 for site in sites for feed in (site.get("feeds") or []) if not feed.get("error"))
+    site_errors = sum(1 for site in sites if site.get("error"))
+    probable_official_probed = sum(
+        1 for site in sites
+        if site.get("source") == "wikipedia_external_links" and site.get("status") != "skipped"
+    )
     payload = {
         "subject": subject,
         "generated_at": utc_now(),
         "entity": entity,
         "sources": sources,
         "sites": sites,
+        "skipped_sites": skipped_sites,
         "candidates": ranked,
         "download_candidates": download_candidates,
         "leads": leads,
+        "options": {
+            "entity_override": entity_override,
+            "probe_probable_official": bool(probe_probable_official),
+        },
         "provider": {
             "name": provider_result.get("name"),
             "enabled": bool(provider_result.get("enabled")),
@@ -3691,6 +4171,13 @@ def research(
             "pages_inspected": pages_inspected,
             "sitemaps_parsed": sitemaps_parsed,
             "feeds_parsed": feeds_parsed,
+            "sites_probed": len(sites),
+            "sites_skipped": len(skipped_sites),
+            "site_errors": site_errors,
+            "probable_official_probed": probable_official_probed,
+            "probable_official_skipped": sum(
+                1 for item in skipped_sites if item.get("source") == "wikipedia_external_links"
+            ),
             "elapsed_ms": int((time.time() - started) * 1000),
         },
     }
@@ -3837,9 +4324,13 @@ def render_markdown(
                 f"{len([f for f in site.get('feeds') or [] if not f.get('error')])} feed(s), "
                 f"{len(site.get('pages_inspected') or [])} page(s) inspected"
             )
+            if site.get("status") == "skipped":
+                status = "skipped: " + str(site.get("skipped_reason") or site.get("short_circuit") or "skipped")
             origin = f" ({site.get('source')})" if site.get("source") else ""
             lines.append(f"- {site.get('final_url') or site.get('url')} — {status}{origin}")
-            if site.get("short_circuit"):
+            if site.get("note") and site.get("status") != "skipped":
+                lines.append(f"  - note: {site['note']}")
+            if site.get("short_circuit") and site.get("status") != "skipped":
                 lines.append(f"  - short-circuited: {site['short_circuit']}")
             if not compact:
                 for sm in site.get("sitemaps") or []:
@@ -3859,6 +4350,18 @@ def render_markdown(
                         lines.append(f"  - inspected {page.get('url')}: {page.get('embedded_found', 0)} embedded candidate(s)" + (f", licence link {page.get('license_url')}" if page.get("license_url") else ""))
                 for skipped in site.get("skipped") or []:
                     lines.append(f"  - skipped {skipped.get('url')}: {skipped.get('reason')}")
+        lines.append("")
+
+    skipped_sites = payload.get("skipped_sites") or []
+    if skipped_sites:
+        lines.append(_md_heading(level + 1, f"Sites skipped ({len(skipped_sites)})"))
+        lines.append("")
+        for item in skipped_sites:
+            source = f" ({item.get('source')})" if item.get("source") else ""
+            lines.append(
+                f"- {item.get('url') or item.get('domain')}{source} — {item.get('reason') or 'skipped'} "
+                f"[count {int(item.get('count') or 1)}]"
+            )
         lines.append("")
 
     if provider and (provider.get("enabled") or provider.get("note")):
@@ -3891,7 +4394,12 @@ def render_markdown(
 def cmd_research(args: argparse.Namespace) -> int:
     subject = " ".join(args.subject).strip()
     try:
-        payload = research(subject, limit=args.limit)
+        payload = research(
+            subject,
+            limit=args.limit,
+            entity_override=getattr(args, "entity_override", None),
+            probe_probable_official=bool(getattr(args, "probe_probable_official", False)),
+        )
     except ValueError as exc:
         print(f"[research] {exc}", file=sys.stderr)
         return 2
@@ -3907,6 +4415,15 @@ def cmd_research(args: argparse.Namespace) -> int:
     return 0
 
 
+class _EntityOverrideAction(argparse.Action):
+    """Store --entity/--as-entity under both entity_override and entity."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "entity_override", values)
+        setattr(namespace, "entity", values)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="research.py",
@@ -3916,6 +4433,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_research = sub.add_parser("research", help="resolve an entity and discover official media sources")
     p_research.add_argument("subject", nargs="+", help="subject, e.g. \"Lewis Hamilton\"")
     p_research.add_argument("--limit", type=int, default=DEFAULT_LIMIT, metavar="N", help="max candidates returned, 1-50 (default: 12)")
+    p_research.add_argument(
+        "--entity", "--as-entity", dest="entity_override", action=_EntityOverrideAction, metavar="NAME", default=None,
+        help="force entity resolution for NAME (--as-entity)",
+    )
+    p_research.add_argument(
+        "--probe-probable-official", action="store_true",
+        help="strictly probe subject-relevant seed URLs on probable-official fallback domains (still official=false)",
+    )
     p_research.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     p_research.set_defaults(func=cmd_research)
     return parser

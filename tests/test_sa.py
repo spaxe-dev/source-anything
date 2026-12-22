@@ -186,6 +186,33 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(sa.split_best_shots_subject("Lewis Hamilton"), ("Lewis Hamilton", False))
         self.assertEqual(sa.split_best_shots_subject("best shots"), ("best shots", False))
 
+    def test_group_research_errors_preserves_existing_research_prefix(self) -> None:
+        grouped = sa._group_research_errors([
+            {
+                "source": "research:robots:marvel.com",
+                "message": "https://www.marvel.com/robots.txt: HTTP 403 access blocked; not bypassed",
+            },
+            {
+                "source": "research:inspect:marvel.com",
+                "message": "https://www.marvel.com/a: HTTP 403 access blocked; not bypassed",
+            },
+            {
+                "source": "inspect",
+                "message": "https://example.test/a: no media found",
+            },
+            {
+                "source": "wikidata",
+                "message": "lookup timed out",
+            },
+        ])
+        sources = [item["source"] for item in grouped]
+        self.assertEqual(
+            sources,
+            ["research:robots:marvel.com", "research:inspect:marvel.com", "research:inspect", "research:wikidata"],
+        )
+        self.assertNotIn("research:research:", json.dumps(grouped))
+        self.assertEqual(grouped[0]["source"], "research:robots:marvel.com")
+
     def test_normalize_section(self) -> None:
         self.assertEqual(sa.normalize_section("00:04:25-00:04:43"), "00:04:25-00:04:43")
         self.assertEqual(sa.normalize_section("4:25–4:43"), "4:25-4:43")
