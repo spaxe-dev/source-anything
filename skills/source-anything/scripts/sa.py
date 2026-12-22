@@ -4006,7 +4006,8 @@ def _group_research_errors(items: list[dict]) -> list[dict]:
     for item in items or []:
         if not isinstance(item, dict):
             continue
-        source = "research:" + str(item.get("source") or "error")
+        raw_source = str(item.get("source") or "error").strip() or "error"
+        source = raw_source if raw_source.startswith("research:") else "research:" + raw_source
         raw = _one_line(item.get("message") or "", 400)
         if not raw:
             continue
@@ -4131,6 +4132,8 @@ def run_find(
     research_limit: int = 12,
     download_research_n: int = 0,
     project_name: Optional[str] = None,
+    entity_override: Optional[str] = None,
+    probe_probable_official: bool = False,
 ) -> dict:
     subject, auto_shots = split_best_shots_subject(subject_arg)
     if auto_shots and not pack and not angles_arg and not shots:
@@ -4214,7 +4217,12 @@ def run_find(
             open_future = pool.submit(scout.scout, subject, kind, open_sources, open_limit, 10, 1)
         research_future = None
         if research_enabled:
-            research_future = pool.submit(research.research, subject, limit=research_limit)
+            research_kwargs: dict = {"limit": research_limit}
+            if entity_override:
+                research_kwargs["entity_override"] = entity_override
+            if probe_probable_official:
+                research_kwargs["probe_probable_official"] = True
+            research_future = pool.submit(research.research, subject, **research_kwargs)
         youtube_futures = {}
         if do_youtube and ytdlp:
             for angle in angles_effective:
@@ -5380,6 +5388,8 @@ def cmd_find(args: argparse.Namespace) -> int:
             research_limit=getattr(args, "research_limit", 12),
             download_research_n=getattr(args, "download_research", 0),
             project_name=getattr(args, "project_name", None),
+            entity_override=getattr(args, "entity_override", None),
+            probe_probable_official=bool(getattr(args, "probe_probable_official", False)),
         )
     except ValueError as exc:
         eprint(f"[sa] {_summarize_exception(exc, 400)}")
@@ -5401,7 +5411,13 @@ def cmd_research(args: argparse.Namespace) -> int:
         eprint("[sa] research subject must not be empty")
         return 2
     try:
-        payload = research.research(subject, limit=args.limit)
+        research_kwargs: dict = {"limit": args.limit}
+        entity_override = getattr(args, "entity_override", None)
+        if entity_override:
+            research_kwargs["entity_override"] = entity_override
+        if bool(getattr(args, "probe_probable_official", False)):
+            research_kwargs["probe_probable_official"] = True
+        payload = research.research(subject, **research_kwargs)
     except ValueError as exc:
         eprint(f"[sa] {_summarize_exception(exc, 400)}")
         return 2
@@ -5543,6 +5559,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0
 
 
+class _EntityOverrideAction(argparse.Action):
+    """Store --entity/--as-entity under both entity_override and entity."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "entity_override", values)
+        setattr(namespace, "entity", values)
+
+
 def build_parser() -> argparse.ArgumentParser:
     pack_list = ", ".join(sorted(PACKS))
     epilog = (
@@ -5607,6 +5632,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_find.add_argument("--words", metavar="TEXT", help="extra intent words for verification, e.g. \"not soccer, women, 2024\"; used for scoring, not for the search query")
     p_find.add_argument("--research", action="store_true", help="also resolve the entity and probe official sites (newsroom, press kit, media, feeds, embedded media) in parallel")
     p_find.add_argument("--research-limit", type=int, default=12, metavar="N", help="max research candidates returned with --research, 1-50 (default: 12)")
+    p_find.add_argument(
+        "--entity", "--as-entity", dest="entity_override", action=_EntityOverrideAction, metavar="NAME", default=None,
+        help="with --research: entity NAME (--as-entity alias)",
+    )
+    p_find.add_argument(
+        "--probe-probable-official", action="store_true",
+        help="with --research: strictly probe subject-relevant seed URLs on probable-official fallback domains (still official=false)",
+    )
     p_find.add_argument("--json", action="store_true", help="emit machine-readable JSON (downloads go to stderr)")
     p_find.set_defaults(func=cmd_find)
 
@@ -5622,6 +5655,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_research.add_argument("subject", nargs="+", help='subject, e.g. "Lewis Hamilton"')
     p_research.add_argument("--limit", type=int, default=research.DEFAULT_LIMIT, metavar="N", help="max candidates returned, 1-50 (default: 12)")
+    p_research.add_argument(
+        "--entity", "--as-entity", dest="entity_override", action=_EntityOverrideAction, metavar="NAME", default=None,
+        help="force entity resolution for NAME (--as-entity)",
+    )
+    p_research.add_argument(
+        "--probe-probable-official", action="store_true",
+        help="strictly probe subject-relevant seed URLs on probable-official fallback domains (still official=false)",
+    )
     p_research.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     p_research.set_defaults(func=cmd_research)
 
