@@ -49,7 +49,8 @@ ANALYSIS_STATIC_MOTION_THRESHOLD = 0.35
 ANALYSIS_STATIC_RATIO_THRESHOLD = 0.8
 ANALYSIS_BAR_THRESHOLD_PCT = 8.0
 FRAME_SIGNATURE_GRID = 8
-FRAME_NEAR_DUPLICATE_DIFF = 7.5
+FRAME_NEAR_DUPLICATE_DIFF = 10.0
+FRAME_SAME_SHOT_WARN_DIFF = 18.0
 FRAME_LOW_DETAIL_THRESHOLD = 3.0
 FRAME_LOW_ENTROPY_THRESHOLD = 2.6
 FRAME_BLANK_BRIGHTNESS = 12.0
@@ -1050,6 +1051,34 @@ def build_visual_evidence(
             "low-information frame(s) kept on the sheet — may be blurred/dark/blank: "
             + ", ".join(low_info_frames)
         )
+    same_shot_pairs: List[Dict[str, Any]] = []
+    for left_index, left in enumerate(extracted):
+        left_signature = (left.get("metrics") or {}).get("signature")
+        if not isinstance(left_signature, list) or not left_signature:
+            continue
+        for right in extracted[left_index + 1 :]:
+            right_signature = (right.get("metrics") or {}).get("signature")
+            if not isinstance(right_signature, list) or len(right_signature) != len(left_signature):
+                continue
+            distance = _signature_distance(left_signature, right_signature)
+            if distance <= FRAME_SAME_SHOT_WARN_DIFF:
+                same_shot_pairs.append(
+                    {
+                        "left_index": left["index"],
+                        "right_index": right["index"],
+                        "left_timecode": left.get("timecode"),
+                        "right_timecode": right.get("timecode"),
+                        "signature_distance": round(distance, 2),
+                    }
+                )
+    if same_shot_pairs:
+        pair_text = ", ".join(
+            f"frame-{pair['left_index']:02d} ≈ frame-{pair['right_index']:02d} (diff {pair['signature_distance']})"
+            for pair in same_shot_pairs[:3]
+        )
+        all_warnings.append(
+            "same-shot/similar frames kept on the sheet — may repeat the same shot: " + pair_text
+        )
 
     rows = tile_frames(
         output_path,
@@ -1144,6 +1173,7 @@ def build_visual_evidence(
             for frame in extracted
         ],
         "dropped_frames": dropped_frames,
+        "same_shot_pairs": same_shot_pairs,
         "media": media,
         "mechanical": mechanical,
         "warnings": unique_warnings,

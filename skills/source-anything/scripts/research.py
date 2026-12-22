@@ -629,8 +629,28 @@ def candidate_relevance(candidate: dict, entity: Optional[dict], subject: str) -
     }
 
 
-def assess_auto_download(candidate: dict, entity: Optional[dict], subject: str) -> tuple[bool, list[str]]:
-    """Automatic research downloads need credible official evidence AND a relevance match."""
+_INSTITUTIONAL_SUFFIXES = (
+    ".gov", ".gov.uk", ".gov.au", ".gov.ca", ".gov.in", ".gov.br", ".gov.sg", ".gov.cn",
+    ".go.jp", ".go.kr", ".gob.mx", ".go.id", ".gouv.fr", ".gv.at", ".admin.ch", ".gc.ca",
+    ".edu", ".edu.au", ".ac.uk", ".ac.nz", ".mil", ".int", ".europa.eu",
+)
+
+
+def _is_institutional_host(host: str) -> bool:
+    host = (host or "").lower().strip(".")
+    return bool(host) and any(host == suffix.lstrip(".") or host.endswith(suffix) for suffix in _INSTITUTIONAL_SUFFIXES)
+
+
+def assess_auto_download(
+    candidate: dict, entity: Optional[dict], subject: str, *, allow_probable_official_downloads: bool = False
+) -> tuple[bool, list[str]]:
+    """Automatic research downloads need credible official evidence AND a relevance match.
+
+    With ``allow_probable_official_downloads=True`` subject-relevant media on a
+    probed probable-official institutional (.gov/.edu/.mil/.int) host may be a
+    download candidate even though ``official`` stays false and clear
+    ``download_provenance`` is attached.
+    """
     entity = entity if isinstance(entity, dict) else {}
     reasons: list[str] = []
     if not isinstance(candidate, dict):
@@ -648,10 +668,17 @@ def assess_auto_download(candidate: dict, entity: Optional[dict], subject: str) 
             reasons.append("event/news query: leads only, no entity resolution")
     elif entity and not entity.get("resolved", False):
         reasons.append("entity is not resolved")
-    if not candidate.get("official"):
-        reasons.append("no confirmed official-site evidence")
     site_source = candidate.get("site_source")
-    if site_source == "wikipedia_external_links":
+    candidate_host = _host(str(candidate.get("url") or "")) or _host(str(candidate.get("found_on") or ""))
+    probable_opt_in = bool(
+        allow_probable_official_downloads
+        and not candidate.get("official")
+        and site_source == "wikipedia_external_links"
+        and _is_institutional_host(candidate_host)
+    )
+    if not candidate.get("official") and not probable_opt_in:
+        reasons.append("no confirmed official-site evidence")
+    if site_source == "wikipedia_external_links" and not probable_opt_in:
         reasons.append("fallback Wikipedia external-link domain is not confirmed official")
     relevance = candidate.get("relevance") or candidate_relevance(candidate, entity, subject)
     if not relevance.get("relevant"):
@@ -659,16 +686,40 @@ def assess_auto_download(candidate: dict, entity: Optional[dict], subject: str) 
     return (not reasons), reasons
 
 
-def _annotate_candidates(candidates: list[dict], entity: Optional[dict], subject: str) -> None:
+def _annotate_candidates(
+    candidates: list[dict], entity: Optional[dict], subject: str, *,
+    allow_probable_official_downloads: bool = False,
+) -> None:
     for candidate in candidates:
         if not isinstance(candidate, dict):
             continue
         relevance = candidate_relevance(candidate, entity, subject)
         candidate["relevance"] = relevance
-        allowed, reasons = assess_auto_download(candidate, entity, subject)
+        allowed, reasons = assess_auto_download(
+            candidate, entity, subject,
+            allow_probable_official_downloads=allow_probable_official_downloads,
+        )
         candidate["auto_download"] = bool(allowed)
         candidate["role"] = "download_candidate" if allowed else "lead"
         candidate["auto_download_reason"] = None if allowed else "; ".join(reasons)
+        if (
+            allowed
+            and not candidate.get("official")
+            and candidate.get("site_source") == "wikipedia_external_links"
+        ):
+            host = _host(str(candidate.get("url") or "")) or _host(str(candidate.get("found_on") or ""))
+            candidate["probable_official_download_opt_in"] = True
+            candidate["download_provenance"] = {
+                "official": False,
+                "site_source": "wikipedia_external_links",
+                "probable_official": True,
+                "host": host,
+                "opt_in": "--allow-probable-official-downloads",
+                "note": (
+                    "Subject-relevant media from a probed probable-official institutional host; "
+                    "official status is NOT confirmed — verify identity, rights and frames."
+                ),
+            }
 
 
 def _platform_label(platform: str) -> str:
@@ -1307,7 +1358,9 @@ def _classify_video_platform(url: str, text: str) -> Optional[dict]:
         note_playlist = "YouTube playlist link (open in browser, or pass one video URL; not auto-downloaded)"
     elif platform == "vimeo":
         segments = [seg for seg in path.strip("/").split("/") if seg]
-        if segments and segments[0].isdigit():
+        if host == "player.vimeo.com" and segments and segments[0] == "video" and len(segments) >= 2 and segments[1].isdigit():
+            single = True
+        elif segments and segments[0].isdigit():
             single = True
         elif segments and segments[0] in ("channels", "groups", "showcase", "ondemand") and len(segments) >= 3 and segments[2].isdigit():
             single = True
@@ -1736,6 +1789,20 @@ def _attr(element: ET.Element, name: str) -> str:
     return ""
 
 
+def _parse_video_sitemap_node(node: ET.Element) -> dict:
+    """Extract video metadata from one ``<video:video>`` sitemap entry."""
+    player_loc = _child_text(node, "player_loc") or _attr(node, "player_loc") or _attr(node, "url")
+    return {
+        "title": _one_line(_child_text(node, "title") or "") or None,
+        "content_loc": _child_text(node, "content_loc") or None,
+        "player_loc": player_loc or None,
+        "thumbnail_loc": _child_text(node, "thumbnail_loc") or None,
+        "description": _one_line(_child_text(node, "description") or "", 400) or None,
+        "duration": _child_text(node, "duration") or None,
+        "publication_date": _child_text(node, "publication_date") or None,
+    }
+
+
 def _parse_urlset_entries(root: ET.Element) -> list[dict]:
     entries: list[dict] = []
     for child in list(root):
@@ -1745,16 +1812,37 @@ def _parse_urlset_entries(root: ET.Element) -> list[dict]:
         if not loc:
             continue
         title = _child_text(child, "title")
+        videos: list[dict] = []
         for sub in list(child):
             local = _localname(sub.tag)
-            if local in ("news", "video", "image"):
+            if local == "video":
+                # Standard video sitemaps wrap fields in <video:video>; tolerate
+                # direct <video:content_loc> etc. as well.
+                candidates = [_parse_video_sitemap_node(sub)]
+                for inner in list(sub):
+                    if _localname(inner.tag) == "video":
+                        candidates.append(_parse_video_sitemap_node(inner))
+                for video in candidates:
+                    if not (video.get("content_loc") or video.get("player_loc")):
+                        continue
+                    videos.append(video)
+                    if not title and video.get("title"):
+                        title = video["title"]
+                    if len(videos) >= 8:
+                        break
+            elif local in ("news", "image"):
                 for inner in sub.iter():
                     if _localname(inner.tag) == "title" and _one_line(inner.text or ""):
-                        title = _one_line(inner.text)
+                        title = title or _one_line(inner.text)
                         break
-            if title:
-                break
-        entries.append({"loc": loc, "lastmod": _child_text(child, "lastmod"), "title": title})
+        entries.append(
+            {
+                "loc": loc,
+                "lastmod": _child_text(child, "lastmod"),
+                "title": title,
+                "videos": videos,
+            }
+        )
         if len(entries) >= MAX_SITEMAP_URLS:
             break
     return entries
@@ -1778,7 +1866,10 @@ def parse_sitemap(text: str) -> dict:
         if lines and "<!ENTITY" not in text[:100000]:
             return {
                 "type": "urlset",
-                "urls": [{"loc": line, "lastmod": None, "title": None} for line in lines[:MAX_SITEMAP_URLS]],
+                "urls": [
+                    {"loc": line, "lastmod": None, "title": None, "videos": []}
+                    for line in lines[:MAX_SITEMAP_URLS]
+                ],
                 "sitemaps": [],
             }
         raise ValueError(f"not a sitemap: {exc}") from None
@@ -1966,14 +2057,34 @@ def robots_allows(path: str, rules: list[tuple[str, str]]) -> bool:
 # Search provider (optional, env-configured)
 # --------------------------------------------------------------------------
 
+_PROVIDER_NAMES = (
+    "searxng", "brave", "tavily", "google_cse", "bing", "mojeek",
+    "marginalia", "commoncrawl", "gdelt", "aggressive",
+)
+_DEFAULT_MARGINALIA_URL = "https://api.marginalia.nu/public/search"
+_DEFAULT_MOJEEK_URL = "https://www.mojeek.com/search"
+_DEFAULT_COMMONCRAWL_INDEX = "CC-MAIN-2025-30"
+_DEFAULT_GDELT_URL = "https://api.gdeltproject.org/api/v2/doc/doc"
+_DEFAULT_AGGRESSIVE_SEARCH_URL = "https://html.duckduckgo.com/html/"
+
+
+def _first_env(env: dict, *names: str) -> str:
+    for name in names:
+        value = str(env.get(name) or "").strip()
+        if value:
+            return value
+    return ""
+
+
 def detect_provider(env: Optional[dict] = None) -> Optional[dict]:
     """Read optional search-provider configuration from the environment.
 
-    Env vars:
-      SOURCE_ANYTHING_SEARXNG_URL        SearXNG base URL (JSON API enabled)
-      SOURCE_ANYTHING_BRAVE_API_KEY      Brave Search API key (or BRAVE_API_KEY)
-      SOURCE_ANYTHING_TAVILY_API_KEY     Tavily API key (or TAVILY_API_KEY)
-      SOURCE_ANYTHING_SEARCH_PROVIDER    auto (default), searxng, brave, tavily, or none
+    Default order (``auto``): SearXNG → Brave → Tavily → Google Programmable
+    Search → Bing → Mojeek → Marginalia → Common Crawl → GDELT. Each backend is
+    strictly optional and only enabled when its env vars are present (or it is
+    explicitly selected with ``SOURCE_ANYTHING_SEARCH_PROVIDER``). The
+    aggressive HTML fallback is never auto-selected; it requires the explicit
+    ``--aggressive`` CLI opt-in or ``SOURCE_ANYTHING_SEARCH_PROVIDER=aggressive``.
     """
     env = os.environ if env is None else env
     choice = str(env.get("SOURCE_ANYTHING_SEARCH_PROVIDER") or "").strip().lower()
@@ -1983,25 +2094,227 @@ def detect_provider(env: Optional[dict] = None) -> Optional[dict]:
     searx_url = str(env.get("SOURCE_ANYTHING_SEARXNG_URL") or "").strip()
     if searx_url:
         configs.append({"name": "searxng", "base_url": searx_url})
-    brave_key = str(env.get("SOURCE_ANYTHING_BRAVE_API_KEY") or env.get("BRAVE_API_KEY") or "").strip()
+    brave_key = _first_env(env, "SOURCE_ANYTHING_BRAVE_API_KEY", "BRAVE_API_KEY")
     if brave_key:
         configs.append({"name": "brave", "api_key": brave_key})
-    tavily_key = str(env.get("SOURCE_ANYTHING_TAVILY_API_KEY") or env.get("TAVILY_API_KEY") or "").strip()
+    tavily_key = _first_env(env, "SOURCE_ANYTHING_TAVILY_API_KEY", "TAVILY_API_KEY")
     if tavily_key:
         configs.append({"name": "tavily", "api_key": tavily_key})
+    google_key = _first_env(env, "SOURCE_ANYTHING_GOOGLE_CSE_KEY", "GOOGLE_CSE_KEY", "GOOGLE_API_KEY")
+    google_cx = _first_env(env, "SOURCE_ANYTHING_GOOGLE_CSE_CX", "GOOGLE_CSE_CX")
+    if google_key or google_cx:
+        cfg: dict = {"name": "google_cse", "api_key": google_key, "cx": google_cx}
+        if not (google_key and google_cx):
+            cfg["error"] = (
+                "google_cse requires both SOURCE_ANYTHING_GOOGLE_CSE_KEY and "
+                "SOURCE_ANYTHING_GOOGLE_CSE_CX"
+            )
+        configs.append(cfg)
+    bing_key = _first_env(
+        env, "SOURCE_ANYTHING_BING_API_KEY", "BING_SEARCH_V7_SUBSCRIPTION_KEY", "BING_API_KEY"
+    )
+    if bing_key:
+        configs.append({"name": "bing", "api_key": bing_key, "base_url": str(env.get("SOURCE_ANYTHING_BING_URL") or "").strip() or None})
+    mojeek_key = _first_env(env, "SOURCE_ANYTHING_MOJEEK_API_KEY", "MOJEEK_API_KEY")
+    if mojeek_key:
+        configs.append({
+            "name": "mojeek",
+            "api_key": mojeek_key,
+            "base_url": str(env.get("SOURCE_ANYTHING_MOJEEK_URL") or "").strip() or _DEFAULT_MOJEEK_URL,
+        })
+    marginalia_url = str(env.get("SOURCE_ANYTHING_MARGINALIA_URL") or "").strip()
+    marginalia_key = _first_env(env, "SOURCE_ANYTHING_MARGINALIA_API_KEY", "MARGINALIA_API_KEY")
+    if marginalia_url or marginalia_key:
+        configs.append({
+            "name": "marginalia",
+            "base_url": marginalia_url or _DEFAULT_MARGINALIA_URL,
+            "api_key": marginalia_key or "public",
+        })
+    cc_index = _first_env(env, "SOURCE_ANYTHING_COMMONCRAWL_INDEX", "COMMONCRAWL_INDEX")
+    if cc_index:
+        configs.append({"name": "commoncrawl", "index": cc_index})
+    gdelt_enabled = str(env.get("SOURCE_ANYTHING_GDELT") or "").strip().lower() in ("1", "true", "yes", "on")
+    if gdelt_enabled:
+        configs.append({"name": "gdelt"})
     if choice and choice != "auto":
         for config in configs:
             if config["name"] == choice:
                 return config
-        if choice in ("searxng", "brave", "tavily"):
-            env_name = {
-                "searxng": "SOURCE_ANYTHING_SEARXNG_URL",
-                "brave": "SOURCE_ANYTHING_BRAVE_API_KEY",
-                "tavily": "SOURCE_ANYTHING_TAVILY_API_KEY",
-            }[choice]
-            return {"name": choice, "error": f"provider '{choice}' selected but {env_name} is not set"}
-        return {"name": choice, "error": f"unsupported search provider '{choice}' (use searxng, brave, tavily or none)"}
+        if choice == "gdelt":
+            return {"name": "gdelt"}
+        if choice == "commoncrawl":
+            return {"name": "commoncrawl", "index": cc_index or _DEFAULT_COMMONCRAWL_INDEX}
+        if choice == "marginalia":
+            return {
+                "name": "marginalia",
+                "base_url": marginalia_url or _DEFAULT_MARGINALIA_URL,
+                "api_key": marginalia_key or "public",
+            }
+        if choice == "aggressive":
+            return {
+                "name": "aggressive_html",
+                "base_url": str(env.get("SOURCE_ANYTHING_AGGRESSIVE_SEARCH_URL") or "").strip()
+                or _DEFAULT_AGGRESSIVE_SEARCH_URL,
+            }
+        env_names = {
+            "searxng": "SOURCE_ANYTHING_SEARXNG_URL",
+            "brave": "SOURCE_ANYTHING_BRAVE_API_KEY",
+            "tavily": "SOURCE_ANYTHING_TAVILY_API_KEY",
+            "google_cse": "SOURCE_ANYTHING_GOOGLE_CSE_KEY and SOURCE_ANYTHING_GOOGLE_CSE_CX",
+            "bing": "SOURCE_ANYTHING_BING_API_KEY",
+            "mojeek": "SOURCE_ANYTHING_MOJEEK_API_KEY",
+        }
+        if choice in env_names:
+            return {"name": choice, "error": f"provider '{choice}' selected but {env_names[choice]} is not set"}
+        return {
+            "name": choice,
+            "error": f"unsupported search provider '{choice}' (use {', '.join(_PROVIDER_NAMES)}, or none)",
+        }
     return configs[0] if configs else None
+
+
+def _parse_result_rows(rows: Any, *, title_keys: tuple[str, ...], url_keys: tuple[str, ...], snippet_keys: tuple[str, ...], engine: str) -> list[dict]:
+    results: list[dict] = []
+    if not isinstance(rows, list):
+        return results
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        url = ""
+        for key in url_keys:
+            value = row.get(key)
+            if isinstance(value, str) and value.strip().startswith(("http://", "https://")):
+                url = value.strip()
+                break
+        if not url:
+            continue
+        title = ""
+        for key in title_keys:
+            value = row.get(key)
+            if isinstance(value, str) and value.strip():
+                title = _one_line(value, 200)
+                break
+        snippet = ""
+        for key in snippet_keys:
+            value = row.get(key)
+            if isinstance(value, str) and value.strip():
+                snippet = _one_line(value, 240)
+                break
+        results.append({"title": title, "url": url, "snippet": snippet, "engine": engine})
+    return results
+
+
+class _SearchHtmlParser(HTMLParser):
+    """Collect result anchors from an opt-in search-result HTML page."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.items: list[dict] = []
+        self._current: Optional[dict] = None
+        self._snippet: Optional[list[str]] = None
+        self._snippet_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        tag = tag.lower()
+        a = {str(key).lower(): (value or "") for key, value in attrs}
+        classes = (a.get("class") or "").lower()
+        if tag == "a":
+            href = (a.get("href") or "").strip()
+            if href and ("result__a" in classes or "result-link" in classes or "result-title" in classes):
+                self._current = {"href": href, "text": []}
+        if self._current is not None and tag in ("div", "span", "p") and "result__snippet" in classes:
+            self._snippet = []
+            self._snippet_depth = 1
+        elif self._snippet is not None and self._snippet_depth > 0 and tag in ("div", "span", "p"):
+            self._snippet_depth += 1
+
+    def handle_data(self, data: str) -> None:
+        if self._current is not None:
+            self._current["text"].append(data)
+        if self._snippet is not None:
+            self._snippet.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag == "a" and self._current is not None:
+            href = self._current["href"]
+            title = _one_line("".join(self._current.get("text") or []), 200)
+            self.items.append({"href": href, "title": title, "snippet": ""})
+            self._current = None
+        if self._snippet is not None and tag in ("div", "span", "p"):
+            self._snippet_depth -= 1
+            if self._snippet_depth <= 0:
+                snippet = _one_line("".join(self._snippet), 240)
+                if self.items:
+                    self.items[-1]["snippet"] = snippet
+                self._snippet = None
+                self._snippet_depth = 0
+
+
+def _decode_search_result_url(href: str) -> Optional[str]:
+    raw = html.unescape(str(href or "").strip())
+    if not raw:
+        return None
+    if raw.startswith("//"):
+        raw = "https:" + raw
+    try:
+        parts = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return None
+    host = (parts.hostname or "").lower()
+    if host.endswith("duckduckgo.com") and parts.path.rstrip("/") == "/l":
+        qs = urllib.parse.parse_qs(parts.query or "")
+        target = (qs.get("uddg") or [None])[0]
+        if target:
+            raw = urllib.parse.unquote(target)
+            try:
+                parts = urllib.parse.urlsplit(raw)
+            except ValueError:
+                return None
+            host = (parts.hostname or "").lower()
+    if parts.scheme not in ("http", "https") or host in (
+        "duckduckgo.com", "html.duckduckgo.com", "www.duckduckgo.com",
+        "bing.com", "www.bing.com", "google.com", "www.google.com",
+        "mojeek.com", "www.mojeek.com",
+    ):
+        return None
+    return raw
+
+
+def _aggressive_search_rows(text: str, limit: int) -> list[dict]:
+    parser = _SearchHtmlParser()
+    try:
+        parser.feed(text or "")
+        parser.close()
+    except Exception:  # noqa: BLE001
+        pass
+    rows: list[dict] = []
+    seen: set[str] = set()
+    for item in parser.items:
+        url = _decode_search_result_url(item.get("href") or "")
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        rows.append({"title": item.get("title") or "", "url": url, "snippet": item.get("snippet") or ""})
+        if len(rows) >= limit:
+            return rows
+    if rows:
+        return rows
+    # Fallback for simple opt-in HTML endpoints: collect external anchors in order.
+    for match in re.finditer(r"""<a\b([^>]+)>(.*?)</a>""", text or "", re.I | re.S):
+        attrs = dict(
+            (m.group(1).lower(), m.group(2) or m.group(3) or m.group(4) or "")
+            for m in re.finditer(r"""([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))""", match.group(1))
+        )
+        url = _decode_search_result_url(attrs.get("href") or "")
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        title = _one_line(re.sub(r"<[^>]+>", " ", match.group(2)), 200)
+        rows.append({"title": title, "url": url, "snippet": ""})
+        if len(rows) >= limit:
+            break
+    return rows
 
 
 def _provider_search(config: dict, query: str, limit: int, timeout: float) -> list[dict]:
@@ -2087,6 +2400,221 @@ def _provider_search(config: dict, query: str, limit: int, timeout: float) -> li
                 "engine": "tavily",
             })
         return results
+    if name == "google_cse":
+        key = str(config.get("api_key") or "").strip()
+        cx = str(config.get("cx") or "").strip()
+        if not (key and cx):
+            raise FetchError("Google Programmable Search requires both an API key and a search engine ID (cx)")
+        url = "https://www.googleapis.com/customsearch/v1?" + urllib.parse.urlencode({
+            "key": key, "cx": cx, "q": query, "num": count,
+        })
+        try:
+            response = _http_request(
+                url, headers={"Accept": "application/json"}, timeout=timeout, max_bytes=PROVIDER_MAX_BYTES
+            )
+        except Exception as exc:
+            raise FetchError(str(exc).replace(key, "[redacted]")[:300]) from exc
+        try:
+            data = json.loads(response["text"])
+        except ValueError as exc:
+            raise FetchError(f"Google Programmable Search returned invalid JSON: {str(exc)[:120]}") from exc
+        results = _parse_result_rows(
+            data.get("items") if isinstance(data, dict) else None,
+            title_keys=("title",), url_keys=("link",), snippet_keys=("snippet",), engine="google_cse",
+        )
+        return results[:count]
+    if name == "bing":
+        key = str(config.get("api_key") or "").strip()
+        if not key:
+            raise FetchError("Bing Search API key is empty")
+        base = str(config.get("base_url") or "").strip() or "https://api.bing.microsoft.com/v7.0/search"
+        url = base + "?" + urllib.parse.urlencode({"q": query, "count": count, "mkt": "en-US"})
+        response = _http_request(
+            url,
+            headers={"Accept": "application/json", "Ocp-Apim-Subscription-Key": key},
+            timeout=timeout,
+            max_bytes=PROVIDER_MAX_BYTES,
+        )
+        try:
+            data = json.loads(response["text"])
+        except ValueError as exc:
+            raise FetchError(f"Bing Search returned invalid JSON: {str(exc)[:120]}") from exc
+        rows = ((data.get("webPages") or {}).get("value")) if isinstance(data, dict) else None
+        results = _parse_result_rows(
+            rows, title_keys=("name", "title"), url_keys=("url",), snippet_keys=("snippet", "description"), engine="bing",
+        )
+        return results[:count]
+    if name == "mojeek":
+        key = str(config.get("api_key") or "").strip()
+        base = str(config.get("base_url") or "").strip() or _DEFAULT_MOJEEK_URL
+        if not _is_http_url(base):
+            raise FetchError(f"invalid Mojeek base URL: {base!r}")
+        params = {"q": query, "fmt": "json"}
+        if key:
+            params["api_key"] = key
+        url = base + ("&" if "?" in base else "?") + urllib.parse.urlencode(params)
+        try:
+            response = _http_request(
+                url, headers={"Accept": "application/json"}, timeout=timeout, max_bytes=PROVIDER_MAX_BYTES
+            )
+        except Exception as exc:
+            message = str(exc)
+            if key:
+                message = message.replace(key, "[redacted]")
+            raise FetchError(message[:300]) from exc
+        try:
+            data = json.loads(response["text"])
+        except ValueError as exc:
+            raise FetchError(f"Mojeek returned invalid JSON: {str(exc)[:120]}") from exc
+        rows = data.get("results") if isinstance(data, dict) else data
+        if not rows and isinstance(data, dict):
+            rows = data.get("data")
+        results = _parse_result_rows(
+            rows, title_keys=("title",), url_keys=("url", "link"), snippet_keys=("desc", "description", "snippet"), engine="mojeek",
+        )
+        return results[:count]
+    if name == "marginalia":
+        base = str(config.get("base_url") or "").strip() or _DEFAULT_MARGINALIA_URL
+        key = str(config.get("api_key") or "public").strip() or "public"
+        if not _is_http_url(base):
+            raise FetchError(f"invalid Marginalia base URL: {base!r}")
+        url = base.rstrip("/") + "/" + urllib.parse.quote(query, safe="")
+        params = {"count": count}
+        if key and key != "public":
+            params["key"] = key
+        url += "?" + urllib.parse.urlencode(params)
+        try:
+            response = _http_request(
+                url,
+                headers={"Accept": "application/json", "User-Agent": _user_agent()},
+                timeout=timeout,
+                max_bytes=PROVIDER_MAX_BYTES,
+            )
+        except Exception as exc:
+            message = str(exc)
+            if key and key != "public":
+                message = message.replace(key, "[redacted]")
+            raise FetchError(message[:300]) from exc
+        try:
+            data = json.loads(response["text"])
+        except ValueError as exc:
+            raise FetchError(f"Marginalia returned invalid JSON: {str(exc)[:120]}") from exc
+        rows = data.get("results") if isinstance(data, dict) else data
+        if not rows and isinstance(data, dict):
+            rows = data.get("data")
+        results = _parse_result_rows(
+            rows,
+            title_keys=("title", "title_highlight", "name"),
+            url_keys=("url", "url_highlight", "link"),
+            snippet_keys=("description", "snippet", "desc"),
+            engine="marginalia",
+        )
+        return results[:count]
+    if name == "commoncrawl":
+        index_name = str(config.get("index") or "").strip() or _DEFAULT_COMMONCRAWL_INDEX
+        index_url = f"https://index.commoncrawl.org/{urllib.parse.quote(index_name, safe='-_.')}-index"
+        url = index_url + "?" + urllib.parse.urlencode({
+            "url": f"*{query}*", "output": "json", "filter": "status:200", "pageSize": count,
+        })
+        response = _http_request(
+            url, headers={"Accept": "application/json"}, timeout=timeout, max_bytes=PROVIDER_MAX_BYTES
+        )
+        rows: list[dict] = []
+        text = str(response.get("text") or "").strip()
+        parsed_items: list[Any] = []
+        if text:
+            try:
+                loaded = json.loads(text)
+                if isinstance(loaded, dict):
+                    parsed_items = [loaded]
+                elif isinstance(loaded, list):
+                    parsed_items = loaded
+            except ValueError:
+                for line in text.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        item = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(item, dict):
+                        parsed_items.append(item)
+        for item in parsed_items:
+            if not isinstance(item, dict):
+                continue
+            target = str(item.get("url") or "").strip()
+            if not target.startswith(("http://", "https://")):
+                continue
+            status = str(item.get("status") or "")
+            if status and status != "200":
+                continue
+            path_name = urllib.parse.unquote(urllib.parse.urlsplit(target).path.rsplit("/", 1)[-1])
+            title = re.sub(r"[-_]+", " ", path_name).strip() or target
+            rows.append({
+                "title": _one_line(title, 200),
+                "url": target,
+                "snippet": _one_line(
+                    f"Common Crawl capture {item.get('timestamp') or '?'} {item.get('mime') or ''}".strip(), 240
+                ),
+                "engine": "commoncrawl",
+            })
+        return rows[:count]
+    if name == "gdelt":
+        url = _DEFAULT_GDELT_URL + "?" + urllib.parse.urlencode({
+            "query": query, "mode": "ArtList", "format": "json",
+            "maxrecords": count, "sort": "HybridRel",
+        })
+        response = _http_request(
+            url, headers={"Accept": "application/json"}, timeout=timeout, max_bytes=PROVIDER_MAX_BYTES
+        )
+        text = str(response.get("text") or "").strip()
+        try:
+            data = json.loads(text) if text else {}
+        except ValueError as exc:
+            raise FetchError(f"GDELT returned invalid JSON: {str(exc)[:120]}") from exc
+        rows = data.get("articles") if isinstance(data, dict) else None
+        results = []
+        for row in (rows or [])[:count]:
+            if not isinstance(row, dict):
+                continue
+            target = str(row.get("url") or "").strip()
+            if not target.startswith(("http://", "https://")):
+                continue
+            meta_bits = [
+                str(row.get(key) or "").strip()
+                for key in ("seendate", "domain", "language", "sourcecountry")
+                if str(row.get(key) or "").strip()
+            ]
+            results.append({
+                "title": _one_line(row.get("title"), 200),
+                "url": target,
+                "snippet": _one_line(" · ".join(meta_bits), 240),
+                "engine": "gdelt",
+            })
+        return results[:count]
+    if name in ("aggressive", "aggressive_html", "html_search"):
+        base = str(config.get("base_url") or "").strip() or _DEFAULT_AGGRESSIVE_SEARCH_URL
+        if not _is_http_url(base):
+            raise FetchError(f"invalid aggressive search URL: {base!r}")
+        url = base + ("&" if "?" in base else "?") + urllib.parse.urlencode({"q": query})
+        response = _http_request(
+            url,
+            headers={"Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5", "User-Agent": _user_agent()},
+            timeout=timeout,
+            max_bytes=PROVIDER_MAX_BYTES,
+        )
+        raw_text = str(response.get("text") or "")
+        results = _aggressive_search_rows(raw_text, count)
+        if not results and (
+            int(response.get("status") or 0) == 202 or "anomaly" in raw_text[:5000].lower()
+        ):
+            raise FetchError(
+                "HTML search fallback returned an anti-bot/empty page; skipped, not bypassed"
+            )
+        for row in results:
+            row.setdefault("engine", "aggressive_html")
+        return results[:count]
     raise FetchError(f"unsupported search provider '{name}'")
 
 
@@ -4006,6 +4534,7 @@ def research(
     fetcher: Optional[Fetcher] = None,
     entity_override: Optional[str] = None,
     probe_probable_official: bool = False,
+    allow_probable_official_downloads: bool = False,
 ) -> dict:
     """Resolve an entity and discover official sources and page/media candidates.
 
@@ -4147,7 +4676,10 @@ def research(
     _sync_entity_profiles(entity, sources)
 
     ranked = rank_candidates(all_candidates, limit)
-    _annotate_candidates(ranked, entity, subject)
+    _annotate_candidates(
+        ranked, entity, subject,
+        allow_probable_official_downloads=bool(allow_probable_official_downloads),
+    )
     download_candidates = [dict(c) for c in ranked if c.get("auto_download")]
     leads = [c["url"] for c in ranked if not c.get("auto_download")]
     skipped_sites: list[dict] = []
@@ -4206,6 +4738,7 @@ def research(
         "options": {
             "entity_override": entity_override,
             "probe_probable_official": bool(probe_probable_official),
+            "allow_probable_official_downloads": bool(allow_probable_official_downloads),
         },
         "provider": {
             "name": provider_result.get("name"),

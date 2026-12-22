@@ -318,22 +318,71 @@ def _is_partial_artifact_name(name: str) -> bool:
     )
 
 
+_CLEANED_PARTIALS: list[str] = []
+_CLEANUP_MAX_FILES = 5000
+_CLEANUP_MAX_DEPTH = 4
+
+
+def _record_cleaned_partials(target_dir: Any, paths: Any) -> None:
+    directory = Path(target_dir).expanduser()
+    try:
+        directory_resolved = directory.resolve()
+    except OSError:
+        directory_resolved = directory
+    for path in paths or []:
+        candidate = Path(path)
+        try:
+            name = candidate.resolve().relative_to(directory_resolved).as_posix()
+        except (ValueError, OSError):
+            name = candidate.name
+        if name and name not in _CLEANED_PARTIALS:
+            _CLEANED_PARTIALS.append(name)
+
+
+def _drain_cleaned_partials() -> list[str]:
+    names = list(_CLEANED_PARTIALS)
+    _CLEANED_PARTIALS.clear()
+    return names
+
+
 def _cleanup_stale_parts(target_dir: Any) -> list[str]:
-    """Remove leftover partial download artifacts from an output directory."""
+    """Remove leftover partial download artifacts recursively (bounded depth/files)."""
     directory = Path(target_dir).expanduser()
     removed: list[str] = []
     try:
-        entries = sorted(directory.iterdir(), key=lambda entry: entry.name)
+        directory_resolved = directory.resolve()
     except OSError:
         return removed
-    for entry in entries:
+    if not directory.is_dir():
+        return removed
+    seen = 0
+    for raw_root, dirnames, filenames in os.walk(directory, topdown=True, followlinks=False):
+        root = Path(raw_root)
         try:
-            if entry.is_file() and _is_partial_artifact_name(entry.name):
-                entry.unlink()
-                removed.append(entry.name)
-        except OSError:
-            pass
-    return removed
+            rel_root = root.resolve().relative_to(directory_resolved)
+        except (ValueError, OSError):
+            dirnames[:] = []
+            continue
+        depth = len(rel_root.parts)
+        if depth >= _CLEANUP_MAX_DEPTH:
+            dirnames[:] = []
+        else:
+            dirnames[:] = sorted(name for name in dirnames if not (root / name).is_symlink())
+        for filename in sorted(filenames):
+            seen += 1
+            if seen > _CLEANUP_MAX_FILES:
+                return sorted(removed)
+            if not _is_partial_artifact_name(filename):
+                continue
+            path = root / filename
+            if path.is_symlink():
+                continue
+            try:
+                path.unlink()
+                removed.append(path.relative_to(directory).as_posix())
+            except OSError:
+                pass
+    return sorted(removed)
 
 
 def _resolve_find_out_dir(subject: str, out_dir: Any) -> Path:
@@ -2347,9 +2396,15 @@ def _list_parts(target_dir: Path, name_base: str) -> list[Path]:
     return parts
 
 
-def _cleanup_parts(target_dir: Path, name_base: str) -> None:
+def _cleanup_parts(target_dir: Path, name_base: str) -> list[Path]:
+    removed: list[Path] = []
     for part in _list_parts(target_dir, name_base):
-        _unlink_quiet(part)
+        try:
+            part.unlink()
+            removed.append(part)
+        except OSError:
+            pass
+    return removed
 
 
 def _direct_extension(content_type: str, final_url: str) -> str:
@@ -3074,7 +3129,8 @@ def download_direct(
         _cleanup_parts(target_dir, name_base)
         raise DirectDownloadError(f"direct download interrupted: {exc}", fallback=False) from exc
     except BaseException:
-        _cleanup_parts(target_dir, name_base)
+        removed_parts = _cleanup_parts(target_dir, name_base)
+        _record_cleaned_partials(target_dir, removed_parts)
         raise
 
     target = Path(final["target"])
@@ -3193,20 +3249,23 @@ def _find_info_json(file_path: Path) -> Optional[Path]:
     return None
 
 
-def _remove_new_files(directory: Path, before_names: set[str], keep: Optional[set[str]] = None) -> None:
+def _remove_new_files(directory: Path, before_names: set[str], keep: Optional[set[str]] = None) -> list[Path]:
     """Delete files created in this call; used for partial/failed yt-dlp output."""
     keep = keep or set()
+    removed: list[Path] = []
     try:
         current = list(directory.iterdir())
     except OSError:
-        return
+        return removed
     for path in current:
         if not path.is_file() or path.name in before_names or path.name in keep:
             continue
         try:
             path.unlink()
+            removed.append(path)
         except OSError:
             pass
+    return removed
 
 
 def _path_from_ytdlp_stdout(stdout: str, out_dir: Path) -> Optional[Path]:
@@ -3399,7 +3458,8 @@ def download_via_ytdlp(
             _remove_new_files(target_dir, before_files)
             raise RuntimeError(f"yt-dlp timed out after {timeout}s")
         except KeyboardInterrupt:
-            _remove_new_files(target_dir, before_files)
+            removed_files = _remove_new_files(target_dir, before_files)
+            _record_cleaned_partials(target_dir, removed_files)
             raise
         if proc.returncode == 0:
             break
@@ -5101,6 +5161,7 @@ def run_find(
     project_name: Optional[str] = None,
     download_commentary: bool = False,
     allow_conditional: bool = False,
+    allow_probable_official_downloads: bool = False,
     entity_override: Optional[str] = None,
     probe_probable_official: bool = False,
     archive: bool = False,
@@ -5109,6 +5170,7 @@ def run_find(
     contact_sheet: bool = True,
 ) -> dict:
     scout.load_project_env()
+    _drain_cleaned_partials()
     subject, auto_shots = split_best_shots_subject(subject_arg)
     if auto_shots and not pack and not angles_arg and not shots:
         shots = True
@@ -5208,6 +5270,8 @@ def run_find(
                 research_kwargs["entity_override"] = entity_override
             if probe_probable_official:
                 research_kwargs["probe_probable_official"] = True
+            if allow_probable_official_downloads:
+                research_kwargs["allow_probable_official_downloads"] = True
             research_future = pool.submit(research.research, subject, **research_kwargs)
         youtube_futures = {}
         if do_youtube and ytdlp:
@@ -7277,6 +7341,7 @@ def cmd_find(args: argparse.Namespace) -> int:
             project_name=getattr(args, "project_name", None),
             download_commentary=bool(getattr(args, "download_commentary", False)),
             allow_conditional=bool(getattr(args, "allow_conditional", False)),
+            allow_probable_official_downloads=bool(getattr(args, "allow_probable_official_downloads", False)),
             entity_override=getattr(args, "entity_override", None),
             probe_probable_official=bool(getattr(args, "probe_probable_official", False)),
             archive=bool(getattr(args, "archive", False)),
@@ -7295,8 +7360,10 @@ def cmd_find(args: argparse.Namespace) -> int:
         state = _read_state_file(state_path)
         dry_run_requested = bool(getattr(args, "dry_run", False))
         cleaned: list[str] = []
-        if not dry_run_requested and target_dir.exists():
-            cleaned = _cleanup_stale_parts(target_dir)
+        if not dry_run_requested:
+            drained_parts = _drain_cleaned_partials()
+            stale_parts = _cleanup_stale_parts(target_dir) if target_dir.exists() else []
+            cleaned = sorted(set(drained_parts) | set(stale_parts))
         previous_active = state.get("active_download")
         if isinstance(previous_active, dict) and previous_active.get("url"):
             state["interrupted_download"] = previous_active
@@ -7357,6 +7424,8 @@ def cmd_research(args: argparse.Namespace) -> int:
             research_kwargs["entity_override"] = entity_override
         if bool(getattr(args, "probe_probable_official", False)):
             research_kwargs["probe_probable_official"] = True
+        if bool(getattr(args, "allow_probable_official_downloads", False)):
+            research_kwargs["allow_probable_official_downloads"] = True
         payload = research.research(subject, **research_kwargs)
     except ValueError as exc:
         eprint(f"[sa] {_summarize_exception(exc, 400)}")
@@ -7392,6 +7461,7 @@ def cmd_download(args: argparse.Namespace) -> int:
     manifest_failed = False
     manifest_error_recorded = False
     download_state_path = target_dir / "download-state.json"
+    _drain_cleaned_partials()
 
     def write_download_state(state_name: str = "running", **extra: Any) -> None:
         if state_name == "completed" and not all_records and not download_state_path.exists():
@@ -7474,7 +7544,8 @@ def cmd_download(args: argparse.Namespace) -> int:
         signum = getattr(exc, "signum", None)
         if not isinstance(signum, int):
             signum = int(getattr(signal, "SIGINT", 2))
-        cleaned = _cleanup_stale_parts(target_dir)
+        drained_parts = _drain_cleaned_partials()
+        cleaned = sorted(set(drained_parts) | set(_cleanup_stale_parts(target_dir)))
         state = _read_state_file(download_state_path)
         state.update(
             {
@@ -7545,7 +7616,7 @@ def cmd_discover(args: argparse.Namespace) -> int:
         input_errors.extend(file_errors)
     if not query and not seed_entries:
         eprint(
-            "[sa] discover needs a query with a configured search provider (SearXNG/Brave/Tavily), "
+            "[sa] discover needs a query with a configured search provider (SearXNG/Brave/Tavily/Google CSE/Bing/Mojeek/Marginalia/Common Crawl/GDELT), "
             "or seed URLs via --url/--url-file from your agent's own web search."
         )
         for error in input_errors:
@@ -7576,12 +7647,15 @@ def cmd_discover(args: argparse.Namespace) -> int:
         eprint("[sa] --delay must be zero or positive")
         return 2
     use_provider = not bool(getattr(args, "no_provider", False))
+    aggressive = bool(getattr(args, "aggressive", False))
     config = discover.provider_config() if use_provider else None
-    if use_provider and query and not seed_entries and not config:
+    if use_provider and query and not seed_entries and not config and not aggressive:
         eprint(
             "[sa] No search provider configured and no seed URLs supplied. Use your agent's own web search "
             "and pass result URLs with --url or --url-file, or configure SearXNG (SOURCE_ANYTHING_SEARXNG_URL), "
-            "Brave (SOURCE_ANYTHING_BRAVE_API_KEY) or Tavily (SOURCE_ANYTHING_TAVILY_API_KEY) in the environment or project .env."
+            "Brave (SOURCE_ANYTHING_BRAVE_API_KEY), Tavily (SOURCE_ANYTHING_TAVILY_API_KEY), Google CSE, Bing, "
+            "Mojeek, Marginalia, Common Crawl or GDELT in the environment or project .env; or pass --aggressive "
+            "for the opt-in HTML search fallback."
         )
         return 2
     if not use_provider and not seed_entries:
@@ -7602,6 +7676,13 @@ def cmd_discover(args: argparse.Namespace) -> int:
         delay=delay,
         render=bool(getattr(args, "render", False)),
         render_backend=getattr(args, "render_backend", None),
+        kind=str(getattr(args, "kind", "all") or "all"),
+        sites=list(getattr(args, "site", None) or []),
+        filetypes=list(getattr(args, "filetype", None) or []),
+        after=getattr(args, "after", None),
+        before=getattr(args, "before", None),
+        lang=getattr(args, "lang", None),
+        aggressive=aggressive,
     )
     if input_errors:
         payload.setdefault("errors", []).extend(input_errors)
@@ -7638,19 +7719,16 @@ def _download_preview_clip_segments(
             f"(video duration {float(duration):g}s)"
         ]
     span = span_end - span_start
-    desired_windows = 3 if samples >= 5 else (2 if samples >= 3 else 1)
-    windows = min(desired_windows, max(1, int(span // 0.5) or 1))
-    clip_len = min(2.5, max(0.25, span / float(windows)))
+    # One frame per spread-out segment: up to 6 short windows from 10% to 90%
+    # instead of two frames from the same 2.5 s shot (which look near-identical).
+    windows = min(max(1, min(samples, 6)), max(1, int(span // 0.35) or 1))
+    clip_len = min(1.6, max(0.45, span / max(windows * 1.6, 1.0)))
     if clip_len <= 0:
         return [], ["preview window length resolved to zero"]
-    centers_by_windows = {
-        1: (0.50,),
-        2: (0.10, 0.90),
-        3: (0.10, 0.50, 0.90),
-    }
-    fractions = centers_by_windows.get(windows) or tuple(
-        (index + 0.5) / float(windows) for index in range(windows)
-    )
+    if windows <= 1:
+        fractions = [0.50]
+    else:
+        fractions = [0.10 + (0.80 * index / float(windows - 1)) for index in range(windows)]
     work_dir.mkdir(parents=True, exist_ok=True)
     specs: list[dict] = []
     for index, fraction in enumerate(fractions[:windows]):
@@ -7686,26 +7764,49 @@ def _download_preview_clip_segments(
             str(work_dir / f"window-{index}.%(ext)s"),
             url,
         ]
-        try:
-            proc = subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-            )
-        except subprocess.TimeoutExpired:
-            errors.append(f"segment {index + 1} timed out after {timeout}s")
-            continue
-        except OSError as exc:
-            errors.append(f"segment {index + 1} could not run yt-dlp: {_summarize_exception(exc, 180)}")
-            continue
-        if proc.returncode != 0:
-            errors.append(
+        segment_timeout = max(15, min(45, int(timeout)))
+        proc = None
+        failure: Optional[str] = None
+
+        def _clear_window_files() -> None:
+            # A failed ffmpeg cut can leave a partial/empty window file; never use it.
+            for stale in work_dir.glob(f"window-{index}.*"):
+                try:
+                    if stale.is_file():
+                        stale.unlink()
+                except OSError:
+                    pass
+
+        for attempt in range(2):
+            _clear_window_files()
+            try:
+                proc = subprocess.run(
+                    command,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=segment_timeout,
+                )
+            except subprocess.TimeoutExpired:
+                failure = f"segment {index + 1} timed out after {segment_timeout}s"
+                proc = None
+                break
+            except OSError as exc:
+                failure = f"segment {index + 1} could not run yt-dlp: {_summarize_exception(exc, 180)}"
+                proc = None
+                break
+            if proc.returncode == 0:
+                break
+            failure = (
                 f"segment {index + 1} failed: "
                 + _summarize_ytdlp_error(proc.stderr or "", proc.stdout or "", proc.returncode)
             )
+            if attempt == 0:
+                eprint(f"[sa] preview segment {index + 1} failed transiently; retrying once ...")
+        if proc is None or proc.returncode != 0:
+            _clear_window_files()
+            errors.append(failure or f"segment {index + 1} failed")
             continue
         candidates = [
             path
@@ -7732,6 +7833,7 @@ def _download_preview_clip_segments(
                 "start": 0.0,
                 "end": float(clip_duration),
                 "offset": round(clip_start, 3),
+                "sample_count": 1,  # one frame per segment, even if other segments fail
                 "label": f"preview {clip_start:.1f}-{clip_end:.1f}s",
             }
         )
@@ -8392,6 +8494,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--probe-probable-official", action="store_true",
         help="with --research: strictly probe subject-relevant seed URLs on probable-official fallback domains (still official=false)",
     )
+    p_find.add_argument(
+        "--allow-probable-official-downloads", action="store_true",
+        help="with --research --probe-probable-official: allow subject-relevant media on probed probable-official institutional (.gov/.edu/.mil/.int) hosts as download candidates (official stays false; provenance recorded)",
+    )
     p_find.add_argument("--json", action="store_true", help="emit machine-readable JSON (downloads go to stderr)")
     p_find.set_defaults(func=cmd_find)
 
@@ -8414,6 +8520,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_research.add_argument(
         "--probe-probable-official", action="store_true",
         help="strictly probe subject-relevant seed URLs on probable-official fallback domains (still official=false)",
+    )
+    p_research.add_argument(
+        "--allow-probable-official-downloads", action="store_true",
+        help="with --probe-probable-official: allow subject-relevant media on probed probable-official institutional (.gov/.edu/.mil/.int) hosts as download candidates (official stays false; provenance recorded)",
     )
     p_research.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     p_research.set_defaults(func=cmd_research)
@@ -8464,10 +8574,12 @@ def build_parser() -> argparse.ArgumentParser:
         "discover",
         help="search and crawl the open web from provider results or your agent's search URLs",
         description=(
-            "Open-web discovery: expand a query into search-provider queries (optional SearXNG/Brave/Tavily), "
-            "or accept result URLs from your agent's own web search (--url/--url-file). Fetches a bounded set of "
-            "HTML pages, feeds and sitemaps with robots.txt respected, extracts embedded/direct media, player "
-            "iframes, RSS enclosures and linked media, and returns ranked candidates for download/preview."
+            "Open-web discovery: expand a query into search-provider queries (optional SearXNG/Brave/Tavily/Google CSE/"
+            "Bing/Mojeek/Marginalia/Common Crawl/GDELT, with optional site:/filetype:/date/lang: recipes), or accept "
+            "result URLs from your agent's own web search (--url/--url-file). Fetches a bounded set of HTML pages, "
+            "feeds and sitemaps (separate budgets; robots.txt respected), applies page/link/image topic gating, "
+            "extracts embedded/direct media (JSON-LD VideoObject, video/source, HLS/DASH, players, oEmbed, feeds, "
+            "video sitemaps, relevant images), validates direct candidates and returns video-first ranked candidates."
         ),
     )
     p_discover.add_argument("query", nargs="*", metavar="QUERY", help="subject or query to search and rank against")
@@ -8475,12 +8587,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_discover.add_argument("--url-file", action="append", default=[], metavar="PATH", help="file containing URLs or pasted/JSON search results (repeatable; '-' reads stdin)")
     p_discover.add_argument("--limit", type=int, default=discover.DEFAULT_SEARCH_LIMIT, metavar="N", help=f"max web-search results to collect, 1-{discover.MAX_SEARCH_LIMIT} (default: {discover.DEFAULT_SEARCH_LIMIT})")
     p_discover.add_argument("--queries", type=int, default=discover.DEFAULT_QUERIES, metavar="N", help=f"number of expanded provider queries, 1-{discover.MAX_QUERIES} (default: {discover.DEFAULT_QUERIES})")
-    p_discover.add_argument("--max-pages", type=int, default=discover.DEFAULT_MAX_PAGES, metavar="N", help=f"max HTML/feed/sitemap URLs to fetch, 1-{discover.MAX_PAGES_LIMIT} (default: {discover.DEFAULT_MAX_PAGES})")
+    p_discover.add_argument("--max-pages", type=int, default=discover.DEFAULT_MAX_PAGES, metavar="N", help=f"max HTML pages to fetch, 1-{discover.MAX_PAGES_LIMIT} (default: {discover.DEFAULT_MAX_PAGES}); feeds (max 8) and sitemaps (max 5) use separate endpoint budgets")
+    p_discover.add_argument("--kind", "--media", dest="kind", choices=("all", "video", "image", "audio"), default="all", help="only return candidates of this media kind; video includes direct video, HLS/DASH streams and player iframes (default: all)")
     p_discover.add_argument("--depth", type=int, default=discover.DEFAULT_DEPTH, metavar="N", help=f"follow relevant links from seeds up to N hops, 0-{discover.MAX_DEPTH} (default: {discover.DEFAULT_DEPTH})")
     p_discover.add_argument("--same-site", action="store_true", help="follow only same-site pages; by default strongly relevant cross-site pages may also be fetched")
     p_discover.add_argument("--render", action="store_true", help="render JS-only/blob pages with an optional user-installed Playwright or Obscura backend (never auto-installed)")
     p_discover.add_argument("--render-backend", choices=browser_fetch.BACKENDS, default=None, metavar="NAME", help="optional backend for --render: auto, playwright or obscura")
     p_discover.add_argument("--no-provider", action="store_true", help="skip the configured search provider; crawl only --url/--url-file seeds")
+    p_discover.add_argument("--site", action="append", default=[], metavar="DOMAIN", help="provider query recipe: append site:DOMAIN (repeatable; rotates across query variants)")
+    p_discover.add_argument("--filetype", action="append", default=[], metavar="EXT", help="provider query recipe: append filetype:EXT (repeatable/comma-separated, e.g. mp4,webm,mov)")
+    p_discover.add_argument("--after", metavar="DATE", default=None, help="provider query recipe: append after:DATE (e.g. 2020-01-01; provider-dependent)")
+    p_discover.add_argument("--before", metavar="DATE", default=None, help="provider query recipe: append before:DATE (e.g. 2026-12-31; provider-dependent)")
+    p_discover.add_argument("--lang", metavar="CODE", default=None, help="provider query recipe: append lang:CODE (e.g. fr; provider-dependent)")
+    p_discover.add_argument("--aggressive", action="store_true", help="opt-in HTML search fallback when no provider is configured (best-effort public search-result HTML; may conflict with a search engine's terms; never bypasses challenges/logins; default off)")
     p_discover.add_argument("--timeout", type=float, default=discover.DEFAULT_TIMEOUT, metavar="SECONDS", help=f"per-request timeout in seconds (default: {discover.DEFAULT_TIMEOUT:g})")
     p_discover.add_argument("--delay", type=float, default=discover.DEFAULT_DELAY, metavar="SECONDS", help=f"minimum delay between requests to the same host; 0 disables (default: {discover.DEFAULT_DELAY:g})")
     p_discover.add_argument("--json", action="store_true", help="emit machine-readable JSON")
@@ -8491,8 +8610,9 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Extract real decoded frames into timestamped JPEGs and a contact sheet, plus mechanical pixel checks "
             "(black/static/low-detail/letterbox). Works on local files, direct media URLs, and yt-dlp-supported video "
-            "URLs (Downloads a few low-resolution preview segments when ffmpeg+yt-dlp are available; falls back to "
-            "the uploader thumbnail with a clear warning). The agent/person must still open and inspect the sheet."
+            "URLs (downloads up to six short low-resolution preview segments spread across the range, one frame each, "
+            "when ffmpeg+yt-dlp are available; falls back to the uploader thumbnail in a separate folder with a clear "
+            "warning). The agent/person must still open and inspect the sheet."
         ),
     )
     p_preview.add_argument("targets", nargs="+", metavar="TARGET", help="local video/image file, direct media URL, or yt-dlp-supported video URL")

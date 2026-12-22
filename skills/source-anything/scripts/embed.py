@@ -1200,6 +1200,7 @@ class _PageParser(HTMLParser):
         self.inline_scripts: list[str] = []
         self._script: Optional[dict] = None
         self.license_links: list[str] = []
+        self.oembed_links: list[tuple[int, str]] = []
         self.brightcove: list[tuple[str, str, str, str]] = []
 
     # -- attribute helpers ------------------------------------------------
@@ -1434,10 +1435,18 @@ class _PageParser(HTMLParser):
             if content and key in _META_VIDEO:
                 label, priority = _META_VIDEO[key]
                 self._add_seed(content, label, priority)
+            elif content and key == "twitter:player" and _looks_url_like(content):
+                self._add_seed(content, "twitter:player", 42, kind_hint="iframe")
         elif tag == "link":
             rel = a.get("rel", "").lower().split()
-            if "license" in rel and a.get("href"):
-                self.license_links.append(a["href"].strip())
+            href_value = (a.get("href") or "").strip()
+            if "license" in rel and href_value:
+                self.license_links.append(href_value)
+            link_type = (a.get("type") or "").strip().lower()
+            if href_value and ("alternate" in rel or "oembed" in rel) and (
+                "oembed" in link_type or "oembed" in href_value.lower()
+            ):
+                self.oembed_links.append((0 if "json" in link_type or "json" in href_value.lower() else 1, href_value))
         elif tag in ("video", "video-js", "brightcove-player"):
             self._handle_video_attrs(tag, a)
         elif tag == "audio":
@@ -1865,6 +1874,11 @@ def extract_embedded(html_text: str, base_url: str) -> dict:
     title = re.sub(r"\s+", " ", title_source).strip()
     if len(title) > 180:
         title = title[:179].rstrip() + "…"
+    oembed_urls: list[str] = []
+    for _priority, href in sorted(parser.oembed_links, key=lambda item: item[0]):
+        resolved_oembed = _resolve_url(href, base)
+        if resolved_oembed and resolved_oembed not in oembed_urls:
+            oembed_urls.append(resolved_oembed)
     has_external_player = any(
         item["kind"] == "iframe" and is_known_player(item["url"]) for item in candidates
     )
@@ -1879,6 +1893,7 @@ def extract_embedded(html_text: str, base_url: str) -> dict:
         "needs_render": needs_render,
         "render_reasons": render_reasons,
         "candidates": candidates,
+        "oembed_urls": oembed_urls[:3],
     }
 
 

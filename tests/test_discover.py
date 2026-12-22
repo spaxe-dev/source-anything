@@ -128,6 +128,68 @@ class QueryAndInputTests(unittest.TestCase):
         self.assertEqual(discover.load_urls_from_text("not a url at all"), [])
         self.assertEqual(discover.load_urls_from_text("ftp://example.org/file.mp4"), [])
 
+    def test_expand_queries_operator_recipes(self) -> None:
+        default = discover.expand_queries("rare train footage", 4)
+        self.assertEqual(len(default), 4)
+        self.assertTrue(all("site:" not in q and "filetype:" not in q for q in default))
+        recipes = discover.expand_queries(
+            "rare train footage", 4,
+            sites=["archive.org", "vimeo.com"], filetypes=["mp4", "webm"],
+            after="2020-01-01", before="2026-12-31", lang="fr",
+        )
+        self.assertEqual(len(recipes), 4)
+        self.assertIn("site:archive.org", recipes[0])
+        self.assertIn("site:vimeo.com", recipes[1])
+        self.assertIn("site:archive.org", recipes[2])
+        self.assertIn("site:vimeo.com", recipes[3])
+        for query in recipes:
+            self.assertIn("filetype:mp4 OR filetype:webm", query)
+            self.assertIn("after:2020-01-01", query)
+            self.assertIn("before:2026-12-31", query)
+            self.assertIn("lang:fr", query)
+        self.assertEqual(discover.expand_queries("  ", 3), [])
+
+    def test_search_open_web_aggressive_opt_in_fallback_and_provider_envs(self) -> None:
+        with mock.patch.object(discover.research, "run_search_provider", side_effect=AssertionError("must not call")):
+            none = discover.search_open_web("rare film", provider=None, env={})
+        self.assertFalse(none["provider"]["configured"])
+        calls = []
+
+        def fake_provider(config, query, limit, timeout):
+            calls.append((config, query, limit))
+            return {"name": config["name"], "enabled": True, "query": query, "results": [{"title": "Agg", "url": "https://example.org/a", "snippet": "x", "engine": config["name"]}], "error": None}
+
+        with mock.patch.object(discover.research, "run_search_provider", side_effect=fake_provider):
+            result = discover.search_open_web("rare film", provider=None, env={"SOURCE_ANYTHING_AGGRESSIVE_SEARCH_URL": "https://search.example.test/html"}, queries=1, aggressive=True)
+        self.assertTrue(result["provider"]["enabled"])
+        self.assertEqual(result["provider"]["name"], "aggressive_html")
+        self.assertIn("Aggressive opt-in", result["provider"]["note"])
+        self.assertEqual(len(result["results"]), 1)
+        self.assertEqual(calls[0][0]["name"], "aggressive_html")
+        self.assertEqual(calls[0][0]["base_url"], "https://search.example.test/html")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                Path(tmp, ".env").write_text(
+                    "SOURCE_ANYTHING_GOOGLE_CSE_KEY=gk-dotenv\n"
+                    "SOURCE_ANYTHING_GOOGLE_CSE_CX=cx-dotenv\n"
+                    "SOURCE_ANYTHING_BING_API_KEY=bk-dotenv\n"
+                    "UNRELATED_SECRET=no\n",
+                    encoding="utf-8",
+                )
+                with mock.patch.dict(os.environ, {}, clear=True):
+                    cfg = discover.provider_config()
+                    self.assertEqual(cfg["name"], "google_cse")
+                    self.assertEqual(cfg["api_key"], "gk-dotenv")
+                    self.assertEqual(cfg["cx"], "cx-dotenv")
+                    env_map = discover.load_provider_env()
+                    self.assertEqual(env_map["SOURCE_ANYTHING_BING_API_KEY"], "bk-dotenv")
+                    self.assertNotIn("UNRELATED_SECRET", env_map)
+            finally:
+                os.chdir(cwd)
+
     def test_load_urls_from_files_handles_stdin_and_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "results.txt"
@@ -250,13 +312,14 @@ class CrawlDiscoveryTests(unittest.TestCase):
         <img src="/images/hero-restored.jpg" alt="restored film still">
         <img src="/icons/logo.png" alt="site logo">
         <img src="https://athena.archive.org/0.gif?kind=track_js" alt="tracking">
-        <a href="/more-footage">more restored footage download</a>
+        <a href="/more-footage">more rare restored obscure footage download</a>
         <a href="https://www.youtube.com/watch?v=abc123">rare film clip</a>
         <a href="https://www.instagram.com/someprofile/">Instagram profile</a>
         <a href="/about">About</a>
         <a href="/accounts/login">Login</a>
         </body></html>"""
-        more_page = """<html><head><title>More restored footage</title></head><body>
+        more_page = """<html><head><title>More rare restored obscure footage</title></head><body>
+        Rare restored obscure film footage.
         <video src="https://media.example.net/second.mp4"></video>
         </body></html>"""
         routes = [
@@ -300,8 +363,8 @@ class CrawlDiscoveryTests(unittest.TestCase):
         self.assertEqual(payload["stats"]["pages_fetched"], 2)
 
     def test_cross_site_following_and_same_site_flag(self) -> None:
-        page = '<html><head><title>Obscure film</title></head><body><a href="https://other.example.net/archive-footage">rare archive footage</a></body></html>'
-        other = '<html><head><title>Other archive</title></head><body><video src="https://cdn.example.org/x.mp4"></video></body></html>'
+        page = '<html><head><title>Obscure film</title></head><body>Rare restored obscure footage. <a href="https://other.example.net/archive-footage">rare restored obscure archive footage</a></body></html>'
+        other = '<html><head><title>Rare restored obscure archive</title></head><body>Rare restored obscure footage.<video src="https://cdn.example.org/x.mp4"></video></body></html>'
         routes = [
             ("https://example.org/post", response("https://example.org/post", page)),
             ("https://other.example.net/archive-footage", response("https://other.example.net/archive-footage", other)),
@@ -346,7 +409,7 @@ class CrawlDiscoveryTests(unittest.TestCase):
         self.assertIn("video/mp4", item["evidence"])
 
     def test_robots_disallow_and_unavailable_block_origin(self) -> None:
-        allowed_page = response("https://ok.example.org/page", "<html><body><video src='/a.mp4'></video></body></html>")
+        allowed_page = response("https://ok.example.org/page", "<html><head><title>Rare restored obscure footage</title></head><body>Rare restored obscure film.<video src='/a.mp4'></video></body></html>")
         routes = [
             ("https://ok.example.org/robots.txt", not_found("https://ok.example.org/robots.txt")),
             ("https://ok.example.org/page", allowed_page),
@@ -405,15 +468,15 @@ class CrawlDiscoveryTests(unittest.TestCase):
         self.assertTrue(payload["stats"]["fetch_errors"] >= 1)
 
     def test_feed_and_sitemap_discovery(self) -> None:
-        page = """<html><head><title>Rare archive home</title>
+        page = """<html><head><title>Robotic arm archive footage home</title>
         <link rel="alternate" type="application/rss+xml" href="/feed.xml">
         <link rel="sitemap" href="/sitemap.xml">
-        </head><body>No direct media here.</body></html>"""
+        </head><body>Robotic arm archive footage notes; no direct media here.</body></html>"""
         feed = """<?xml version="1.0"?><rss version="2.0"><channel><title>Rare archive feed</title>
         <item><title>Robotic arm archive clip</title><link>https://example.org/episode</link>
         <enclosure url="https://cdn.example.org/robot.mp4" type="video/mp4"/></item>
         </channel></rss>"""
-        episode = response("https://example.org/episode", "<html><head><title>Episode</title></head><body><video src='https://cdn.example.org/episode.mp4'></video></body></html>")
+        episode = response("https://example.org/episode", "<html><head><title>Robotic arm archive episode</title></head><body>Robotic arm archive footage.<video src='https://cdn.example.org/episode.mp4'></video></body></html>")
         sitemap = """<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
         <url><loc>https://cdn.example.org/sitemap-clip.mp4</loc></url>
         <url><loc>https://example.org/robotic-arm-footage</loc><title>Robotic arm footage</title></url>
@@ -453,8 +516,8 @@ class CrawlDiscoveryTests(unittest.TestCase):
         <enclosure url="https://cdn.example.org/train.mp4" type="video/mp4"/></item></channel></rss>"""
         index = """<?xml version="1.0"?><sitemapindex><sitemap><loc>https://example.org/child.xml</loc></sitemap></sitemapindex>"""
         child = """<?xml version="1.0"?><urlset><url><loc>https://example.org/rare-train-footage</loc></url></urlset>"""
-        train = response("https://example.org/train-page", "<html><body><video src='https://cdn.example.org/train-page.mp4'></video></body></html>")
-        train2 = response("https://example.org/rare-train-footage", "<html><body><video src='https://cdn.example.org/train2.mp4'></video></body></html>")
+        train = response("https://example.org/train-page", "<html><head><title>Rare train footage</title></head><body>Rare train archive footage.<video src='https://cdn.example.org/train-page.mp4'></video></body></html>")
+        train2 = response("https://example.org/rare-train-footage", "<html><head><title>Rare train footage</title></head><body>Rare train archive footage.<video src='https://cdn.example.org/train2.mp4'></video></body></html>")
         routes = [
             ("https://example.org/feed.xml", response("https://example.org/feed.xml", feed, "application/rss+xml")),
             ("https://example.org/sitemap-index.xml", response("https://example.org/sitemap-index.xml", index, "application/xml")),
@@ -475,8 +538,99 @@ class CrawlDiscoveryTests(unittest.TestCase):
         self.assertIn("https://cdn.example.org/train2.mp4", urls)
         self.assertEqual(payload["stats"]["pages_fetched"], 5)
 
+    def test_extraction_breadth_jsonld_video_streams_players_oembed_and_video_sitemap(self) -> None:
+        page = """<html><head><title>Rare restored obscure launch footage</title>
+        <meta property="og:video" content="https://cdn.example.org/og.mp4">
+        <script type="application/ld+json">{"@context":"https://schema.org","@type":"VideoObject","name":"Launch film","contentUrl":"https://cdn.example.org/ld.mp4","embedUrl":"https://player.vimeo.com/video/777"}</script>
+        </head><body>
+        <p>Rare restored obscure launch footage page.</p>
+        <video controls src="/media/simple.mp4">
+          <source src="/stream/master.m3u8" type="application/vnd.apple.mpegurl">
+          <source src="/stream/manifest.mpd" type="application/dash+xml">
+        </video>
+        <iframe src="https://www.youtube.com/embed/yt123"></iframe>
+        <video-js data-video-id="vid123" data-account="1752604059001" data-player="default" data-embed="default"></video-js>
+        <script>jwplayer("player").setup({file:"https://cdn.example.org/jw.mp4"}); videojs("v").src("https://cdn.example.org/vjs.mp4");</script>
+        </body></html>"""
+        routes = [("https://example.org/post", response("https://example.org/post", page))]
+        payload, _ = self._run(routes, seeds=["https://example.org/post"], depth=0, max_pages=2)
+        by_url = {c["url"]: c for c in payload["candidates"]}
+        expected = {
+            "https://cdn.example.org/ld.mp4": ("direct", "video"),
+            "https://player.vimeo.com/video/777": ("iframe", "video"),
+            "https://cdn.example.org/og.mp4": ("direct", "video"),
+            "https://example.org/media/simple.mp4": ("direct", "video"),
+            "https://example.org/stream/master.m3u8": ("stream", "video"),
+            "https://example.org/stream/manifest.mpd": ("stream", "video"),
+            "https://www.youtube.com/embed/yt123": ("iframe", "video"),
+            "https://cdn.example.org/jw.mp4": ("direct", "video"),
+            "https://cdn.example.org/vjs.mp4": ("direct", "video"),
+        }
+        for url, (kind, media_kind) in expected.items():
+            self.assertIn(url, by_url)
+            self.assertEqual((by_url[url]["kind"], by_url[url]["media_kind"]), (kind, media_kind), url)
+        self.assertTrue(any("brightcove" in url for url in by_url))
+
+        oembed_page = """<html><head><title>Rare restored obscure oEmbed film</title>
+        <link rel="alternate" type="application/json+oembed" href="/oembed.json">
+        </head><body><p>Rare restored obscure oEmbed film page.</p></body></html>"""
+        oembed_routes = [
+            ("https://example.org/oembed-page", response("https://example.org/oembed-page", oembed_page)),
+            ("https://example.org/oembed.json", response(
+                "https://example.org/oembed.json",
+                json.dumps({
+                    "title": "Rare restored obscure oEmbed film",
+                    "type": "video",
+                    "html": '<iframe src="https://player.vimeo.com/video/888"></iframe>',
+                    "url": "https://cdn.example.org/oembed-direct.mp4",
+                }),
+                "application/json",
+            )),
+        ]
+        oembed_payload, _ = self._run(oembed_routes, seeds=["https://example.org/oembed-page"], depth=0, max_pages=2)
+        oembed_by_url = {c["url"]: c for c in oembed_payload["candidates"]}
+        self.assertIn("https://player.vimeo.com/video/888", oembed_by_url)
+        self.assertEqual(oembed_by_url["https://player.vimeo.com/video/888"]["discovered_via"], "oembed")
+        self.assertIn("https://cdn.example.org/oembed-direct.mp4", oembed_by_url)
+        self.assertEqual(oembed_by_url["https://cdn.example.org/oembed-direct.mp4"]["discovered_via"], "oembed")
+        self.assertEqual(oembed_payload["stats"]["oembed_endpoints_fetched"], 1)
+        self.assertIn("https://example.org/oembed.json", oembed_payload["pages"][0]["oembed_urls"])
+
+        sitemap = """<?xml version="1.0" encoding="UTF-8"?>
+        <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+                xmlns:video="http://www.google.com/schemas/sitemap-video/1.1">
+          <url>
+            <loc>https://example.org/films/quake</loc>
+            <video:video>
+              <video:title>San Francisco earthquake 1906 restored footage</video:title>
+              <video:content_loc>https://cdn.example.org/quake.mp4</video:content_loc>
+              <video:player_loc>https://player.vimeo.com/video/999</video:player_loc>
+              <video:description>Restored San Francisco earthquake 1906 film</video:description>
+            </video:video>
+          </url>
+        </urlset>"""
+        sitemap_routes = [
+            ("https://example.org/video-sitemap.xml", response("https://example.org/video-sitemap.xml", sitemap, "application/xml")),
+        ]
+        sitemap_payload, _ = self._run(
+            sitemap_routes,
+            query="san francisco earthquake 1906",
+            seeds=["https://example.org/video-sitemap.xml"],
+            depth=0,
+            max_pages=2,
+        )
+        sitemap_by_url = {c["url"]: c for c in sitemap_payload["candidates"]}
+        self.assertIn("https://cdn.example.org/quake.mp4", sitemap_by_url)
+        self.assertEqual(sitemap_by_url["https://cdn.example.org/quake.mp4"]["discovered_via"], "sitemap_video")
+        self.assertEqual(sitemap_by_url["https://cdn.example.org/quake.mp4"]["kind"], "direct")
+        self.assertIn("content_loc", sitemap_by_url["https://cdn.example.org/quake.mp4"]["evidence"])
+        self.assertIn("https://player.vimeo.com/video/999", sitemap_by_url)
+        self.assertEqual(sitemap_by_url["https://player.vimeo.com/video/999"]["discovered_via"], "sitemap_video")
+        self.assertIn("player_loc", sitemap_by_url["https://player.vimeo.com/video/999"]["evidence"])
+        self.assertEqual(sitemap_by_url["https://player.vimeo.com/video/999"]["media_kind"], "video")
+
     def test_render_fallback_and_render_error(self) -> None:
-        page = "<html><head><title>JS player</title></head><body>No static media.</body></html>"
+        page = "<html><head><title>Rare restored obscure JS player</title></head><body>Rare restored obscure footage player; no static media.</body></html>"
         routes = [("https://example.org/js", response("https://example.org/js", page))]
         rendered = {
             "title": "Rendered title", "final_url": "https://example.org/js", "rendered": True,
@@ -508,7 +662,7 @@ class CrawlDiscoveryTests(unittest.TestCase):
                 ],
             }
 
-        html_page = "<html><head><title>Page result</title></head><body><video src='https://cdn.example.org/from-page.mp4'></video></body></html>"
+        html_page = "<html><head><title>Page result — rare archive footage</title></head><body>Rare archive footage.<video src='https://cdn.example.org/from-page.mp4'></video></body></html>"
         routes = [("https://example.org/page", response("https://example.org/page", html_page))]
         transport = FakeTransport(routes)
         with mock.patch.object(discover.research, "run_search_provider", side_effect=fake_provider):
@@ -541,11 +695,112 @@ class CrawlDiscoveryTests(unittest.TestCase):
 
     def test_direct_archive_org_page_is_crawled_not_treated_as_player(self) -> None:
         routes = [
-            ("https://archive.org/details/demo", response("https://archive.org/details/demo", "<html><head><title>Archive item</title></head><body><video src='https://archive.org/download/demo/file.mp4'></video></body></html>")),
+            ("https://archive.org/details/demo", response("https://archive.org/details/demo", "<html><head><title>Rare restored obscure archive film</title></head><body>Rare restored obscure footage.<video src='https://archive.org/download/demo/file.mp4'></video></body></html>")),
         ]
         payload, _ = self._run(routes, seeds=["https://archive.org/details/demo"], depth=0, max_pages=2)
         self.assertEqual(len(payload["pages"]), 1)
         self.assertIn("https://archive.org/download/demo/file.mp4", {c["url"] for c in payload["candidates"]})
+
+    def test_topic_gating_rejects_noise_ranks_video_first_and_filters_kind(self) -> None:
+        home = """<html><head><title>Home - San Francisco Silent Film Festival</title>
+        <meta name="description" content="Film festival home"></head><body>
+        <p>San Francisco festival news and tickets.</p>
+        <video src="/media/general.mp4"></video>
+        <img src="/images/GiantTypewriterAlternate.webp" alt="featured">
+        </body></html>"""
+        restoration = """<html><head><title>San Francisco Earthquake 1906 restoration</title>
+        <meta name="description" content="Restored San Francisco earthquake 1906 films">
+        </head><body>
+        <a href="/the-general-2/">The General - San Francisco Silent Film Festival</a>
+        <a href="/">Home</a>
+        <a href="/archive/san-francisco-earthquake-1906">More San Francisco earthquake 1906 footage</a>
+        <a href="/category/film-video/">Film/Video category</a>
+        <video src="/media/quake-1906.mp4"></video>
+        <img src="/images/san-francisco-earthquake-1906.jpg" alt="Ruins after the 1906 San Francisco earthquake">
+        <img src="/images/site-banner.jpg" alt="Welcome to our website">
+        </body></html>"""
+        general = """<html><head><title>The General - San Francisco Silent Film Festival</title></head>
+        <body><p>Silent comedy screening in San Francisco.</p>
+        <video src="/media/the-general.mp4"></video>
+        <img src="/images/General.HERO1_.jpg" alt="The General hero">
+        </body></html>"""
+        archive_page = """<html><head><title>San Francisco Earthquake 1906 archive footage</title></head>
+        <body><p>Rare San Francisco earthquake 1906 footage.</p>
+        <iframe src="https://player.vimeo.com/video/424242"></iframe>
+        <video src="/media/restored-quake.mp4"></video>
+        <img src="/images/San-Francisco-1906-photo.jpg" alt="San Francisco 1906">
+        <img src="/images/Harbor-Drift.jpg" alt="Harbor at sunset">
+        <a href="/">Return home</a>
+        </body></html>"""
+        routes = [
+            ("https://example.org/home", response("https://example.org/home", home)),
+            ("https://example.org/restoration", response("https://example.org/restoration", restoration)),
+            ("https://example.org/the-general-2/", response("https://example.org/the-general-2/", general)),
+            ("https://example.org/archive/san-francisco-earthquake-1906", response("https://example.org/archive/san-francisco-earthquake-1906", archive_page)),
+            ("https://example.org/", response("https://example.org/", home)),
+        ]
+        payload, transport = self._run(
+            routes,
+            query="san francisco earthquake 1906",
+            seeds=["https://example.org/home", "https://example.org/restoration"],
+            depth=1,
+            max_pages=6,
+        )
+        pages = {page["url"]: page for page in payload["pages"]}
+        self.assertIn("https://example.org/restoration", pages)
+        self.assertIn("https://example.org/archive/san-francisco-earthquake-1906", pages)
+        # Irrelevant seed homepage is gated (title/description/body miss 2 of 4 subject terms).
+        self.assertFalse(pages["https://example.org/home"]["topic_relevant"])
+        self.assertIn("https://example.org/home", {item["url"] for item in payload["skipped"] if item.get("source") == "relevance"})
+        # Nav/unrelated links and root homepage are not followed.
+        self.assertNotIn("https://example.org/the-general-2/", pages)
+        self.assertNotIn("https://example.org/", transport.urls()[2:])
+        self.assertFalse(any("category/film-video" in url for url in transport.urls()))
+        by_url = {c["url"]: c for c in payload["candidates"]}
+        self.assertIn("https://example.org/media/quake-1906.mp4", by_url)
+        self.assertIn("https://example.org/media/restored-quake.mp4", by_url)
+        self.assertIn("https://player.vimeo.com/video/424242", by_url)
+        self.assertIn("https://example.org/images/san-francisco-earthquake-1906.jpg", by_url)
+        self.assertIn("https://example.org/images/San-Francisco-1906-photo.jpg", by_url)
+        for noisy in (
+            "https://example.org/media/general.mp4",
+            "https://example.org/media/the-general.mp4",
+            "https://example.org/images/GiantTypewriterAlternate.webp",
+            "https://example.org/images/General.HERO1_.jpg",
+            "https://example.org/images/Harbor-Drift.jpg",
+            "https://example.org/images/site-banner.jpg",
+        ):
+            self.assertNotIn(noisy, by_url)
+        # Video/player candidates outrank images even when an image has a strong score.
+        ordered = payload["candidates"]
+        first_image = next(i for i, item in enumerate(ordered) if item.get("media_kind") == "image")
+        last_video = max(i for i, item in enumerate(ordered) if item.get("media_kind") == "video")
+        self.assertLess(last_video, first_image)
+        self.assertEqual(payload["stats"]["pages_irrelevant"], 1)
+
+        video_payload, _ = self._run(
+            routes,
+            query="san francisco earthquake 1906",
+            seeds=["https://example.org/restoration"],
+            depth=1,
+            max_pages=4,
+            kind="video",
+        )
+        self.assertEqual(video_payload["limits"]["kind"], "video")
+        self.assertTrue(video_payload["candidates"])
+        self.assertTrue(all(c.get("media_kind") == "video" for c in video_payload["candidates"]))
+        self.assertFalse(any("/images/" in c["url"] for c in video_payload["candidates"]))
+
+        image_payload, _ = self._run(
+            routes,
+            query="san francisco earthquake 1906",
+            seeds=["https://example.org/restoration"],
+            depth=0,
+            max_pages=2,
+            kind="image",
+        )
+        self.assertTrue(image_payload["candidates"])
+        self.assertTrue(all(c.get("media_kind") == "image" for c in image_payload["candidates"]))
 
     def test_direct_candidate_validation_rejects_404_and_html_and_keeps_media(self) -> None:
         page = """<html><head><title>Rare archive footage</title></head><body>
@@ -735,7 +990,7 @@ class CrawlDiscoveryTests(unittest.TestCase):
 class DefaultTransportTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        body_html = gzip.compress(b"<html><body><video src='/clip.mp4'></video></body></html>")
+        body_html = gzip.compress(b"<html><head><title>Rare clip</title></head><body>Rare clip.<video src='/clip.mp4'></video></body></html>")
         routes = {
             "/robots.txt": (404, "text/plain", b"not found", {}),
             "/page": (200, "text/html; charset=utf-8", body_html, {"Content-Encoding": "gzip"}),
@@ -841,16 +1096,26 @@ class DiscoverCliTests(unittest.TestCase):
         self.assertFalse(args.same_site)
         self.assertFalse(args.render)
         self.assertFalse(args.no_provider)
+        self.assertEqual(args.kind, "all")
+        self.assertEqual(parser.parse_args(["discover", "x", "--kind", "video"]).kind, "video")
+        self.assertEqual(parser.parse_args(["discover", "x", "--media", "image"]).kind, "image")
         custom = parser.parse_args([
             "discover", "--url", "https://example.org/a", "--url-file", "urls.txt", "--limit", "20",
             "--queries", "4", "--max-pages", "30", "--depth", "2", "--same-site", "--render",
-            "--render-backend", "playwright", "--no-provider", "--timeout", "8", "--delay", "0", "--json",
+            "--render-backend", "playwright", "--no-provider", "--timeout", "8", "--delay", "0",
+            "--kind", "video", "--site", "archive.org", "--filetype", "mp4,webm",
+            "--after", "2020-01-01", "--before", "2026-12-31", "--lang", "fr", "--aggressive", "--json",
         ])
         self.assertEqual(custom.url, ["https://example.org/a"])
         self.assertEqual(custom.url_file, ["urls.txt"])
         self.assertEqual((custom.limit, custom.queries, custom.max_pages, custom.depth), (20, 4, 30, 2))
         self.assertTrue(custom.same_site and custom.render and custom.no_provider and custom.json)
         self.assertEqual(custom.render_backend, "playwright")
+        self.assertEqual(custom.kind, "video")
+        self.assertEqual(custom.site, ["archive.org"])
+        self.assertEqual(custom.filetype, ["mp4,webm"])
+        self.assertEqual((custom.after, custom.before, custom.lang), ("2020-01-01", "2026-12-31", "fr"))
+        self.assertTrue(custom.aggressive)
 
     def test_cli_no_query_or_provider_exits_two_with_guidance(self) -> None:
         code, _stdout, stderr = self._run_main(["discover"])
@@ -893,6 +1158,10 @@ class DiscoverCliTests(unittest.TestCase):
             self.assertTrue(kwargs["same_site_only"])
             self.assertTrue(kwargs["render"])
             self.assertEqual(kwargs["render_backend"], "obscura")
+            self.assertEqual(kwargs["kind"], "all")
+            self.assertEqual(kwargs["sites"], [])
+            self.assertEqual(kwargs["filetypes"], [])
+            self.assertEqual(kwargs["aggressive"], False)
             self.assertEqual([seed["url"] for seed in kwargs["seed_entries"]], ["https://example.org/page", "https://example.org/clip.mp4"])
             self.assertEqual(kwargs["seed_entries"][0]["source"], "url_file")
 
@@ -925,6 +1194,19 @@ class DiscoverCliTests(unittest.TestCase):
                 code, stdout, stderr = self._run_main(["discover", "--url-file", str(good), "--no-provider"])
             self.assertEqual(code, 0, stderr)
             self.assertIn("Open-web discovery", stdout)
+            with mock.patch.object(sa.discover, "discover_web", return_value=dict(fake_payload, pages=[{"url": "https://example.org/a", "title": "A"}])) as run_recipe, mock.patch.object(
+                sa.discover, "provider_config", return_value=None
+            ):
+                code, _stdout, stderr = self._run_main([
+                    "discover", "rare film", "--site", "archive.org", "--filetype", "mp4",
+                    "--after", "2020-01-01", "--lang", "fr", "--aggressive", "--json",
+                ])
+            self.assertEqual(code, 0, stderr)
+            kwargs = run_recipe.call_args.kwargs
+            self.assertEqual(kwargs["sites"], ["archive.org"])
+            self.assertEqual(kwargs["filetypes"], ["mp4"])
+            self.assertEqual((kwargs["after"], kwargs["lang"], kwargs["aggressive"]), ("2020-01-01", "fr", True))
+            self.assertIsNone(kwargs["provider"])
 
     def test_cli_provider_payload_and_error_exit(self) -> None:
         with mock.patch.object(sa.discover, "provider_config", return_value={"name": "searxng", "base_url": "https://searx.example.org"}), mock.patch.object(

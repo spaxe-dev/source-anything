@@ -81,10 +81,17 @@ class SignalCleanupAndStateTests(unittest.TestCase):
             out = Path(tmp)
             for name in ("clip.mp4.part", ".clip.mp4.abc123.part", "clip.mp4.part-Frag4", "clip.ytdl", "clip.mp4"):
                 (out / name).write_bytes(b"x")
+            (out / "frag" / "chunk.part").parent.mkdir()
+            (out / "frag" / "chunk.part").write_bytes(b"nested")
+            (out / "frag" / "keep.mp4").write_bytes(b"real")
             (out / "subdir.part").mkdir()
             cleaned = sa._cleanup_stale_parts(out)
-            self.assertEqual(cleaned, [".clip.mp4.abc123.part", "clip.mp4.part", "clip.mp4.part-Frag4", "clip.ytdl"])
-            self.assertEqual(sorted(p.name for p in out.iterdir()), ["clip.mp4", "subdir.part"])
+            self.assertEqual(
+                cleaned,
+                [".clip.mp4.abc123.part", "clip.mp4.part", "clip.mp4.part-Frag4", "clip.ytdl", "frag/chunk.part"],
+            )
+            self.assertEqual(sorted(p.name for p in out.iterdir()), ["clip.mp4", "frag", "subdir.part"])
+            self.assertEqual(sorted(p.name for p in (out / "frag").iterdir()), ["keep.mp4"])
 
     def test_cmd_find_interrupt_cleans_active_partial_writes_state_and_prints_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -92,6 +99,8 @@ class SignalCleanupAndStateTests(unittest.TestCase):
             out.mkdir()
             (out / "old.mp4.part").write_bytes(b"stale")
             (out / "old.ytdl").write_text("stale", encoding="utf-8")
+            (out / "frag").mkdir()
+            (out / "frag" / "chunk.part").write_bytes(b"stale nested")
             candidates = [
                 _yt_candidate("one00000001", "Apollo 11 first clip"),
                 _yt_candidate("two00000002", "Apollo 11 second clip"),
@@ -130,6 +139,8 @@ class SignalCleanupAndStateTests(unittest.TestCase):
             self.assertTrue((out / "first.mp4").exists())
             self.assertFalse((out / "second.mp4.part").exists())
             self.assertFalse((out / "old.mp4.part").exists())
+            self.assertFalse((out / "old.ytdl").exists())
+            self.assertFalse((out / "frag" / "chunk.part").exists())
             self.assertEqual(seen["first_state"]["state"], "running")
             self.assertEqual(len(seen["first_state"]["downloads"]), 0)
             self.assertEqual(seen["first_state"]["active_download"]["url"], candidates[0]["url"])
@@ -143,6 +154,9 @@ class SignalCleanupAndStateTests(unittest.TestCase):
             self.assertEqual(len(payload["downloads"]), 1)
             self.assertEqual(payload["interrupted_download"]["url"], candidates[1]["url"])
             self.assertIn("second.mp4.part", payload["partial_files_cleaned"])
+            self.assertIn("old.mp4.part", payload["partial_files_cleaned"])
+            self.assertIn("old.ytdl", payload["partial_files_cleaned"])
+            self.assertIn("frag/chunk.part", payload["partial_files_cleaned"])
             self.assertEqual(Path(payload["manifest"]).resolve(), (out / "sources.json").resolve())
             manifest = json.loads((out / "sources.json").read_text(encoding="utf-8"))
             self.assertEqual([asset["file"] for asset in manifest["assets"]], ["first.mp4"])
@@ -152,6 +166,28 @@ class SignalCleanupAndStateTests(unittest.TestCase):
             self.assertEqual(state["signal_name"], "SIGTERM")
             self.assertEqual(len(state["downloads"]), 1)
             self.assertIn("interrupted by SIGTERM", stderr.getvalue())
+
+    def test_run_find_dry_run_does_not_clean_stale_parts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            (out / "frag").mkdir(parents=True)
+            stale = [out / "old.mp4.part", out / "old.ytdl", out / "frag" / "chunk.part"]
+            for path in stale:
+                path.write_bytes(b"stale")
+            candidates = [_yt_candidate("one00000001", "Apollo 11 first clip")]
+            with mock.patch.object(sa, "find_ytdlp", return_value="/fake/yt-dlp"), mock.patch.object(
+                sa, "yt_search", return_value=[dict(item) for item in candidates]
+            ):
+                payload = sa.run_find(
+                    "Apollo 11", angles_arg="onboard", sources=["youtube"],
+                    per_angle=1, download_n=1, min_confidence=0.0, min_height=0,
+                    out_dir=str(out), allow_install=False, contact_sheet=False, dry_run=True,
+                )
+            self.assertTrue(payload.get("dry_run"))
+            self.assertTrue(payload.get("plan"))
+            for path in stale:
+                self.assertTrue(path.exists(), path)
+            self.assertFalse((out / "find-state.json").exists())
 
     def test_run_find_still_propagates_keyboard_interrupt_and_keeps_state(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -185,6 +221,7 @@ class SignalCleanupAndStateTests(unittest.TestCase):
             self.assertEqual([asset["file"] for asset in manifest["assets"]], ["first.mp4"])
 
     def test_download_direct_keyboard_interrupt_cleans_active_partial(self) -> None:
+        sa._drain_cleaned_partials()
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
 
@@ -197,8 +234,11 @@ class SignalCleanupAndStateTests(unittest.TestCase):
                 with self.assertRaises(KeyboardInterrupt):
                     sa.download_direct("https://cdn.example.org/clip.mp4", out)
             self.assertEqual([p.name for p in out.iterdir()], [])
+            expected_part = sa._direct_name_base("https://cdn.example.org/clip.mp4", None) + "mp4.part"
+            self.assertIn(expected_part, sa._drain_cleaned_partials())
 
     def test_ytdlp_keyboard_interrupt_removes_new_partial_files(self) -> None:
+        sa._drain_cleaned_partials()
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
 
@@ -215,6 +255,9 @@ class SignalCleanupAndStateTests(unittest.TestCase):
                         "https://example.test/watch?v=abc", out, ytdlp="/fake/yt-dlp", allow_install=False,
                     )
             self.assertEqual([p.name for p in out.iterdir()], [])
+            drained = sa._drain_cleaned_partials()
+            self.assertIn("clip.mp4.part", drained)
+            self.assertIn("clip.mp4.ytdl", drained)
 
     def test_cmd_download_interrupt_cleans_partial_and_writes_state_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

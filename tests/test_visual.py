@@ -384,6 +384,51 @@ class BuildEvidenceTests(unittest.TestCase):
                 self.assertIn("signature", frame["metrics"])
                 self.assertEqual(len(frame["metrics"]["signature"]), 64)
 
+    def test_build_near_duplicate_threshold_and_same_shot_warning(self) -> None:
+        def signature(value):
+            return [float(value)] * (visual.FRAME_SIGNATURE_GRID ** 2)
+
+        def run_build(samples, value_by_timestamp):
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                patches, calls = self._patch_build(probe_durations=[3.0])
+                for patcher in patches:
+                    patcher.start()
+
+                def metrics_for(dest, **kwargs):
+                    raw = Path(dest).read_bytes().decode("ascii", errors="replace")
+                    timestamp = round(float(raw.split("frame:", 1)[1]), 2) if "frame:" in raw else 0.0
+                    value = value_by_timestamp.get(timestamp, 50.0)
+                    return {
+                        "available": True, "mean_brightness": 110.0, "brightness_std": 40.0,
+                        "entropy": 4.0, "detail": 7.0, "laplacian_variance": 1200.0,
+                        "signature": signature(value), "low_detail": False, "severe_blank": False,
+                    }
+
+                try:
+                    with mock.patch.object(visual, "analyze_frame_image", side_effect=metrics_for):
+                        result = visual.build_visual_evidence(["clip.mp4"], base / "out", base_dir=base, samples=samples)
+                finally:
+                    for patcher in reversed(patches):
+                        patcher.stop()
+                return result, calls
+
+        # A distance of 9 is above the old 7.5 threshold but is now dropped as near-duplicate.
+        dropped, calls = run_build(3, {0.5: 0, 1.5: 9, 2.5: 100})
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(dropped["frame_count"], 2)
+        self.assertEqual([item["reason"] for item in dropped["dropped_frames"]], ["near_duplicate"])
+        self.assertEqual(dropped["dropped_frames"][0]["signature_distance"], 9.0)
+        self.assertIn("near-duplicate", " ".join(dropped["warnings"]))
+
+        # Frames at distance 14 are kept, but explicitly warned as same-shot/similar.
+        kept, _calls = run_build(2, {0.75: 0, 2.25: 14})
+        self.assertEqual(kept["frame_count"], 2)
+        self.assertEqual(kept["dropped_frames"], [])
+        self.assertEqual(len(kept["same_shot_pairs"]), 1)
+        self.assertEqual(kept["same_shot_pairs"][0]["signature_distance"], 14.0)
+        self.assertIn("same-shot/similar frames kept", " ".join(kept["warnings"]))
+
     def test_build_thumbnail_only_warns_and_uses_single_image(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -803,25 +848,54 @@ class RemotePreviewHelperTests(unittest.TestCase):
                 ffmpeg=sys.executable,
             )
         self.assertEqual(errors, [])
-        self.assertEqual(len(specs), 3)
+        self.assertEqual(len(specs), 6)
         offsets = [item["offset"] for item in specs]
         self.assertEqual(offsets, sorted(offsets))
         self.assertLess(offsets[0], 20.0)
-        self.assertGreater(offsets[2], 75.0)
+        self.assertGreater(offsets[-1], 80.0)
         self.assertTrue(all(item["end"] == 2.5 and item["start"] == 0.0 for item in specs))
-        self.assertEqual(len(commands), 3)
+        self.assertTrue(all(item.get("sample_count") == 1 for item in specs))
+        self.assertEqual(len(commands), 6)
         command = commands[0]
         self.assertIn("bestvideo[height<=480][ext=mp4]/bestvideo[height<=480]/best[height<=480][ext=mp4]/best[height<=480]/worstvideo[height<=480]/worst", command)
         self.assertIn("--download-sections", command)
         self.assertIn("--force-keyframes-at-cuts", command)
         self.assertIn("--ffmpeg-location", command)
 
+    def test_download_preview_segments_retries_transient_failure_once(self) -> None:
+        calls: list[list] = []
+        failed_once = {"done": False}
+
+        def fake_run(command, **kwargs):
+            calls.append(list(command))
+            output = command[command.index("-o") + 1]
+            prefix = output.split("%(ext)s")[0]
+            if "window-0." in output and not failed_once["done"]:
+                failed_once["done"] = True
+                return SimpleNamespace(returncode=1, stdout="", stderr="ERROR: ffmpeg exited with code 8")
+            Path(prefix + "mp4").write_bytes(b"clip-bytes")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            sa.subprocess, "run", side_effect=fake_run
+        ), mock.patch.object(
+            visual, "probe_media", return_value={"duration": 1.6, "width": 854, "height": 358, "video_codec": "h264"}
+        ), contextlib.redirect_stderr(io.StringIO()) as err:
+            specs, errors = sa._download_preview_clip_segments(
+                "yt-dlp", "https://www.youtube.com/watch?v=test", 100.0, Path(tmp),
+                range_start=None, range_end=None, samples=6, ffmpeg=sys.executable,
+            )
+        self.assertEqual(errors, [])
+        self.assertEqual(len(specs), 6)
+        self.assertEqual(len(calls), 7)  # six windows plus one retry of the transient failure
+        self.assertIn("retrying once", err.getvalue())
+
     def test_download_preview_segments_reports_failure_and_rejects_bad_range(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
             sa.subprocess,
             "run",
             return_value=SimpleNamespace(returncode=1, stdout="", stderr="ERROR: segment boom"),
-        ):
+        ), contextlib.redirect_stderr(io.StringIO()):
             specs, errors = sa._download_preview_clip_segments(
                 "yt-dlp", "https://example.test/v", 30.0, Path(tmp),
                 range_start=None, range_end=None, samples=6, ffmpeg=sys.executable,

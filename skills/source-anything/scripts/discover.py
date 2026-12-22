@@ -70,6 +70,25 @@ SEARCH_ENV_KEYS = (
     "BRAVE_API_KEY",
     "SOURCE_ANYTHING_TAVILY_API_KEY",
     "TAVILY_API_KEY",
+    "SOURCE_ANYTHING_GOOGLE_CSE_KEY",
+    "GOOGLE_CSE_KEY",
+    "GOOGLE_API_KEY",
+    "SOURCE_ANYTHING_GOOGLE_CSE_CX",
+    "GOOGLE_CSE_CX",
+    "SOURCE_ANYTHING_BING_API_KEY",
+    "BING_SEARCH_V7_SUBSCRIPTION_KEY",
+    "BING_API_KEY",
+    "SOURCE_ANYTHING_BING_URL",
+    "SOURCE_ANYTHING_MOJEEK_API_KEY",
+    "MOJEEK_API_KEY",
+    "SOURCE_ANYTHING_MOJEEK_URL",
+    "SOURCE_ANYTHING_MARGINALIA_API_KEY",
+    "MARGINALIA_API_KEY",
+    "SOURCE_ANYTHING_MARGINALIA_URL",
+    "SOURCE_ANYTHING_COMMONCRAWL_INDEX",
+    "COMMONCRAWL_INDEX",
+    "SOURCE_ANYTHING_GDELT",
+    "SOURCE_ANYTHING_AGGRESSIVE_SEARCH_URL",
 )
 
 VIDEO_EXTS = (".mp4", ".webm", ".mov", ".m4v", ".ogv", ".mkv", ".avi", ".mpg", ".mpeg", ".ts", ".flv", ".3gp")
@@ -131,6 +150,18 @@ _BOILERPLATE_TEXT_RE = re.compile(
     r"ridiculus[\s_-]+sodales|proin[\s_-]+tincidunt|consectetur[\s_-]+adipiscing)\b",
     re.I,
 )
+_QUERY_MEDIA_GENERIC = frozenset({
+    "film", "films", "movie", "movies", "footage", "video", "videos", "clip", "clips",
+    "archive", "archival", "raw", "unedited", "download", "downloads", "stream", "streaming",
+    "watch", "media", "photo", "photos", "image", "images", "trailer", "trailers", "teaser",
+    "teasers", "reel", "reels", "b-roll", "broll", "hd", "4k", "uhd", "1080p", "720p", "mp4",
+    "webm", "mov", "m4v", "m3u8", "mpd", "documentary", "newsreel", "scene", "scenes", "stock",
+})
+_NAV_PATH_RE = re.compile(
+    r"/(?:category|categories|tag|tags|author|authors|events?|calendar|membership|support|donate|shop|cart|account|wp-json|page/\d+)(?:/|$)",
+    re.I,
+)
+DISCOVER_KINDS = ("all", "video", "image", "audio")
 
 HTML_ACCEPT = (
     "text/html,application/xhtml+xml,application/xml;q=0.9,text/xml;q=0.9,"
@@ -484,6 +515,66 @@ def _token_hits(query: str, texts: Iterable[Any]) -> List[str]:
     return hits
 
 
+def _topic_tokens(query: str) -> List[str]:
+    tokens = _query_tokens(query)
+    subject = [token for token in tokens if token not in _QUERY_MEDIA_GENERIC]
+    return subject or tokens
+
+
+def _hits_for_tokens(tokens: Sequence[str], texts: Iterable[Any]) -> List[str]:
+    clean = [str(text or "") for text in texts if text]
+    if not clean:
+        return []
+    hits: List[str] = []
+    for token in tokens:
+        if any(research._text_matches_token(text, token) for text in clean):
+            hits.append(token)
+    return hits
+
+
+def _topic_hits(query: str, texts: Iterable[Any]) -> List[str]:
+    return _hits_for_tokens(_topic_tokens(query), texts)
+
+
+def _required_topic_hits(token_count: int) -> int:
+    if token_count <= 0:
+        return 0
+    if token_count <= 2:
+        return 1
+    return int(math.ceil(token_count * 0.6))
+
+
+def _visible_text(html_text: str, limit: int = 20000) -> str:
+    text = str(html_text or "")
+    text = re.sub(r"(?is)<(script|style|noscript|template|svg)\b[^>]*>.*?</\1>", " ", text)
+    text = re.sub(r"(?s)<!--.*?-->", " ", text)
+    text = re.sub(r"(?s)<[^>]+>", " ", text)
+    return _one_line(text, limit)
+
+
+def _media_group_rank(item: dict) -> int:
+    media_kind = str(item.get("media_kind") or "").lower()
+    kind = str(item.get("kind") or "").lower()
+    if media_kind == "video" or kind in ("stream", "iframe", "embed", "player_page"):
+        return 0
+    if media_kind == "audio":
+        return 1
+    if media_kind == "image":
+        return 2
+    if media_kind == "document":
+        return 3
+    return 4
+
+
+def _discover_rank_key(item: dict) -> tuple:
+    return (
+        _media_group_rank(item),
+        -float(item.get("score") or 0.0),
+        0 if item.get("kind") in ("direct", "stream") else 1,
+        str(item.get("url") or ""),
+    )
+
+
 def _media_hint_score(url: str, text: str = "") -> Tuple[float, List[str]]:
     raw = (urllib.parse.unquote(url or "") + " " + str(text or "")).lower()
     tokens = set(re.findall(r"[a-z0-9]+", raw))
@@ -516,8 +607,37 @@ def _fallback_title(url: str) -> str:
 # Query expansion and URL input
 # --------------------------------------------------------------------------
 
-def expand_queries(query: str, max_queries: int = DEFAULT_QUERIES) -> List[str]:
-    """Expand one subject/query into at least one wide-net and media-biased query."""
+def _split_operator_values(values: Any) -> List[str]:
+    if values is None:
+        return []
+    if isinstance(values, str):
+        values = [values]
+    out: List[str] = []
+    for value in values or []:
+        for part in str(value or "").split(","):
+            clean = _one_line(part, 120).strip()
+            if clean and clean not in out:
+                out.append(clean)
+    return out
+
+
+def expand_queries(
+    query: str,
+    max_queries: int = DEFAULT_QUERIES,
+    *,
+    sites: Optional[Sequence[str]] = None,
+    filetypes: Optional[Sequence[str]] = None,
+    after: Optional[str] = None,
+    before: Optional[str] = None,
+    lang: Optional[str] = None,
+) -> List[str]:
+    """Expand one subject/query into wide-net and media-biased provider queries.
+
+    Optional recipe constraints append standard search operators: ``site:``
+    (rotated across variants when multiple domains are given), ``filetype:``
+    (OR-ed extension list), ``after:``/``before:`` date limits and ``lang:``.
+    Provider support for operators varies; results stay provider-attributed.
+    """
     base = _one_line(query, 200)
     if not base:
         return []
@@ -529,10 +649,39 @@ def expand_queries(query: str, max_queries: int = DEFAULT_QUERIES) -> List[str]:
         f"{quoted} mp4 OR webm OR download OR archive",
         f"{quoted} raw OR unedited OR b-roll OR film",
     ]
+    site_list = []
+    for raw_site in _split_operator_values(sites):
+        site = re.sub(r"^https?://", "", raw_site, flags=re.I).strip("/")
+        if site and site not in site_list:
+            site_list.append(site)
+    type_list = []
+    for raw_type in _split_operator_values(filetypes):
+        clean = raw_type.lstrip(".").lower()
+        if clean and clean not in type_list:
+            type_list.append(clean)
+    file_clause = ""
+    if type_list:
+        file_clause = " OR ".join(f"filetype:{ext}" for ext in type_list)
+    date_clause = " ".join(
+        part for part in (
+            f"after:{_one_line(after, 40)}" if after else "",
+            f"before:{_one_line(before, 40)}" if before else "",
+        ) if part
+    )
+    lang_clause = f"lang:{_one_line(lang, 20).strip()}" if lang else ""
     out: List[str] = []
     seen: set[str] = set()
-    for item in candidates:
-        clean = _one_line(item, 260)
+    for index, candidate in enumerate(candidates):
+        parts = [candidate]
+        if site_list:
+            parts.append(f"site:{site_list[index % len(site_list)]}")
+        if file_clause:
+            parts.append(file_clause)
+        if date_clause:
+            parts.append(date_clause)
+        if lang_clause:
+            parts.append(lang_clause)
+        clean = _one_line(" ".join(parts), 320)
         key = clean.lower()
         if clean and key not in seen:
             seen.add(key)
@@ -686,10 +835,25 @@ def search_open_web(
     limit: int = DEFAULT_SEARCH_LIMIT,
     queries: int = DEFAULT_QUERIES,
     timeout: float = DEFAULT_TIMEOUT,
+    sites: Optional[Sequence[str]] = None,
+    filetypes: Optional[Sequence[str]] = None,
+    after: Optional[str] = None,
+    before: Optional[str] = None,
+    lang: Optional[str] = None,
+    aggressive: bool = False,
 ) -> dict:
     """Run expanded queries through the configured search provider and dedupe hits."""
     total_limit = _clamp_int(limit, DEFAULT_SEARCH_LIMIT, 1, MAX_SEARCH_LIMIT)
     config = provider if provider is not None else provider_config(env)
+    aggressive_used = False
+    if not config and aggressive and _one_line(query):
+        env_map = env if env is not None else os.environ
+        config = {
+            "name": "aggressive_html",
+            "base_url": str(env_map.get("SOURCE_ANYTHING_AGGRESSIVE_SEARCH_URL") or "").strip()
+            or research._DEFAULT_AGGRESSIVE_SEARCH_URL,
+        }
+        aggressive_used = True
     summary: dict = {
         "name": (config or {}).get("name") if isinstance(config, dict) else None,
         "configured": bool(config),
@@ -699,10 +863,16 @@ def search_open_web(
         "errors": [],
         "note": None,
     }
+    if aggressive_used:
+        summary["note"] = (
+            "Aggressive opt-in HTML search fallback enabled (no provider configured); "
+            "best-effort public search-result HTML, no challenge/login bypass — review search-engine terms yourself."
+        )
     if not config:
         summary["note"] = (
             "No optional search provider configured. Use your agent's own web search and pass result URLs "
-            "with --url / --url-file, or configure SearXNG/Brave/Tavily (environment or project .env)."
+            "with --url / --url-file, or configure SearXNG/Brave/Tavily/Google CSE/Bing/Mojeek/Marginalia/"
+            "Common Crawl/GDELT (environment or project .env), or pass --aggressive for the opt-in HTML fallback."
         )
         return {"provider": summary, "queries": [], "results": [], "errors": []}
     if isinstance(config, dict) and config.get("error"):
@@ -716,7 +886,9 @@ def search_open_web(
             "errors": [{"source": f"provider:{summary.get('name') or 'search'}", "url": None, "message": message}],
         }
 
-    query_list = expand_queries(query, queries)
+    query_list = expand_queries(
+        query, queries, sites=sites, filetypes=filetypes, after=after, before=before, lang=lang
+    )
     if not query_list:
         summary["note"] = "empty query; no provider search was run"
         return {"provider": summary, "queries": [], "results": [], "errors": []}
@@ -1149,9 +1321,8 @@ def _extract_img_candidates(
         key = _canonical_key(url)
         if key in seen:
             continue
-        hits = _token_hits(query, [url, alt, page_title])
-        hint_score, hint_words = _media_hint_score(url, alt)
-        if query and not hits and hint_score < 0.5:
+        hits = _topic_hits(query, [url, alt])
+        if query and not hits:
             continue
         seen.add(key)
         cls = {"kind": "direct", "media_kind": "image", "extension": ext, "downloadable": True, "base_score": 1.6}
@@ -1172,10 +1343,10 @@ def _extract_img_candidates(
 
 
 def _link_relevance(url: str, text: str, query: str) -> Tuple[float, List[str], List[str]]:
-    """Score a candidate page link for query/media relevance."""
+    """Score a candidate page link against subject terms and media hints."""
     hints, hint_words = _media_hint_score(url, text)
-    hits = _token_hits(query, [url, text])
-    score = hints * 0.55 + len(hits) * 1.35
+    hits = _topic_hits(query, [url, text])
+    score = hints * 0.45 + len(hits) * 1.5
     return score, hits, hint_words
 
 
@@ -1209,24 +1380,27 @@ def _should_follow_link(
     if ext in IMAGE_EXTS and research._is_icon_like(filename):
         return None
     path_low = (parts.path or "/").lower().rstrip("/")
-    if path_low in ("", "/") and parts.netloc and not text:
+    # Never follow homepages, site-root navigation or taxonomy/archive listings.
+    if path_low in ("", "/"):
+        return None
+    if _NAV_PATH_RE.search("/" + path_low.strip("/") + "/"):
         return None
     raw_text = _one_line(text, 200)
     tokens = set(re.findall(r"[a-z0-9]+", (raw_text + " " + urllib.parse.unquote(parts.path or "")).lower()))
     noise_hits = sum(1 for token in tokens if token in _SKIP_LINK_WORDS)
-    if tokens and noise_hits >= max(1, len(tokens) // 2) and not _token_hits(query, [url, raw_text]):
+    if tokens and noise_hits >= max(1, len(tokens) // 2) and not _topic_hits(query, [url, raw_text]):
         return None
     score, hits, hint_words = _link_relevance(url, raw_text, query)
     if same_site_bonus:
         score += 0.25
     if not cross_site:
         score -= 1.2
-    if path_low in ("", "/"):
-        score -= 0.6  # homepages rarely hold the specific media; prefer deeper subject pages
-    threshold = 0.8 if query else 0.45
-    # A query match or a strong media hint can carry a link; pure same-site nav cannot.
-    if not hits and not hint_words:
+    if query:
+        if len(hits) < _required_topic_hits(len(_topic_tokens(query))):
+            return None
+    elif not hint_words:
         return None
+    threshold = 0.8 if query else 0.45
     if score < threshold:
         return None
     return {"score": round(score, 2), "token_hits": hits, "hint_words": hint_words[:4]}
@@ -1603,6 +1777,106 @@ def _sorted_media_from_embedded(
     return out
 
 
+def _oembed_candidates(
+    client: "WebFetcher",
+    oembed_urls: Sequence[str],
+    *,
+    page_url: str,
+    page_title: str,
+    page_texts: Sequence[Any],
+    query: str,
+    provider_info: Optional[dict],
+    robots: "RobotsPolicy",
+    timeout: float,
+    stats: dict,
+    skipped: List[dict],
+) -> List[dict]:
+    """Fetch a page's oEmbed discovery endpoint and turn its payload into candidates."""
+    out: List[dict] = []
+    for endpoint in list(oembed_urls or [])[:1]:
+        if not _is_http_url(endpoint) or _is_login_like_url(endpoint):
+            continue
+        allowed, reason = robots.allows(endpoint)
+        if not allowed:
+            skipped.append({"url": endpoint, "source": "oembed", "reason": reason})
+            continue
+        try:
+            response = client.fetch(
+                endpoint,
+                accept="application/json,text/xml;q=0.5,*/*;q=0.1",
+                timeout=min(10.0, float(timeout)),
+                max_bytes=262_144,
+            )
+        except research.FetchError as exc:
+            skipped.append(
+                {"url": endpoint, "source": "oembed", "reason": f"oEmbed fetch failed: {_one_line(str(exc), 180)}"}
+            )
+            continue
+        stats["oembed_endpoints_fetched"] = int(stats.get("oembed_endpoints_fetched") or 0) + 1
+        raw_text = str(response.get("text") or "")
+        if not raw_text.strip():
+            continue
+        oembed_title = page_title
+        embedded_html = ""
+        direct_values: List[str] = []
+        try:
+            data = json.loads(raw_text)
+        except (TypeError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            oembed_title = _one_line(data.get("title"), 180) or page_title
+            html_value = data.get("html")
+            if isinstance(html_value, str) and html_value.strip():
+                embedded_html = html_value
+            for key in ("url", "video_url", "content_url"):
+                value = data.get(key)
+                if isinstance(value, str) and value.strip():
+                    direct_values.append(value.strip())
+        else:
+            embedded_html = raw_text[:100_000]
+        embedded_payloads: List[dict] = []
+        if embedded_html:
+            parsed = embed.extract_embedded(embedded_html, page_url)
+            for candidate in parsed.get("candidates") or []:
+                if not isinstance(candidate, dict) or candidate.get("kind") == "render":
+                    continue
+                item = dict(candidate)
+                item["source"] = "oEmbed " + str(item.get("source") or "payload")
+                embedded_payloads.append(item)
+        for item in _sorted_media_from_embedded(
+            {"candidates": embedded_payloads},
+            page_url=page_url,
+            page_title=oembed_title,
+            page_texts=page_texts + [oembed_title],
+            query=query,
+            provider_info=provider_info,
+            rendered=False,
+        ):
+            item["discovered_via"] = "oembed"
+            out.append(item)
+        for raw_value in direct_values:
+            url = _canonical(raw_value, page_url)
+            if not url or _is_login_like_url(url):
+                continue
+            cls = _classify_url(url, oembed_title)
+            if not cls or not cls.get("downloadable") or cls.get("kind") == "document":
+                continue
+            out.append(
+                _candidate(
+                    url, cls,
+                    title=oembed_title or _fallback_title(url),
+                    discovered_via="oembed",
+                    evidence="oEmbed url field",
+                    page_url=page_url,
+                    page_title=page_title,
+                    query=query,
+                    page_texts=page_texts + [oembed_title],
+                    provider_info=provider_info,
+                )
+            )
+    return out
+
+
 def _feed_candidates_and_links(
     feed: dict,
     *,
@@ -1627,17 +1901,22 @@ def _feed_candidates_and_links(
             )
             return (-round(score, 4), pos)
         raw_items = [item for _rank, item in sorted(enumerate(raw_items), key=_scored_feed_item)]
+    required_hits = _required_topic_hits(len(_topic_tokens(query))) if query else 0
     for item in raw_items:
         title = _one_line(item.get("title"), 180)
         item_url = _canonical(item.get("url"), feed_url)
         content = _one_line(item.get("content"), 300)
         if _is_boilerplate(item_url or "", title) or _is_boilerplate(feed_url, title):
             continue
+        if query and len(_topic_hits(query, [title, content, item_url or ""])) < required_hits:
+            continue
         for media in item.get("media") or []:
             if not isinstance(media, dict):
                 continue
             media_url = _canonical(media.get("url"), feed_url)
             if not media_url or _is_login_like_url(media_url):
+                continue
+            if query and len(_topic_hits(query, [title, content, media_url])) < required_hits:
                 continue
             cls = _guess_media_candidate(media_url, title)
             if not cls:
@@ -1662,7 +1941,7 @@ def _feed_candidates_and_links(
             if _is_login_like_url(item_url) or (_is_social_host(item_url) and _social_media_url(item_url) is not True):
                 continue
             relevance, hits, hint_words = _link_relevance(item_url, title + " " + content, query)
-            if hits or hint_words or not query:
+            if not query or len(hits) >= required_hits:
                 same_site_bonus = research.site_key(_host(item_url)) == research.site_key(_host(feed_url))
                 if follow_cross_site or same_site_bonus:
                     priority = 0.6 + relevance
@@ -1719,8 +1998,62 @@ def _sitemap_links_or_candidates(
                 )
             )
             continue
+        sitemap_required = _required_topic_hits(len(_topic_tokens(query))) if query else 0
+        for video in entry.get("videos") or []:
+            if not isinstance(video, dict):
+                continue
+            video_title = _one_line(video.get("title") or title, 180)
+            content_loc = _canonical(video.get("content_loc"), sitemap_url)
+            player_loc = _canonical(video.get("player_loc"), sitemap_url)
+            if query:
+                video_hits = _topic_hits(
+                    query,
+                    [video_title, loc, content_loc or "", player_loc or "", video.get("description") or ""],
+                )
+                if len(video_hits) < sitemap_required:
+                    continue
+            page_loc = loc if _is_http_url(loc) else sitemap_url
+            if content_loc:
+                video_cls = _guess_media_candidate(content_loc, video_title)
+                if video_cls and video_cls.get("downloadable") and video_cls.get("kind") != "document":
+                    add_candidate(
+                        _candidate(
+                            content_loc, video_cls,
+                            title=video_title or _fallback_title(content_loc),
+                            discovered_via="sitemap_video",
+                            evidence=f"video sitemap content_loc in {sitemap_url}",
+                            page_url=page_loc,
+                            page_title=video_title or _fallback_title(page_loc),
+                            query=query,
+                            page_texts=[video_title, video.get("description") or ""],
+                        )
+                    )
+            if player_loc and player_loc != content_loc:
+                player_cls = _guess_player_candidate(player_loc, video_title) or _guess_media_candidate(player_loc, video_title)
+                if not player_cls:
+                    player_cls = {
+                        "kind": "iframe", "media_kind": "video", "extension": _extension(player_loc) or None,
+                        "downloadable": True, "base_score": 2.2,
+                        "note": "video sitemap player_loc",
+                    }
+                if player_cls.get("downloadable") and player_cls.get("kind") != "document":
+                    add_candidate(
+                        _candidate(
+                            player_loc, player_cls,
+                            title=video_title or _fallback_title(player_loc),
+                            discovered_via="sitemap_video",
+                            evidence=f"video sitemap player_loc in {sitemap_url}",
+                            page_url=page_loc,
+                            page_title=video_title or _fallback_title(page_loc),
+                            query=query,
+                            page_texts=[video_title, video.get("description") or ""],
+                        )
+                    )
         relevance, hits, hint_words = _link_relevance(loc, title, query)
-        if not hits and not hint_words:
+        if query:
+            if len(hits) < _required_topic_hits(len(_topic_tokens(query))):
+                continue
+        elif not hint_words:
             continue
         ranked.append((0.5 + relevance, loc, title, hits))
     ranked.sort(key=lambda item: (-item[0], item[1]))
@@ -1896,6 +2229,13 @@ def discover_web(
     fetcher: Optional[WebFetcher] = None,
     transport: Optional[Callable[..., dict]] = None,
     renderer: Optional[Callable[..., dict]] = None,
+    kind: str = "all",
+    sites: Optional[Sequence[str]] = None,
+    filetypes: Optional[Sequence[str]] = None,
+    after: Optional[str] = None,
+    before: Optional[str] = None,
+    lang: Optional[str] = None,
+    aggressive: bool = False,
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict:
     """Search and crawl the open web for playable/downloadable media candidates.
@@ -1913,6 +2253,9 @@ def discover_web(
     depth = _clamp_int(depth, DEFAULT_DEPTH, 0, MAX_DEPTH)
     timeout = _clamp_float(timeout, DEFAULT_TIMEOUT, 1.0, 120.0)
     delay = _clamp_float(delay, DEFAULT_DELAY, 0.0, 10.0)
+    requested_kind = str(kind or "all").strip().lower()
+    if requested_kind not in DISCOVER_KINDS:
+        requested_kind = "all"
     follow_cross_site = not same_site_only
     client = fetcher or WebFetcher(timeout=timeout, transport=transport)
     robots = RobotsPolicy(client)
@@ -1939,6 +2282,12 @@ def discover_web(
             limit=search_limit,
             queries=queries,
             timeout=min(timeout, 30.0),
+            sites=sites,
+            filetypes=filetypes,
+            after=after,
+            before=before,
+            lang=lang,
+            aggressive=bool(aggressive),
         )
         provider_summary = search["provider"]
         provider_results = search["results"]
@@ -1998,6 +2347,9 @@ def discover_web(
         "validated_direct_candidates": 0,
         "validation_invalid": 0,
         "validation_not_checked": 0,
+        "pages_irrelevant": 0,
+        "filtered_by_kind": 0,
+        "oembed_endpoints_fetched": 0,
         "requests": 0,
         "bytes_read": 0,
     }
@@ -2319,6 +2671,51 @@ def discover_web(
             200,
         ) or _fallback_title(final_url)
         description = meta.get("description") or _one_line(seed_meta.get("snippet"), 400) or None
+        visible_text = _visible_text(text)
+        topic_tokens = _topic_tokens(query)
+        topic_hits = _topic_hits(query, [title, description or "", visible_text])
+        topic_required = _required_topic_hits(len(topic_tokens))
+        topic_relevant = not query or len(topic_hits) >= topic_required
+        if not topic_relevant:
+            stats["pages_irrelevant"] += 1
+            skipped.append(
+                {
+                    "url": final_url,
+                    "source": "relevance",
+                    "reason": (
+                        f"page title/description/body matched {len(topic_hits)}/{len(topic_tokens)} subject term(s) "
+                        f"(need {topic_required}); not crawled further"
+                    ),
+                }
+            )
+            page_record = dict(base_page)
+            page_record.update(
+                {
+                    "kind": "page",
+                    "title": title,
+                    "description": description,
+                    "site_name": meta.get("site_name"),
+                    "image": _canonical(meta.get("image"), final_url),
+                    "rendered": False,
+                    "needs_render": bool(extracted.get("needs_render")),
+                    "render_reasons": list(extracted.get("render_reasons") or [])[:4],
+                    "embedded_candidates": 0,
+                    "links_found": len(parsed_html.get("links") or []),
+                    "links_queued": 0,
+                    "candidate_urls": [],
+                    "candidate_signals": [],
+                    "topic_relevant": False,
+                    "topic_hits": topic_hits,
+                    "topic_required": topic_required,
+                    "feeds": [],
+                    "sitemaps": [],
+                    "truncated": bool(response.get("truncated")),
+                    "seed_title": seed_meta.get("title"),
+                    "seed_snippet": seed_meta.get("snippet"),
+                }
+            )
+            pages.append(page_record)
+            continue
         embedded_candidates = extracted.get("candidates") or []
         embedded_media_count = sum(1 for candidate in embedded_candidates if isinstance(candidate, dict) and candidate.get("kind") != "render")
         rendered_flag = False
@@ -2346,11 +2743,29 @@ def discover_web(
             provider_info=provider_info,
             rendered=rendered_flag,
         )
-        page_candidates.extend(
-            _extract_img_candidates(
-                text, final_url, page_title=title, query=query, limit=12
+        if requested_kind in ("all", "image") and _path(final_url).strip("/"):
+            page_candidates.extend(
+                _extract_img_candidates(
+                    text, final_url, page_title=title, query=query, limit=8
+                )
             )
-        )
+        oembed_urls = [url for url in (extracted.get("oembed_urls") or []) if isinstance(url, str)]
+        if oembed_urls and requested_kind in ("all", "video"):
+            page_candidates.extend(
+                _oembed_candidates(
+                    client,
+                    oembed_urls,
+                    page_url=final_url,
+                    page_title=title,
+                    page_texts=page_texts + [description or ""],
+                    query=query,
+                    provider_info=provider_info,
+                    robots=robots,
+                    timeout=timeout,
+                    stats=stats,
+                    skipped=skipped,
+                )
+            )
         stats["embedded_candidates_seen"] += len(page_candidates)
         before_count = len(pages)
         added_here = 0
@@ -2384,11 +2799,12 @@ def discover_web(
                 if media_cls.get("kind") == "document":
                     continue
                 if media_cls.get("media_kind") == "image":
+                    if requested_kind not in ("all", "image"):
+                        continue
                     if _is_icon_or_thumb(link_url, anchor):
                         continue
-                    hits = _token_hits(query, [link_url, anchor, title])
-                    hint_score, _ = _media_hint_score(link_url, anchor)
-                    if query and not hits and hint_score < 0.8:
+                    hits = _topic_hits(query, [link_url, anchor])
+                    if query and not hits:
                         continue
                 candidate_item = _candidate(
                     link_url, media_cls,
@@ -2478,7 +2894,11 @@ def discover_web(
                 "candidate_signals": sorted(set(candidate_signals))[:8] if candidate_signals else [],
                 "feeds": [_canonical(value, final_url) for value in (parsed_html.get("feeds") or [])[:MAX_FEEDS_PER_PAGE] if _canonical(value, final_url)],
                 "sitemaps": [_canonical(value, final_url) for value in (parsed_html.get("sitemaps") or [])[:MAX_SITEMAPS_PER_PAGE] if _canonical(value, final_url)],
+                "oembed_urls": oembed_urls[:3],
                 "truncated": bool(response.get("truncated")),
+                "topic_relevant": True,
+                "topic_hits": topic_hits,
+                "topic_required": topic_required,
                 "seed_title": seed_meta.get("title"),
                 "seed_snippet": seed_meta.get("snippet"),
             }
@@ -2501,26 +2921,20 @@ def discover_web(
                 }
             )
 
-    pre_ranked = sorted(
-        candidates,
-        key=lambda item: (
-            -float(item.get("score") or 0.0),
-            0 if item.get("kind") in ("direct", "stream") else 1,
-            str(item.get("url") or ""),
-        ),
-    )
+    pre_ranked = sorted(candidates, key=_discover_rank_key)
     validated_items, validation_stats = _validate_direct_candidates(client, pre_ranked, skipped)
     stats["validated_direct_candidates"] = validation_stats.get("validated", 0)
     stats["validation_invalid"] = validation_stats.get("invalid", 0)
     stats["validation_not_checked"] = validation_stats.get("not_checked", 0)
-    ranked = sorted(
-        validated_items,
-        key=lambda item: (
-            -float(item.get("score") or 0.0),
-            0 if item.get("kind") in ("direct", "stream") else 1,
-            str(item.get("url") or ""),
-        ),
-    )
+    if requested_kind != "all":
+        filtered_items = []
+        for item in validated_items:
+            if str(item.get("media_kind") or "").lower() == requested_kind:
+                filtered_items.append(item)
+            else:
+                stats["filtered_by_kind"] += 1
+        validated_items = filtered_items
+    ranked = sorted(validated_items, key=_discover_rank_key)
     truncated_candidates = 0
     if len(ranked) > MAX_CANDIDATES:
         truncated_candidates = len(ranked) - MAX_CANDIDATES
@@ -2548,6 +2962,13 @@ def discover_web(
             "timeout": timeout,
             "delay": delay,
             "render": bool(render),
+            "kind": requested_kind,
+            "sites": list(sites or []),
+            "filetypes": list(filetypes or []),
+            "after": after,
+            "before": before,
+            "lang": lang,
+            "aggressive": bool(aggressive),
             "truncated_candidates": truncated_candidates,
         },
         "note": (

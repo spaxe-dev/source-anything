@@ -977,6 +977,30 @@ class SitemapAndFeedTests(unittest.TestCase):
         self.assertEqual(first["title"], "Media briefing")
         self.assertIsNone(parsed["urls"][2]["title"])
 
+    def test_parse_sitemap_video_entries_extract_title_locations_and_description(self):
+        sitemap = """<?xml version="1.0"?>
+        <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+                xmlns:video="http://www.google.com/schemas/sitemap-video/1.1">
+          <url><loc>https://example.org/film</loc>
+            <video:video>
+              <video:title>Rare restored launch film</video:title>
+              <video:content_loc>https://cdn.example.org/launch.mp4</video:content_loc>
+              <video:player_loc>https://player.vimeo.com/video/123</video:player_loc>
+              <video:description>Restored launch footage</video:description>
+              <video:duration>90</video:duration>
+            </video:video>
+          </url>
+        </urlset>"""
+        parsed = research.parse_sitemap(sitemap)
+        entry = parsed["urls"][0]
+        self.assertEqual(entry["title"], "Rare restored launch film")
+        self.assertEqual(len(entry["videos"]), 1)
+        video = entry["videos"][0]
+        self.assertEqual(video["content_loc"], "https://cdn.example.org/launch.mp4")
+        self.assertEqual(video["player_loc"], "https://player.vimeo.com/video/123")
+        self.assertEqual(video["description"], "Restored launch footage")
+        self.assertEqual(video["duration"], "90")
+
     def test_parse_sitemap_index(self):
         parsed = research.parse_sitemap(DEMO_SITEMAP_INDEX)
         self.assertEqual(parsed["type"], "sitemapindex")
@@ -2103,6 +2127,41 @@ class ResearchCorrectnessRegressionTests(unittest.TestCase):
         self.assertEqual(clip["role"], "lead")
         self.assertIn(site + "/apollo-11/updates", by_url)
         self.assertEqual(payload2["download_candidates"], [])
+
+        # Explicit opt-in allows subject-relevant media on probed probable-official
+        # institutional hosts, keeping official=false and clear provenance.
+        web3 = FakeWeb(routes())
+        payload3 = self._run(
+            "Apollo 11", web3, inspect_pages=2, probe_probable_official=True,
+            allow_probable_official_downloads=True,
+        )
+        self.assertTrue(payload3["options"]["allow_probable_official_downloads"])
+        download_urls = {item["url"] for item in payload3["download_candidates"]}
+        self.assertIn(site + "/media/apollo-11.mp4", download_urls)
+        media_candidate = next(item for item in payload3["download_candidates"] if item["url"] == site + "/media/apollo-11.mp4")
+        self.assertFalse(media_candidate["official"])
+        self.assertTrue(media_candidate["auto_download"])
+        self.assertEqual(media_candidate["role"], "download_candidate")
+        self.assertEqual(media_candidate["site_source"], "wikipedia_external_links")
+        self.assertTrue(media_candidate["probable_official_download_opt_in"])
+        provenance = media_candidate["download_provenance"]
+        self.assertFalse(provenance["official"])
+        self.assertEqual(provenance["host"], "www.nasa.gov")
+        self.assertEqual(provenance["opt_in"], "--allow-probable-official-downloads")
+        self.assertIn("NOT confirmed", provenance["note"])
+        # Non-institutional probable-official hosts stay blocked even with the opt-in.
+        demo_candidate = {
+            "downloadable": True, "kind": "media", "official": False,
+            "site_source": "wikipedia_external_links",
+            "url": "https://example.org/apollo-11.mp4", "title": "Apollo 11 footage",
+        }
+        resolved_entity = {"resolved": True, "query_type": "entity", "subject": "Apollo 11", "name": "Apollo 11"}
+        blocked, reasons = research.assess_auto_download(
+            demo_candidate, resolved_entity, "Apollo 11", allow_probable_official_downloads=True
+        )
+        self.assertFalse(blocked)
+        self.assertTrue(any("confirmed official" in reason for reason in reasons))
+
         # Blocklisted extlinks remain blocked even with the flag enabled.
         blocked_wiki = wiki_page_payload(
             "Kerch", "Q159", "City in Crimea", "Kerch is a city.",
@@ -2352,6 +2411,139 @@ class SearchProviderTests(unittest.TestCase):
         self.assertEqual(call["data"]["api_key"], "secret-tavily")
         self.assertEqual(call["data"]["max_results"], 4)
         self.assertEqual(call["headers"]["Authorization"], "Bearer secret-tavily")
+
+    def test_detect_extended_provider_configuration(self):
+        self.assertEqual(
+            research.detect_provider({
+                "SOURCE_ANYTHING_GOOGLE_CSE_KEY": "gk", "SOURCE_ANYTHING_GOOGLE_CSE_CX": "cx",
+            }),
+            {"name": "google_cse", "api_key": "gk", "cx": "cx"},
+        )
+        partial = research.detect_provider({"SOURCE_ANYTHING_SEARCH_PROVIDER": "google_cse", "GOOGLE_CSE_KEY": "gk"})
+        self.assertEqual(partial["name"], "google_cse")
+        self.assertIn("CX", partial["error"])
+        self.assertEqual(
+            research.detect_provider({"SOURCE_ANYTHING_BING_API_KEY": "bk"})["name"], "bing"
+        )
+        self.assertEqual(
+            research.detect_provider({"SOURCE_ANYTHING_MOJEEK_API_KEY": "mk"})["name"], "mojeek"
+        )
+        self.assertEqual(
+            research.detect_provider({"SOURCE_ANYTHING_MARGINALIA_API_KEY": "mk"})["name"], "marginalia"
+        )
+        self.assertEqual(
+            research.detect_provider({"SOURCE_ANYTHING_COMMONCRAWL_INDEX": "CC-MAIN-TEST"})["name"], "commoncrawl"
+        )
+        self.assertEqual(research.detect_provider({"SOURCE_ANYTHING_GDELT": "1"})["name"], "gdelt")
+        self.assertEqual(
+            research.detect_provider({"SOURCE_ANYTHING_SEARCH_PROVIDER": "gdelt"})["name"], "gdelt"
+        )
+        self.assertEqual(
+            research.detect_provider({"SOURCE_ANYTHING_SEARCH_PROVIDER": "aggressive"})["name"], "aggressive_html"
+        )
+        self.assertEqual(
+            research.detect_provider({
+                "SOURCE_ANYTHING_SEARXNG_URL": "https://s.example",
+                "SOURCE_ANYTHING_BING_API_KEY": "bk",
+            })["name"],
+            "searxng",
+        )
+        missing = research.detect_provider({"SOURCE_ANYTHING_SEARCH_PROVIDER": "bing"})
+        self.assertIn("SOURCE_ANYTHING_BING_API_KEY", missing["error"])
+
+    def test_extended_provider_request_shapes_and_parsing(self):
+        cases = [
+            (
+                {"name": "google_cse", "api_key": "secret-gk", "cx": "cx123"},
+                "https://www.googleapis.com/customsearch/v1*",
+                {"items": [{"title": "Google hit", "link": "https://example.org/g", "snippet": "Google snippet"}]},
+                "https://www.googleapis.com/customsearch/v1",
+                "google_cse",
+            ),
+            (
+                {"name": "bing", "api_key": "secret-bk"},
+                "https://api.bing.microsoft.com/v7.0/search*",
+                {"webPages": {"value": [{"name": "Bing hit", "url": "https://example.org/b", "snippet": "Bing snippet"}]}},
+                "https://api.bing.microsoft.com/v7.0/search",
+                "bing",
+            ),
+            (
+                {"name": "mojeek", "api_key": "secret-mk", "base_url": "https://www.mojeek.com/search"},
+                "https://www.mojeek.com/search*",
+                {"results": [{"title": "Mojeek hit", "url": "https://example.org/m", "desc": "Mojeek snippet"}]},
+                "https://www.mojeek.com/search",
+                "mojeek",
+            ),
+            (
+                {"name": "marginalia", "api_key": "secret-mg", "base_url": "https://api.marginalia.nu/public/search"},
+                "https://api.marginalia.nu/public/search*",
+                {"results": [{"title": "Marginalia hit", "url": "https://example.org/mg", "description": "Marginalia snippet"}]},
+                "https://api.marginalia.nu/public/search",
+                "marginalia",
+            ),
+        ]
+        for config, route, payload, expected_url_prefix, engine in cases:
+            with self.subTest(engine=engine):
+                web = FakeWeb([(route, make_response(route.rstrip("*"), payload, "application/json"))])
+                with mock.patch.object(research, "_http_request", web):
+                    result = research.run_search_provider(config, "demo query", 5, 5)
+                self.assertIsNone(result["error"], result)
+                self.assertEqual(len(result["results"]), 1)
+                self.assertEqual(result["results"][0]["engine"], engine)
+                self.assertEqual(result["results"][0]["url"], f"https://example.org/{dict(google_cse='g', bing='b', mojeek='m', marginalia='mg')[engine]}")
+                self.assertIn("demo", web.calls[0]["url"])
+                if engine == "bing":
+                    self.assertEqual(web.calls[0]["headers"]["Ocp-Apim-Subscription-Key"], "secret-bk")
+                self.assertNotIn("secret-", json.dumps(result))
+
+        cc_lines = "\n".join(json.dumps(row) for row in [
+            {"url": "https://example.org/files/rare-train-footage.mp4", "status": "200", "timestamp": "20250101000000", "mime": "video/mp4"},
+            {"url": "https://example.org/files/missing.mp4", "status": "404", "timestamp": "20250101000000", "mime": "text/html"},
+        ])
+        web = FakeWeb([("https://index.commoncrawl.org/CC-MAIN-TEST-index*", make_response("https://index.commoncrawl.org/CC-MAIN-TEST-index", cc_lines, "application/json"))])
+        with mock.patch.object(research, "_http_request", web):
+            result = research.run_search_provider({"name": "commoncrawl", "index": "CC-MAIN-TEST"}, "rare train", 5, 5)
+        self.assertIsNone(result["error"], result)
+        self.assertEqual(len(result["results"]), 1)
+        self.assertEqual(result["results"][0]["url"], "https://example.org/files/rare-train-footage.mp4")
+        self.assertEqual(result["results"][0]["engine"], "commoncrawl")
+        self.assertIn("status%3A200", web.calls[0]["url"])
+
+        gdelt = {"articles": [{"title": "GDELT hit", "url": "https://example.org/news", "seendate": "20261221T100000Z", "domain": "example.org", "language": "English", "sourcecountry": "United States"}]}
+        web = FakeWeb([("https://api.gdeltproject.org/api/v2/doc/doc*", make_response("https://api.gdeltproject.org/api/v2/doc/doc", gdelt, "application/json"))])
+        with mock.patch.object(research, "_http_request", web):
+            result = research.run_search_provider({"name": "gdelt"}, "rare train", 5, 5)
+        self.assertIsNone(result["error"], result)
+        self.assertEqual(result["results"][0]["engine"], "gdelt")
+        self.assertIn("example.org", result["results"][0]["snippet"])
+        self.assertIn("query=rare+train", web.calls[0]["url"])
+
+    def test_aggressive_html_search_parses_redirect_links_and_reports_errors(self):
+        html_body = """<html><body>
+        <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Frare-film">Rare film result</a>
+        <a class="result__a" href="https://example.org/second">Second result</a>
+        <a href="/settings">Internal</a>
+        </body></html>"""
+        web = FakeWeb([("https://search.example.test/html*", make_response("https://search.example.test/html", html_body, "text/html"))])
+        with mock.patch.object(research, "_http_request", web):
+            result = research.run_search_provider(
+                {"name": "aggressive_html", "base_url": "https://search.example.test/html"}, "rare film", 5, 5
+            )
+        self.assertIsNone(result["error"], result)
+        self.assertEqual([row["url"] for row in result["results"]], ["https://example.org/rare-film", "https://example.org/second"])
+        self.assertEqual(result["results"][0]["title"], "Rare film result")
+        self.assertTrue(all(row["engine"] == "aggressive_html" for row in result["results"]))
+        anti_bot = make_response(
+            "https://search.example.test/html", "<html><body>Anomaly detected</body></html>", "text/html", status=202,
+        )
+        web2 = FakeWeb([("https://search.example.test/html*", anti_bot)])
+        with mock.patch.object(research, "_http_request", web2):
+            blocked = research.run_search_provider(
+                {"name": "aggressive_html", "base_url": "https://search.example.test/html"}, "rare film", 5, 5
+            )
+        self.assertEqual(blocked["results"], [])
+        self.assertIn("anti-bot", blocked["error"])
+        self.assertIn("not bypassed", blocked["error"])
 
     def test_provider_errors_are_returned_not_raised(self):
         web = FakeWeb([("https://searx.example.org/search*", make_response("", "not json", "text/html"))])
@@ -2820,6 +3012,27 @@ class FindResearchTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(run_mock.call_args.kwargs["entity_override"], "Apollo 11")
         self.assertTrue(run_mock.call_args.kwargs["probe_probable_official"])
+        self.assertFalse(run_mock.call_args.kwargs["allow_probable_official_downloads"])
+        args_opt = parser.parse_args([
+            "find", "Apollo 11", "--research", "--probe-probable-official",
+            "--allow-probable-official-downloads", "--json",
+        ])
+        args_opt.sources = ["wikimedia"]
+        with mock.patch.object(sa, "run_find", return_value=minimal) as run_mock2, contextlib.redirect_stdout(io.StringIO()):
+            code = sa.cmd_find(args_opt)
+        self.assertEqual(code, 0)
+        self.assertTrue(run_mock2.call_args.kwargs["allow_probable_official_downloads"])
+        research_parser = sa.build_parser()
+        args_research = research_parser.parse_args([
+            "research", "Apollo 11", "--probe-probable-official",
+            "--allow-probable-official-downloads", "--json",
+        ])
+        fake_payload = {"subject": "Apollo 11", "entity": {}, "sources": [], "sites": [], "candidates": [], "download_candidates": [], "errors": [], "leads": [], "stats": {}}
+        with mock.patch.object(sa.research, "research", return_value=fake_payload) as research_mock, contextlib.redirect_stdout(io.StringIO()):
+            code = sa.cmd_research(args_research)
+        self.assertEqual(code, 0)
+        self.assertTrue(research_mock.call_args.kwargs["probe_probable_official"])
+        self.assertTrue(research_mock.call_args.kwargs["allow_probable_official_downloads"])
 
     def test_render_find_markdown_research_only_payload(self):
         payload = {
