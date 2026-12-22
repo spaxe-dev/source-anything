@@ -49,6 +49,41 @@ helmet  | confidence 0.956 | Mercedes-AMG PETRONAS F1 Team | "Unboxing F1: Lewis
 
 Deep status `no_data` simply means no chapters/English captions were found; confidence is unchanged rather than penalized.
 
+**Visual verification — real sampled frames + contact sheet + recorded review.**
+
+`sa.py download` (and `find --download`) automatically extracts six sampled frames into a contact sheet when ffmpeg/ffprobe are on `PATH`; `sa.py preview URL` does the same before download by sampling short low-res preview segments. The JPEG was opened and inspected by the agent; `review` stored the verdict and contact-sheet SHA-256:
+
+```bash
+python3 skills/source-anything/scripts/sa.py download "https://www.youtube.com/watch?v=hzApsIPHRwo" \
+  --out /tmp/sa-visual-demo --max-height 360 --max-duration 120
+```
+
+```text
+[saved] 2,873,948 bytes -> previews/watch-footage-from-the-1969-apollo-11-mo-21dd68/contact-sheet.jpg
+visual: evidence_type=video_frames, frame_count=6, decoded 640x360 h264/aac
+mechanical: brightness 62.73, detail 7.39, motion 36.53, pillarbox 22.9%,
+            warning "pillarbox bars detected (~23% of frame width)"
+```
+
+What the six frames actually showed: 1969 Apollo 11 archive footage — crew in suits, spacecraft/launch hardware, and an astronaut on the lunar surface with a flag. Also visible: an AP Archive watermark (top-left), a "CAPE CANAVERAL, FLORIDA / JULY 16TH 1969" caption, and ~23% pillarbox bars. The metadata/quota alone would not have revealed the watermark or bars.
+
+```bash
+python3 skills/source-anything/scripts/sa.py review /tmp/sa-visual-demo \
+  --verdict pass --reviewer parent-agent \
+  --matches "1969 Apollo 11 archive footage: crew in suits, spacecraft/launch hardware, astronaut on lunar surface with flag" \
+  --notes "Frames match the subject; visible AP Archive watermark, July 16 1969 caption, and ~23% pillarbox bars — crop/credit before use."
+```
+
+```text
+Recorded visual review ...: pass (6 frame(s), sheet sha256 02e5d44bad7e…).
+CREDITS.md:
+- **Contact sheet:** `previews/watch-footage-from-the-1969-apollo-11-mo-21dd68/contact-sheet.jpg` (...)
+- **Visual review:** pass (...) — matches: ... — notes: ...
+- **Visual warnings:** pillarbox bars detected (~23% of frame width)
+```
+
+`sa.py preview URL` also works before downloading: it sampled real frames from three short low-resolution preview segments of the same video and mechanically flagged the same pillarbox bars. A `thumbnail_only` fallback is labelled as uploader artwork, not frame evidence, and cannot receive a `pass` verdict.
+
 **Editor-ready download + structured licence signal.**
 
 ```bash

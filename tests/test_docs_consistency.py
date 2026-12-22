@@ -273,7 +273,7 @@ class CliHelpFlagTests(unittest.TestCase):
     def test_undocumented_flag_is_reported(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self._stub_repo(root, "Commands: find download inspect doctor research. Flags: --json --pack --kind --timeout\n")
+            self._stub_repo(root, "Commands: find download inspect doctor research preview review. Flags: --json --pack --kind --timeout\n")
             result = check_docs.check_cli_help_flags(root)
             self.assertFalse(result["ok"])
             joined = " ".join(result["details"])
@@ -284,7 +284,7 @@ class CliHelpFlagTests(unittest.TestCase):
     def test_all_flags_and_commands_documented_pass(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self._stub_repo(root, "find download inspect doctor research --json --pack --new-flag --kind --timeout\n")
+            self._stub_repo(root, "find download inspect doctor research preview review --json --pack --new-flag --kind --timeout\n")
             result = check_docs.check_cli_help_flags(root)
             self.assertTrue(result["ok"], result["details"])
 

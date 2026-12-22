@@ -61,6 +61,7 @@ import partial  # noqa: E402
 import research  # noqa: E402
 import scout  # noqa: E402
 import verify  # noqa: E402
+import visual  # noqa: E402
 
 VERSION = "0.3.0"
 OPEN_SOURCES = ("wikimedia", "openverse", "archive", "nasa")
@@ -1161,6 +1162,137 @@ def _warn_if_not_editor_ready(path: Any, media: dict) -> None:
             f"[sa] warning: {Path(str(path)).name}: {note}. "
             "Manifest records the actual codecs; use --transcode h264 to convert."
         )
+
+
+# --------------------------------------------------------------------------
+# visual evidence and review
+# --------------------------------------------------------------------------
+
+def _visual_preview_dir(base_dir: Path, key: str, label: Optional[str] = None) -> Path:
+    """Deterministic preview folder for one file/URL target under base_dir/previews."""
+    slug = visual.slugify(label or key, max_len=40)
+    digest = hashlib.sha1(str(key).encode("utf-8", errors="replace")).hexdigest()[:6]
+    return base_dir / "previews" / f"{slug}-{digest}"
+
+
+def _resolve_visual_path(base_dir: Path, value: Any) -> Optional[Path]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    path = Path(value).expanduser()
+    return path if path.is_absolute() else (base_dir / path)
+
+
+def _attach_visual_evidence(
+    record: dict,
+    target_dir: Path,
+    *,
+    enabled: bool = True,
+    samples: int = visual.DEFAULT_SAMPLES,
+    columns: int = visual.DEFAULT_COLUMNS,
+    frame_width: int = visual.DEFAULT_FRAME_WIDTH,
+) -> Optional[dict]:
+    """Extract real frames and a contact sheet for a downloaded file and record them.
+
+    This never fails a download: missing ffmpeg/ffprobe or an unreadable fake
+    file is recorded under entry["visual"] with needs_visual_review=true so the
+    manifest does not pretend frames were checked.
+    """
+    if not enabled or not isinstance(record, dict):
+        return None
+    entry = record.get("entry")
+    if not isinstance(entry, dict):
+        return None
+    path_value = record.get("path") or (target_dir / str(entry.get("file") or ""))
+    file_path = Path(str(path_value)).expanduser()
+    if not str(path_value) or not file_path.is_file():
+        return None
+    is_image = file_path.suffix.lower() in visual.IMAGE_EXTS
+    preview_dir = _visual_preview_dir(target_dir, str(file_path.resolve()), label=file_path.stem)
+    try:
+        evidence = visual.build_visual_evidence(
+            [file_path],
+            preview_dir,
+            base_dir=target_dir,
+            samples=1 if is_image else samples,
+            columns=1 if is_image else columns,
+            frame_width=frame_width,
+            evidence_type="image" if is_image else "video_frames",
+            frame_origin="still_image" if is_image else "local_download",
+        )
+    except Exception as exc:  # noqa: BLE001 - visual extraction must not fail a download
+        evidence = {
+            "version": visual.VISUAL_VERSION,
+            "evidence_type": "unavailable",
+            "generated_at": visual.utc_now(),
+            "error": _summarize_exception(exc, 300),
+            "warnings": ["frame evidence could not be extracted; inspect the file manually"],
+            "needs_visual_review": True,
+            "review": None,
+        }
+    entry["visual"] = evidence
+    entry["needs_visual_review"] = True
+    if evidence.get("contact_sheet"):
+        entry["contact_sheet"] = evidence["contact_sheet"]
+    record["visual"] = evidence
+    return evidence
+
+
+def _attach_visual_to_manifest(out_dir: Path, file_path: Path, evidence: dict) -> Optional[str]:
+    """If out_dir has a sources.json with this file, persist evidence into it."""
+    manifest_path = out_dir / "sources.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    assets: list = []
+    if isinstance(raw, dict) and isinstance(raw.get("assets"), list):
+        assets = raw["assets"]
+    elif isinstance(raw, list):
+        assets = raw
+    else:
+        return None
+    target = file_path.expanduser().resolve()
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        raw_file = str(asset.get("file") or "")
+        if not raw_file:
+            continue
+        candidate = Path(raw_file).expanduser()
+        if not candidate.is_absolute():
+            candidate = out_dir / candidate
+        if candidate.resolve() != target:
+            continue
+        entry = dict(asset)
+        entry["visual"] = evidence
+        entry["needs_visual_review"] = True
+        if evidence.get("contact_sheet"):
+            entry["contact_sheet"] = evidence["contact_sheet"]
+        try:
+            write_manifest(out_dir, [entry])
+        except Exception as exc:  # noqa: BLE001
+            eprint(f"[sa] warning: could not update sources.json with visual evidence: {_summarize_exception(exc, 240)}")
+            return None
+        return str(asset.get("file"))
+    return None
+
+
+def _visual_summary_line(entry: dict) -> Optional[str]:
+    info = entry.get("visual") if isinstance(entry.get("visual"), dict) else None
+    if not info:
+        return None
+    kind = str(info.get("evidence_type") or "visual")
+    if info.get("contact_sheet"):
+        sheet = str(info["contact_sheet"])
+        if info.get("review") is None:
+            return f"contact sheet: {sheet} (review pending)"
+        verdict = (info.get("review") or {}).get("verdict") or "reviewed"
+        return f"contact sheet: {sheet} (visual review: {verdict})"
+    if info.get("error"):
+        return f"visual evidence unavailable: {_one_line(info.get('error'), 160)}"
+    return f"visual evidence: {kind}"
 
 
 def _transcode_to_h264(path: Any, ffmpeg: str, *, timeout: int = 1800) -> Path:
@@ -3364,6 +3496,48 @@ def _merge_manifest_assets(assets: list[dict], entries: list[dict]) -> list[dict
     return merged
 
 
+def _visual_credit_lines(entry: dict) -> list[str]:
+    info = entry.get("visual") if isinstance(entry.get("visual"), dict) else None
+    if not info:
+        return []
+    lines: list[str] = []
+    evidence_type = str(info.get("evidence_type") or "visual")
+    sheet = info.get("contact_sheet")
+    if sheet:
+        sheet_line = f"- **Contact sheet:** `{_one_line(sheet, 220)}` ({evidence_type}"
+        if info.get("frame_count"):
+            sheet_line += f", {info.get('frame_count')} frame(s)"
+        if info.get("sheet_sha256"):
+            sheet_line += f", sheet sha256 {str(info['sheet_sha256'])[:12]}…"
+        sheet_line += ")"
+        lines.append(sheet_line)
+    elif info.get("error"):
+        lines.append(f"- **Visual evidence unavailable:** {_one_line(info.get('error'), 240)}")
+    review = info.get("review") if isinstance(info.get("review"), dict) else None
+    if review:
+        review_line = (
+            f"- **Visual review:** {review.get('verdict') or 'unknown'} "
+            f"({_one_line(review.get('reviewed_at'), 40)} by {_one_line(review.get('reviewer') or 'reviewer', 40)}; "
+            f"{review.get('frames_reviewed', 0)} frame(s), sheet sha256 {str(review.get('sheet_sha256') or '')[:12]}…)"
+        )
+        if review.get("matches"):
+            review_line += f" — matches: {_one_line(review.get('matches'), 240)}"
+        if review.get("issues"):
+            review_line += f" — issues: {_one_line(review.get('issues'), 240)}"
+        if review.get("notes"):
+            review_line += f" — notes: {_one_line(review.get('notes'), 240)}"
+        lines.append(review_line)
+    elif sheet:
+        lines.append(
+            "- **Visual review:** pending — open the contact sheet, check identity/frames/watermarks/crop, "
+            "then record a verdict with `sa.py review`."
+        )
+    warnings = [str(item) for item in (info.get("warnings") or []) if str(item).strip()]
+    if warnings:
+        lines.append("- **Visual warnings:** " + "; ".join(_one_line(item, 160) for item in warnings[:4]))
+    return lines
+
+
 def write_manifest(
     out_dir: Any,
     entries: list[dict],
@@ -3544,6 +3718,7 @@ def write_manifest(
             lines.append(f"- **Shot label:** {_one_line(asset['shot'], 120)}")
         if asset.get("section"):
             lines.append(f"- **Section:** {asset['section']}")
+        lines.extend(_visual_credit_lines(asset))
         detail = f"- **Downloaded:** {asset.get('downloaded_at', 'Unknown')} via {asset.get('method', 'Unknown')}"
         if asset.get("bytes"):
             detail += f" ({asset['bytes']} bytes)"
@@ -4766,6 +4941,7 @@ def run_find(
     archive: bool = False,
     total_mb: int = FIND_DEFAULT_TOTAL_MB,
     dry_run: bool = False,
+    contact_sheet: bool = True,
 ) -> dict:
     scout.load_project_env()
     subject, auto_shots = split_best_shots_subject(subject_arg)
@@ -5391,6 +5567,7 @@ def run_find(
                             record["thumbnail"] = thumbnail
                         record["content_type"] = entry.get("content_type")
                         record["authentic_source"] = entry.get("authentic_source")
+                        _attach_visual_evidence(record, target_dir, enabled=contact_sheet)
                         persist_entry(entry)
                         actual_bytes = record.get("entry", {}).get("bytes")
                         if not isinstance(actual_bytes, (int, float)) or isinstance(actual_bytes, bool) or actual_bytes < 0:
@@ -5653,6 +5830,7 @@ def run_find(
                     pick_reason=pick_reason,
                 )
                 record["entry"]["angle"] = open_angle
+                _attach_visual_evidence(record, target_dir, enabled=contact_sheet)
                 persist_entry(record["entry"])
                 actual_bytes = record.get("entry", {}).get("bytes")
                 if not isinstance(actual_bytes, (int, float)) or isinstance(actual_bytes, bool) or actual_bytes < 0:
@@ -5883,6 +6061,7 @@ def run_find(
                     "discovered_title": candidate.get("title"),
                     "official": candidate.get("official"),
                 }
+                _attach_visual_evidence(record, target_dir, enabled=contact_sheet)
                 persist_entry(entry)
                 actual_bytes = entry.get("bytes")
                 if not isinstance(actual_bytes, (int, float)) or isinstance(actual_bytes, bool) or actual_bytes < 0:
@@ -5978,6 +6157,9 @@ def ytdlp_probe(ytdlp: str, url: str, timeout: int = 45) -> dict:
         "title": info.get("title"),
         "uploader": info.get("uploader") or info.get("channel"),
         "duration": info.get("duration"),
+        "thumbnail": info.get("thumbnail"),
+        "width": info.get("width"),
+        "height": info.get("height"),
         "extractor": info.get("extractor_key") or info.get("extractor"),
         "license": info.get("license"),
         "license_signal": license_signal,
@@ -6246,6 +6428,9 @@ def render_download_markdown(payload: dict) -> str:
                 f"- `{item.get('path')}` — {_one_line(entry.get('title'))} — licence signal: "
                 f"{_one_line(entry.get('license'))}{_secondary_license_suffix(entry)}{_render_codec_suffix(entry)}"
             )
+            visual_line = _visual_summary_line(entry)
+            if visual_line:
+                lines.append(f"  {visual_line}")
         lines.append("")
         if payload.get("manifest"):
             lines.append(f"Provenance: `{payload['manifest']}` · Credits: `{payload.get('credits')}`")
@@ -6665,6 +6850,9 @@ def render_find_markdown(payload: dict) -> str:
                 f"- `{item.get('path')}` — [{item.get('angle')}] {_one_line(entry.get('title'))}"
                 f"{_render_codec_suffix(entry)}{picked}"
             )
+            visual_line = _visual_summary_line(entry)
+            if visual_line:
+                lines.append(f"  {visual_line}")
         if payload.get("manifest"):
             lines.append("")
             lines.append(f"Provenance: `{payload['manifest']}` · Credits: `{payload.get('credits')}`")
@@ -6719,6 +6907,7 @@ def cmd_find(args: argparse.Namespace) -> int:
             archive=bool(getattr(args, "archive", False)),
             total_mb=getattr(args, "total_mb", FIND_DEFAULT_TOTAL_MB),
             dry_run=bool(getattr(args, "dry_run", False)),
+            contact_sheet=bool(getattr(args, "contact_sheet", True)),
         )
     except ValueError as exc:
         eprint(f"[sa] {_summarize_exception(exc, 400)}")
@@ -6813,6 +7002,9 @@ def cmd_download(args: argparse.Namespace) -> int:
                 record["entry"] = entry
             entry.setdefault("angle", angle_label)
             entry.setdefault("shot", shot_label)
+            _attach_visual_evidence(
+                record, target_dir, enabled=bool(getattr(args, "contact_sheet", True))
+            )
             all_records.append(record)
             eprint(f"[sa] saved {record['path']}")
             if project_value is None:
@@ -6857,6 +7049,612 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         print(render_inspect_markdown(reports))
     if reports and all(report.get("error") for report in reports):
         return 1
+    return 0
+
+
+def _download_preview_clip_segments(
+    ytdlp: str,
+    url: str,
+    duration: Optional[float],
+    work_dir: Path,
+    *,
+    range_start: Optional[float],
+    range_end: Optional[float],
+    samples: int,
+    ffmpeg: Optional[str],
+    timeout: int = 75,
+) -> tuple[list[dict], list[str]]:
+    """Download a few bounded low-resolution preview segments for real frame sampling."""
+    errors: list[str] = []
+    if not duration or float(duration) <= 0:
+        return [], ["video duration is unknown; cannot sample preview segments"]
+    span_start = max(0.0, float(range_start or 0.0))
+    span_end = min(float(duration), float(range_end if range_end is not None else duration))
+    if span_end <= span_start:
+        return [], [
+            f"empty preview range: start {span_start:g}s is not before end {span_end:g}s "
+            f"(video duration {float(duration):g}s)"
+        ]
+    span = span_end - span_start
+    desired_windows = 3 if samples >= 5 else (2 if samples >= 3 else 1)
+    windows = min(desired_windows, max(1, int(span // 0.5) or 1))
+    clip_len = min(2.5, max(0.25, span / float(windows)))
+    if clip_len <= 0:
+        return [], ["preview window length resolved to zero"]
+    work_dir.mkdir(parents=True, exist_ok=True)
+    specs: list[dict] = []
+    for index in range(windows):
+        band_start = span_start + index * span / windows
+        band_end = span_start + (index + 1) * span / windows
+        center = (band_start + band_end) / 2.0
+        clip_start = max(span_start, min(span_end - clip_len, center - clip_len / 2.0))
+        clip_end = min(span_end, clip_start + clip_len)
+        if clip_end <= clip_start:
+            continue
+        command = [
+            ytdlp,
+            "--no-warnings",
+            "--no-playlist",
+            "--no-progress",
+            "--no-part",
+            "--socket-timeout",
+            "15",
+            "--retries",
+            "1",
+        ]
+        if ffmpeg and (Path(ffmpeg).exists() or os.path.sep in str(ffmpeg)):
+            parent = Path(ffmpeg).parent
+            if str(parent) not in ("", "."):
+                command += ["--ffmpeg-location", str(parent)]
+        command += [
+            "-f",
+            "worstvideo[height<=480][ext=mp4]/worstvideo[height<=480]/worstvideo[ext=mp4]/worstvideo/worst",
+            "--download-sections",
+            f"*{clip_start:.2f}-{clip_end:.2f}",
+            "--force-keyframes-at-cuts",
+            "--merge-output-format",
+            "mp4",
+            "-o",
+            str(work_dir / f"window-{index}.%(ext)s"),
+            url,
+        ]
+        try:
+            proc = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            errors.append(f"segment {index + 1} timed out after {timeout}s")
+            continue
+        except OSError as exc:
+            errors.append(f"segment {index + 1} could not run yt-dlp: {_summarize_exception(exc, 180)}")
+            continue
+        if proc.returncode != 0:
+            errors.append(
+                f"segment {index + 1} failed: "
+                + _summarize_ytdlp_error(proc.stderr or "", proc.stdout or "", proc.returncode)
+            )
+            continue
+        candidates = [
+            path
+            for path in sorted(work_dir.glob(f"window-{index}.*"))
+            if path.is_file() and path.suffix.lower() not in (".part", ".ytdl", ".json", ".tmp")
+            and path.stat().st_size > 0
+        ]
+        if not candidates:
+            errors.append(f"segment {index + 1} produced no media file")
+            continue
+        clip_path = candidates[0]
+        try:
+            clip_probe = visual.probe_media(clip_path, timeout=20)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"segment {index + 1} probe failed: {_summarize_exception(exc, 160)}")
+            continue
+        clip_duration = clip_probe.get("duration") or (clip_end - clip_start)
+        if not clip_duration or float(clip_duration) <= 0:
+            errors.append(f"segment {index + 1} had no readable duration")
+            continue
+        specs.append(
+            {
+                "path": str(clip_path),
+                "start": 0.0,
+                "end": float(clip_duration),
+                "offset": round(clip_start, 3),
+                "label": f"preview {clip_start:.1f}-{clip_end:.1f}s",
+            }
+        )
+    return specs, errors
+
+
+def _preview_remote_target(
+    target: str,
+    out_dir: Path,
+    *,
+    samples: int,
+    columns: int,
+    frame_width: int,
+    start: Optional[float],
+    end: Optional[float],
+    thumbnail_only: bool,
+    allow_install: bool,
+    ytdlp: Optional[str],
+    ffmpeg: Optional[str],
+    ffprobe: Optional[str],
+    timeout: int,
+) -> dict:
+    result: dict = {
+        "target": target,
+        "kind": None,
+        "title": None,
+        "visual": None,
+        "contact_sheet": None,
+        "attached_to_manifest": None,
+        "error": None,
+    }
+    parsed = urllib.parse.urlsplit(target)
+    direct_error: Optional[str] = None
+    if _looks_media(target) and not thumbnail_only:
+        preview_dir = _visual_preview_dir(
+            out_dir, target, label=Path(parsed.path).stem or parsed.netloc
+        )
+        try:
+            evidence = visual.build_visual_evidence(
+                [target],
+                preview_dir,
+                base_dir=out_dir,
+                samples=samples,
+                columns=columns,
+                frame_width=frame_width,
+                start=start,
+                end=end,
+                ffmpeg=ffmpeg,
+                ffprobe=ffprobe,
+                timeout=timeout,
+                evidence_type="video_frames",
+                frame_origin="remote_direct_url",
+                source_metadata={"url": target},
+            )
+        except Exception as exc:  # noqa: BLE001
+            direct_error = _summarize_exception(exc, 300)
+        else:
+            result["kind"] = "direct_url"
+            result["title"] = Path(parsed.path).name or parsed.netloc or target
+            result["visual"] = evidence
+            sheet = _resolve_visual_path(out_dir, evidence.get("contact_sheet"))
+            result["contact_sheet"] = str(sheet) if sheet else None
+            return result
+
+    ytdlp_bin = ytdlp if ytdlp is not None else find_ytdlp(allow_install=allow_install)
+    if not ytdlp_bin:
+        message = "yt-dlp is not available for player/page URLs"
+        if direct_error:
+            message += f"; direct URL frame extraction also failed: {direct_error}"
+        result["error"] = message
+        return result
+    try:
+        probe = ytdlp_probe(ytdlp_bin, target, timeout=min(max(10, timeout), 45))
+    except Exception as exc:  # noqa: BLE001
+        probe = {"error": _summarize_exception(exc, 300)}
+    if probe.get("error"):
+        message = f"could not resolve video metadata: {probe['error']}"
+        if direct_error:
+            message += f"; direct URL frame extraction also failed: {direct_error}"
+        result["error"] = message
+        return result
+
+    title = _one_line(
+        probe.get("title") or Path(parsed.path).stem or parsed.netloc or target, 160
+    )
+    result["kind"] = "yt_dlp_url"
+    result["title"] = title
+    duration = probe.get("duration")
+    preview_dir = _visual_preview_dir(out_dir, target, label=title)
+    source_metadata = {
+        "title": title,
+        "webpage_url": probe.get("webpage_url") or target,
+        "duration": duration,
+        "extractor": probe.get("extractor"),
+    }
+    thumb_info: Optional[dict] = None
+    thumb_warnings: list[str] = []
+    thumb_url = probe.get("thumbnail")
+    if isinstance(thumb_url, str) and thumb_url.strip():
+        try:
+            thumb_info = visual.fetch_thumbnail(
+                thumb_url.strip(), preview_dir, timeout=min(30, max(10, timeout))
+            )
+        except Exception as exc:  # noqa: BLE001
+            thumb_warnings.append(f"thumbnail fetch failed: {_summarize_exception(exc, 180)}")
+
+    clip_errors: list[str] = []
+    if not thumbnail_only and ffmpeg and ffprobe and duration:
+        try:
+            with tempfile.TemporaryDirectory(prefix="sa-preview-clips-") as tmp:
+                clip_specs, clip_errors = _download_preview_clip_segments(
+                    ytdlp_bin,
+                    target,
+                    duration,
+                    Path(tmp),
+                    range_start=start,
+                    range_end=end,
+                    samples=samples,
+                    ffmpeg=ffmpeg,
+                    timeout=min(90, max(30, timeout)),
+                )
+                if clip_specs:
+                    clip_warnings = [
+                        "sampled from low-resolution preview segments (≤480p), not the full-quality file"
+                    ]
+                    if clip_errors:
+                        clip_warnings.append(
+                            f"{len(clip_errors)} preview segment(s) failed: {clip_errors[0]}"
+                        )
+                    evidence = visual.build_visual_evidence(
+                        clip_specs,
+                        preview_dir,
+                        base_dir=out_dir,
+                        samples=samples,
+                        columns=columns,
+                        frame_width=frame_width,
+                        ffmpeg=ffmpeg,
+                        ffprobe=ffprobe,
+                        timeout=timeout,
+                        evidence_type="video_frames",
+                        frame_origin="remote_lowres_preview_clips",
+                        warnings=clip_warnings,
+                        source_metadata=source_metadata,
+                    )
+                    if thumb_info:
+                        evidence["thumbnail"] = visual._rel_path(Path(thumb_info["path"]), out_dir)
+                    result["visual"] = evidence
+                    sheet = _resolve_visual_path(out_dir, evidence.get("contact_sheet"))
+                    result["contact_sheet"] = str(sheet) if sheet else None
+                    if clip_errors:
+                        result["preview_segment_errors"] = clip_errors[:3]
+                    return result
+        except Exception as exc:  # noqa: BLE001
+            clip_errors.append(_summarize_exception(exc, 240))
+
+    if thumb_info:
+        try:
+            warnings_list = list(thumb_warnings)
+            if clip_errors:
+                warnings_list.append(
+                    f"preview segments failed ({clip_errors[0]}); using uploader thumbnail only"
+                )
+            elif thumbnail_only:
+                warnings_list.append("requested --thumbnail-only")
+            elif not (ffmpeg and ffprobe):
+                warnings_list.append("ffmpeg/ffprobe unavailable; using uploader thumbnail only")
+            else:
+                warnings_list.append("no preview segments could be sampled; using uploader thumbnail only")
+            evidence = visual.build_visual_evidence(
+                [thumb_info["path"]],
+                preview_dir,
+                base_dir=out_dir,
+                samples=1,
+                columns=1,
+                frame_width=frame_width,
+                ffmpeg=ffmpeg,
+                ffprobe=ffprobe,
+                timeout=timeout,
+                evidence_type="thumbnail_only",
+                frame_origin="uploader_thumbnail",
+                warnings=warnings_list,
+                source_metadata=source_metadata,
+            )
+            evidence["thumbnail"] = visual._rel_path(Path(thumb_info["path"]), out_dir)
+            result["visual"] = evidence
+            sheet = _resolve_visual_path(out_dir, evidence.get("contact_sheet"))
+            result["contact_sheet"] = str(sheet) if sheet else None
+            if clip_errors:
+                result["preview_segment_errors"] = clip_errors[:3]
+            return result
+        except Exception as exc:  # noqa: BLE001
+            clip_errors.append(f"thumbnail evidence failed: {_summarize_exception(exc, 200)}")
+    detail = "; ".join(clip_errors[:2]) or "no preview segments or thumbnail could be fetched"
+    result["error"] = f"could not extract preview frames or thumbnail: {detail}"
+    return result
+
+
+def _preview_target(
+    target: str,
+    out_dir: Path,
+    *,
+    samples: int,
+    columns: int,
+    frame_width: int,
+    start: Optional[float],
+    end: Optional[float],
+    thumbnail_only: bool,
+    allow_install: bool,
+    ytdlp: Optional[str],
+    ffmpeg: Optional[str],
+    ffprobe: Optional[str],
+    timeout: int = 90,
+) -> dict:
+    raw = str(target or "").strip()
+    result: dict = {
+        "target": raw,
+        "kind": None,
+        "title": None,
+        "visual": None,
+        "contact_sheet": None,
+        "attached_to_manifest": None,
+        "error": None,
+    }
+    local = Path(raw).expanduser()
+    if local.exists() and local.is_dir():
+        result["error"] = f"target is a directory, not a media file: {local}"
+        return result
+    if local.is_file():
+        resolved = local.resolve()
+        is_image = resolved.suffix.lower() in visual.IMAGE_EXTS
+        result["kind"] = "local_file"
+        result["title"] = resolved.name
+        preview_dir = _visual_preview_dir(
+            out_dir, str(resolved), label=resolved.stem
+        )
+        try:
+            evidence = visual.build_visual_evidence(
+                [resolved],
+                preview_dir,
+                base_dir=out_dir,
+                samples=1 if is_image else samples,
+                columns=1 if is_image else columns,
+                frame_width=frame_width,
+                start=None if is_image else start,
+                end=None if is_image else end,
+                ffmpeg=ffmpeg,
+                ffprobe=ffprobe,
+                timeout=timeout,
+                evidence_type="image" if is_image else "video_frames",
+                frame_origin="still_image" if is_image else "local_file",
+            )
+        except Exception as exc:  # noqa: BLE001
+            result["error"] = _summarize_exception(exc, 400)
+            return result
+        result["visual"] = evidence
+        sheet = _resolve_visual_path(out_dir, evidence.get("contact_sheet"))
+        result["contact_sheet"] = str(sheet) if sheet else None
+        result["attached_to_manifest"] = _attach_visual_to_manifest(out_dir, resolved, evidence)
+        return result
+    if not _is_http_url(raw):
+        result["error"] = "target is not an existing local file or an http(s) URL"
+        return result
+    return _preview_remote_target(
+        raw,
+        out_dir,
+        samples=samples,
+        columns=columns,
+        frame_width=frame_width,
+        start=start,
+        end=end,
+        thumbnail_only=thumbnail_only,
+        allow_install=allow_install,
+        ytdlp=ytdlp,
+        ffmpeg=ffmpeg,
+        ffprobe=ffprobe,
+        timeout=timeout,
+    )
+
+
+def render_preview_markdown(payload: dict) -> str:
+    results = payload.get("targets") or []
+    lines = [f"## Visual evidence ({len(results)} target(s))", ""]
+    for result in results:
+        title = result.get("title") or result.get("target") or "target"
+        if result.get("error"):
+            lines.append(
+                f"- **{_one_line(title, 160)}** (`{_one_line(result.get('target'), 160)}`) — "
+                f"error: {_one_line(result.get('error'), 360)}"
+            )
+            continue
+        info = result.get("visual") if isinstance(result.get("visual"), dict) else {}
+        bits = [
+            f"`{result.get('kind') or 'target'}`",
+            str(info.get("evidence_type") or "visual"),
+            f"{info.get('frame_count', 0)} frame(s)",
+        ]
+        if info.get("sheet_sha256"):
+            bits.append(f"sheet sha256 {str(info['sheet_sha256'])[:12]}…")
+        lines.append(f"- **{_one_line(title, 160)}** — {' · '.join(bits)}")
+        sheet = result.get("contact_sheet") or info.get("contact_sheet")
+        if sheet:
+            lines.append(f"  contact sheet: `{sheet}`")
+        if result.get("attached_to_manifest"):
+            lines.append(f"  attached to sources.json asset: `{result['attached_to_manifest']}`")
+        frames = info.get("frames") or []
+        stamps = [str(frame.get("timecode")) for frame in frames if frame.get("timecode")]
+        if stamps:
+            lines.append("  frames: " + ", ".join(stamps) + " (row-major grid)")
+        mech = info.get("mechanical") if isinstance(info.get("mechanical"), dict) else {}
+        if mech.get("available"):
+            lines.append(
+                "  pixel checks: "
+                f"brightness {mech.get('mean_brightness')} · contrast {mech.get('brightness_std')} · "
+                f"detail {mech.get('mean_detail')} · motion {mech.get('mean_motion')} · "
+                f"dark-frame ratio {mech.get('dark_frame_ratio')} · "
+                f"letterbox {mech.get('letterbox_pct')}% · pillarbox {mech.get('pillarbox_pct')}%"
+            )
+        warnings = info.get("warnings") or []
+        if warnings:
+            lines.append("  warnings: " + "; ".join(_one_line(item, 180) for item in warnings))
+        if info.get("evidence_type") == "thumbnail_only":
+            lines.append(
+                "  note: uploader thumbnail only — not sampled video frames; do not treat it as frame verification."
+            )
+        if result.get("target"):
+            lines.append(f"  target: {_one_line(result.get('target'), 220)}")
+        lines.append(
+            "  review: open the contact-sheet image and inspect it (entity/person, kit/year, watermark, "
+            "crop/bars, odd frames); after download record `sa.py review ... --verdict pass|reject|uncertain`."
+        )
+        lines.append("")
+    lines.append(
+        "Mechanical pixel checks are objective warnings only (black/static/low-detail/bars), not identity "
+        "or quality approval. The CLI has no semantic vision model: an agent or person must look at the "
+        "contact sheet."
+    )
+    return "\n".join(lines).rstrip()
+
+
+def cmd_preview(args: argparse.Namespace) -> int:
+    samples = int(getattr(args, "samples", visual.DEFAULT_SAMPLES))
+    columns = int(getattr(args, "columns", visual.DEFAULT_COLUMNS))
+    frame_width = int(getattr(args, "frame_width", visual.DEFAULT_FRAME_WIDTH))
+    if not 1 <= samples <= visual.MAX_SAMPLES:
+        eprint(f"[sa] --samples must be between 1 and {visual.MAX_SAMPLES}")
+        return 2
+    if not 1 <= columns <= visual.MAX_COLUMNS:
+        eprint(f"[sa] --columns must be between 1 and {visual.MAX_COLUMNS}")
+        return 2
+    if not visual.MIN_FRAME_WIDTH <= frame_width <= visual.MAX_FRAME_WIDTH:
+        eprint(
+            f"[sa] --frame-width must be between {visual.MIN_FRAME_WIDTH} and {visual.MAX_FRAME_WIDTH}"
+        )
+        return 2
+    start = getattr(args, "start", None)
+    end = getattr(args, "end", None)
+    if start is not None or end is not None:
+        if start is not None and start < 0:
+            eprint("[sa] --start must be zero or positive")
+            return 2
+        if start is not None and end is not None and end <= start:
+            eprint("[sa] --end must be greater than --start")
+            return 2
+    out_dir = Path(args.out).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    allow_install = not bool(getattr(args, "no_install", False))
+    ytdlp = None
+    ffmpeg = find_ffmpeg()
+    ffprobe = shutil.which("ffprobe")
+    results = []
+    for target in args.targets:
+        eprint(f"[sa] previewing {target} ...")
+        results.append(
+            _preview_target(
+                target,
+                out_dir,
+                samples=samples,
+                columns=columns,
+                frame_width=frame_width,
+                start=start,
+                end=end,
+                thumbnail_only=bool(getattr(args, "thumbnail_only", False)),
+                allow_install=allow_install,
+                ytdlp=ytdlp,
+                ffmpeg=ffmpeg,
+                ffprobe=ffprobe,
+            )
+        )
+    payload = {
+        "out_dir": str(out_dir),
+        "targets": results,
+        "errors": [
+            {"target": item.get("target"), "message": item.get("error")}
+            for item in results
+            if item.get("error")
+        ],
+    }
+    if args.json:
+        print_json(payload)
+    else:
+        print(render_preview_markdown(payload))
+    if results and all(item.get("error") for item in results):
+        return 1
+    return 0
+
+
+def cmd_review(args: argparse.Namespace) -> int:
+    raw_path = Path(args.target).expanduser()
+    if raw_path.is_file():
+        out_dir = raw_path.parent.resolve()
+        file_filter: Optional[str] = raw_path.name
+    else:
+        out_dir = raw_path.resolve()
+        file_filter = getattr(args, "file", None)
+    manifest_path = out_dir / "sources.json"
+    if not manifest_path.is_file():
+        eprint(f"[sa] no sources.json found in {out_dir}; review needs a downloaded asset there")
+        return 2
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError) as exc:
+        eprint(f"[sa] could not read {manifest_path}: {_summarize_exception(exc, 240)}")
+        return 1
+    assets: list = []
+    if isinstance(raw, dict) and isinstance(raw.get("assets"), list):
+        assets = [item for item in raw["assets"] if isinstance(item, dict)]
+    elif isinstance(raw, list):
+        assets = [item for item in raw if isinstance(item, dict)]
+    if not assets:
+        eprint(f"[sa] {manifest_path} has no assets to review")
+        return 2
+    matches: list[dict] = []
+    if file_filter:
+        for asset in assets:
+            asset_file = str(asset.get("file") or "")
+            if asset_file == file_filter or Path(asset_file).name == Path(file_filter).name:
+                matches.append(asset)
+    elif len(assets) == 1:
+        matches = [assets[0]]
+    if not matches:
+        names = ", ".join(str(asset.get("file") or "?") for asset in assets[:8])
+        if not file_filter:
+            eprint(f"[sa] multiple assets in {manifest_path}; pass --file (one of: {names})")
+        else:
+            eprint(f"[sa] no asset named {file_filter!r} in {manifest_path} (available: {names})")
+        return 2
+    entry = dict(matches[0])
+    visual_info = entry.get("visual")
+    if not isinstance(visual_info, dict) or not visual_info.get("contact_sheet"):
+        eprint(
+            f"[sa] {entry.get('file') or file_filter} has no visual evidence yet; run "
+            f"`sa.py preview \"{out_dir / str(entry.get('file') or '')}\" --out \"{out_dir}\"` first"
+        )
+        return 2
+    try:
+        updated_visual = visual.record_review(
+            visual_info,
+            base_dir=out_dir,
+            verdict=args.verdict,
+            notes=getattr(args, "notes", None),
+            matches=getattr(args, "matches", None),
+            issues=getattr(args, "issues", None),
+            reviewer=getattr(args, "reviewer", None),
+        )
+    except (visual.VisualError, ValueError) as exc:
+        eprint(f"[sa] {_summarize_exception(exc, 300)}")
+        return 2
+    entry["visual"] = updated_visual
+    entry["needs_visual_review"] = bool(updated_visual.get("needs_visual_review"))
+    try:
+        new_manifest, credits_path = write_manifest(out_dir, [entry])
+    except Exception as exc:  # noqa: BLE001
+        eprint(f"[sa] visual review could not be written to manifest: {_summarize_exception(exc, 300)}")
+        return 1
+    payload = {
+        "out_dir": str(out_dir),
+        "manifest": str(new_manifest),
+        "credits": str(credits_path),
+        "file": entry.get("file"),
+        "needs_visual_review": bool(entry.get("needs_visual_review")),
+        "visual": updated_visual,
+    }
+    if args.json:
+        print_json(payload)
+    else:
+        review = updated_visual.get("review") or {}
+        print(
+            f"Recorded visual review for `{entry.get('file')}`: {review.get('verdict')} "
+            f"({review.get('frames_reviewed', 0)} frame(s), sheet sha256 "
+            f"{str(review.get('sheet_sha256') or '')[:12]}…). Manifest: {new_manifest}"
+        )
     return 0
 
 
@@ -6961,6 +7759,8 @@ def build_parser() -> argparse.ArgumentParser:
         "  sa.py download https://example.com/article --embedded\n"
         "  sa.py download https://example.com/js-player --render --limit 2\n"
         "  sa.py download https://cdn.example.org/clip.mp4 --source-page https://example.com/article\n"
+        "  sa.py preview \"https://www.youtube.com/watch?v=ID\" --out previews\n"
+        "  sa.py review footage/out --file clip.mp4 --verdict pass --matches \"raw moonwalk footage\"\n"
         "  sa.py doctor --install\n"
         "  sa.py doctor --check-stock\n"
     )
@@ -7001,6 +7801,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_find.add_argument("--max-mb", type=int, default=DEFAULT_MAX_MB, metavar="N", help="max file size in MB for downloads (direct and yt-dlp); 0 = unlimited (default: 0; same for download)")
     p_find.add_argument("--total-mb", type=int, default=FIND_DEFAULT_TOTAL_MB, metavar="N", help="total size budget in MB across find auto-downloads (projected before fetching, actual bytes counted); over-budget candidates are skipped with projected bytes; 0 = unlimited (default: 500; explicit `download` remains unlimited)")
     p_find.add_argument("--dry-run", action="store_true", help="plan find auto-download selections, projected sizes and skip reasons without downloading media or writing files")
+    p_find.add_argument("--no-contact-sheet", dest="contact_sheet", action="store_false", default=True, help="skip automatic real-frame contact sheets for downloaded files (default: extract frames + contact sheet when ffmpeg/ffprobe are on PATH; see `sa.py preview`)")
     p_find.add_argument("--archive", action="store_true", help="treat the request as historical/archive footage: auto --min-height defaults to 480 and open ranking prefers originals over reuploads")
     p_find.add_argument("--min-confidence", type=float, default=None, metavar="X", help="minimum confidence (0-1) for --download auto-selection; lower candidates stay listed but are skipped; 0 disables (default: auto — 0.60 entity/news/sport, 0.42 generic/b-roll; explicit value overrides)")
     p_find.add_argument("--min-height", type=parse_min_height, default=verify.AUTO_MIN_HEIGHT, metavar="P|auto", help="source-height gate for --download and --download-open auto-selection (known heights below stay listed but are skipped by --download/--download-open; unknown heights pass with a note); 'auto' = 1080px for modern requests, 480px for historical/archive requests (years <= 1995, archive terms, --archive) or archive-institution sources; explicit P overrides, 0 disables (default: auto)")
@@ -7067,6 +7868,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_download.add_argument("--max-mb", type=int, default=DEFAULT_MAX_MB, metavar="N", help="max file size in MB for downloads (direct and yt-dlp); 0 = unlimited (default: 0; same for find)")
     p_download.add_argument("--max-duration", type=int, default=DOWNLOAD_DEFAULT_MAX_DURATION, metavar="SECONDS", help="reject downloads longer than this and remove the file; with --section the clip length is checked; 0 = no limit (download default: 0 for explicit URLs; find defaults to 1800 for auto-downloads)")
     p_download.add_argument("--transcode", choices=("h264",), default=None, help="transcode downloads that are not H.264/AAC MP4 with ffmpeg (off by default; needs ffmpeg and ffprobe)")
+    p_download.add_argument("--no-contact-sheet", dest="contact_sheet", action="store_false", default=True, help="skip automatic real-frame contact sheets after downloads (default: extract frames + contact sheet when ffmpeg/ffprobe are on PATH; see `sa.py preview`)")
     p_download.add_argument("--limit", type=int, default=1, metavar="N", help="with --embedded or --render, download up to N embedded candidates (default: 1)")
     p_download.add_argument("--no-install", action="store_true", help="do not auto-install yt-dlp if missing")
     p_download.add_argument("--json", action="store_true", help="emit machine-readable JSON (progress goes to stderr)")
@@ -7085,6 +7887,47 @@ def build_parser() -> argparse.ArgumentParser:
     p_inspect.add_argument("--render-backend", choices=browser_fetch.BACKENDS, default=None, metavar="NAME", help=render_backend_help)
     p_inspect.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     p_inspect.set_defaults(func=cmd_inspect)
+
+    p_preview = sub.add_parser(
+        "preview",
+        help="extract real frames and a contact sheet for visual verification",
+        description=(
+            "Extract real decoded frames into timestamped JPEGs and a contact sheet, plus mechanical pixel checks "
+            "(black/static/low-detail/letterbox). Works on local files, direct media URLs, and yt-dlp-supported video "
+            "URLs (Downloads a few low-resolution preview segments when ffmpeg+yt-dlp are available; falls back to "
+            "the uploader thumbnail with a clear warning). The agent/person must still open and inspect the sheet."
+        ),
+    )
+    p_preview.add_argument("targets", nargs="+", metavar="TARGET", help="local video/image file, direct media URL, or yt-dlp-supported video URL")
+    p_preview.add_argument("--out", default="previews", help="output directory for contact sheets and frames (default: previews)")
+    p_preview.add_argument("--samples", type=int, default=visual.DEFAULT_SAMPLES, metavar="N", help="frames to sample per sheet, 1-12 (default: 6)")
+    p_preview.add_argument("--columns", type=int, default=visual.DEFAULT_COLUMNS, metavar="N", help="contact-sheet columns, 1-4 (default: 3)")
+    p_preview.add_argument("--frame-width", type=int, default=visual.DEFAULT_FRAME_WIDTH, metavar="PX", help="width of each extracted frame in pixels, 160-960 (default: 320)")
+    p_preview.add_argument("--start", type=float, default=None, metavar="SECONDS", help="start of the range to sample (default: beginning)")
+    p_preview.add_argument("--end", type=float, default=None, metavar="SECONDS", help="end of the range to sample (default: end of file/video)")
+    p_preview.add_argument("--thumbnail-only", action="store_true", help="for URLs, fetch only the uploader thumbnail/poster image and skip low-resolution preview segments")
+    p_preview.add_argument("--no-install", action="store_true", help="do not auto-install yt-dlp if missing")
+    p_preview.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    p_preview.set_defaults(func=cmd_preview)
+
+    p_review = sub.add_parser(
+        "review",
+        help="record a visual verdict after inspecting a downloaded asset's contact sheet",
+        description=(
+            "Record the agent/person's visual verdict (pass, reject or uncertain) for a downloaded asset in "
+            "sources.json/CREDITS.md. Requires existing visual evidence from a post-download contact sheet or "
+            "`sa.py preview`; verifies the contact-sheet sha256 so a review cannot be attached to changed frames."
+        ),
+    )
+    p_review.add_argument("target", metavar="OUT_OR_FILE", help="downloaded media file, or output directory containing sources.json")
+    p_review.add_argument("--file", metavar="FILE", default=None, help="asset file name inside sources.json (required when the folder has multiple assets)")
+    p_review.add_argument("--verdict", choices=visual.VALID_VERDICTS, required=True, help="visual verdict after inspecting the contact sheet")
+    p_review.add_argument("--matches", metavar="TEXT", default=None, help="what the frames actually show (subject/kit/year/angle) when the verdict is pass")
+    p_review.add_argument("--issues", metavar="TEXT", default=None, help="visible problems found (wrong entity, watermark, wrong year, blurred/static, bars); needed for reject/uncertain")
+    p_review.add_argument("--notes", metavar="TEXT", default=None, help="additional review notes")
+    p_review.add_argument("--reviewer", metavar="NAME", default=None, help="reviewer label recorded in the manifest (default: agent)")
+    p_review.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    p_review.set_defaults(func=cmd_review)
 
     p_doctor = sub.add_parser("doctor", help="check Python, yt-dlp, ffmpeg and optional stock keys", description="Check the local toolchain and optional stock-key setup.")
     p_doctor.add_argument("--install", action="store_true", help="install yt-dlp into the cache if it is missing")

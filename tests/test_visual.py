@@ -1,0 +1,810 @@
+#!/usr/bin/env python3
+# Copyright 2026 Source Anything contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Offline tests for real-frame visual evidence, pixel checks and review records."""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "skills" / "source-anything" / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import sa  # noqa: E402
+import visual  # noqa: E402
+
+W, H = visual.ANALYSIS_WIDTH, visual.ANALYSIS_HEIGHT
+
+
+def _frame(*, value: int = 128, gradient: bool = False, top_black: int = 0, bottom_black: int = 0) -> bytes:
+    pixels = bytearray(W * H)
+    for y in range(H):
+        for x in range(W):
+            if y < top_black or y >= H - bottom_black:
+                pixels[y * W + x] = 0
+            elif gradient:
+                pixels[y * W + x] = (x * 3 + y * 2 + value) % 256
+            else:
+                pixels[y * W + x] = value
+    return bytes(pixels)
+
+
+def _write_sheet(path: Path, content: bytes = b"fake-jpeg-contact-sheet") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+
+
+class HelperTests(unittest.TestCase):
+    def test_timecode_slug_and_image_sniffing(self) -> None:
+        self.assertEqual(visual.timecode(0.25), "00:00:00.25")
+        self.assertEqual(visual.timecode(75.5), "00:01:15.50")
+        self.assertIsNone(visual.timecode(None))
+        self.assertEqual(visual.slugify("Rain & Neon — 4K/B-roll"), "rain-neon-4k-b-roll")
+        self.assertRegex(visual.visual_slug("clip.mp4"), r"^clip-mp4-[0-9a-f]{6}$")
+        self.assertEqual(visual.sniff_image_extension(b"\xff\xd8\xff\xe0" + b"0" * 20), ".jpg")
+        self.assertEqual(visual.sniff_image_extension(b"\x89PNG\r\n\x1a\n" + b"0" * 20), ".png")
+        self.assertEqual(visual.sniff_image_extension(b"RIFF0000WEBPVP8 "), ".webp")
+        self.assertIsNone(visual.sniff_image_extension(b"<html>error</html>", "text/html", "https://x/a.jpg"))
+        self.assertIsNone(visual.sniff_image_extension(b"not an image", "application/octet-stream", "https://x/a.bin"))
+
+
+class ProbeAndPixelTests(unittest.TestCase):
+    def test_probe_media_parses_streams_and_skips_attached_pic(self) -> None:
+        payload = {
+            "streams": [
+                {"codec_type": "video", "codec_name": "mjpeg", "width": 640, "height": 480, "disposition": {"attached_pic": 1}},
+                {"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080, "r_frame_rate": "30/1", "disposition": {"attached_pic": 0}},
+                {"codec_type": "audio", "codec_name": "aac", "disposition": {"attached_pic": 0}},
+            ],
+            "format": {"format_name": "mov,mp4", "duration": "12.5", "size": "1000"},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            clip = Path(tmp) / "clip.mp4"
+            clip.write_bytes(b"fake")
+            with mock.patch.object(visual, "_run", return_value=(0, json.dumps(payload), "")) as run:
+                probe = visual.probe_media(clip, ffprobe="ffprobe")
+        self.assertEqual(probe["width"], 1920)
+        self.assertEqual(probe["height"], 1080)
+        self.assertEqual(probe["duration"], 12.5)
+        self.assertEqual(probe["video_codec"], "h264")
+        self.assertEqual(probe["audio_codec"], "aac")
+        self.assertIn("ffprobe", run.call_args.args[0][0])
+
+    def test_probe_media_errors_without_video_or_on_bad_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            clip = Path(tmp) / "clip.mp4"
+            clip.write_bytes(b"fake")
+            with mock.patch.object(visual, "_run", return_value=(0, json.dumps({"streams": [{"codec_type": "audio"}]}), "")):
+                with self.assertRaises(visual.VisualError):
+                    visual.probe_media(clip, ffprobe="ffprobe")
+            with mock.patch.object(visual, "_run", return_value=(0, "not json", "")):
+                with self.assertRaises(visual.VisualError):
+                    visual.probe_media(clip, ffprobe="ffprobe")
+            with mock.patch.object(visual, "_run", return_value=(1, "", "boom")):
+                with self.assertRaises(visual.VisualError):
+                    visual.probe_media(clip, ffprobe="ffprobe")
+            with mock.patch.object(visual, "find_ffprobe", return_value=None):
+                with self.assertRaises(visual.VisualError):
+                    visual.probe_media(clip)
+
+    def test_analyze_pixels_normal_gradient(self) -> None:
+        raw = _frame(value=20, gradient=True) + _frame(value=40, gradient=True) + _frame(value=60, gradient=True)
+        with mock.patch.object(visual, "_run", return_value=(0, raw, "")):
+            result = visual.analyze_pixels("clip.mp4", duration=3.0, ffmpeg="ffmpeg")
+        self.assertTrue(result["available"])
+        self.assertEqual(result["frames_analyzed"], 3)
+        self.assertGreater(result["mean_detail"], visual.ANALYSIS_DETAIL_THRESHOLD)
+        self.assertGreater(result["mean_motion"], 0.0)
+        self.assertEqual(result["dark_frame_ratio"], 0.0)
+        self.assertEqual(result["letterbox_pct"], 0.0)
+        self.assertNotIn("near-static frame sequence (possible freeze/static image)", result["warnings"])
+
+    def test_analyze_pixels_black_static_and_letterbox_warnings(self) -> None:
+        black = _frame(value=0)
+        with mock.patch.object(visual, "_run", return_value=(0, black * 4, "")):
+            dark = visual.analyze_pixels("black.mp4", duration=3.0, max_frames=4, ffmpeg="ffmpeg")
+        self.assertEqual(dark["dark_frame_ratio"], 1.0)
+        self.assertEqual(dark["letterbox_pct"], 0.0)
+        self.assertEqual(dark["pillarbox_pct"], 0.0)
+        self.assertTrue(any("dark/black" in item for item in dark["warnings"]))
+        self.assertTrue(any("low pixel detail" in item for item in dark["warnings"]))
+        self.assertTrue(any("near-static" in item for item in dark["warnings"]))
+
+        identical = _frame(value=100, gradient=True)
+        with mock.patch.object(visual, "_run", return_value=(0, identical * 4, "")):
+            static = visual.analyze_pixels("static.mp4", duration=3.0, max_frames=4, ffmpeg="ffmpeg")
+        self.assertEqual(static["mean_motion"], 0.0)
+        self.assertEqual(static["static_frame_ratio"], 1.0)
+        self.assertTrue(any("near-static" in item for item in static["warnings"]))
+
+        letterboxed = b"".join(
+            _frame(value=10 + index * 10, gradient=True, top_black=5, bottom_black=5)
+            for index in range(4)
+        )
+        with mock.patch.object(visual, "_run", return_value=(0, letterboxed, "")):
+            bars = visual.analyze_pixels("bars.mp4", duration=3.0, max_frames=4, ffmpeg="ffmpeg")
+        self.assertGreaterEqual(bars["letterbox_pct"], 15.0)
+        self.assertTrue(any("letterbox" in item for item in bars["warnings"]))
+
+    def test_analyze_pixels_unavailable_conditions(self) -> None:
+        with mock.patch.object(visual, "_run", return_value=(0, b"", "")):
+            empty = visual.analyze_pixels("x.mp4", duration=1.0, ffmpeg="ffmpeg")
+        self.assertFalse(empty["available"])
+        with mock.patch.object(visual, "_run", return_value=(1, b"", "decode broke")):
+            failed = visual.analyze_pixels("x.mp4", duration=1.0, ffmpeg="ffmpeg")
+        self.assertFalse(failed["available"])
+        self.assertIn("decode broke", failed["reason"])
+        with mock.patch.object(visual, "find_ffmpeg", return_value=None):
+            missing = visual.analyze_pixels("x.mp4", duration=1.0)
+        self.assertFalse(missing["available"])
+
+
+class BuildEvidenceTests(unittest.TestCase):
+    def _patch_build(self, *, frames_fail_on=None, fail_all=False, fail_timestamps=None, warnings=None, mechanical_warnings=None, probe_durations=None):
+        probes = {}
+        durations = list(probe_durations or [3.0])
+        call_index = {"probe": 0}
+
+        def fake_probe(source, **kwargs):
+            idx = call_index["probe"]
+            call_index["probe"] += 1
+            duration = durations[min(idx, len(durations) - 1)]
+            probe = {
+                "width": 640,
+                "height": 360,
+                "duration": duration,
+                "video_codec": "h264",
+                "audio_codec": "aac",
+                "r_frame_rate": "25/1",
+                "format": "mov,mp4",
+                "size_bytes": 1234,
+            }
+            probes[source] = probe
+            return probe
+
+        extract_calls = []
+
+        def fake_extract(source, dest, timestamp, **kwargs):
+            extract_calls.append((source, timestamp))
+            near_failed = bool(
+                fail_timestamps
+                and timestamp is not None
+                and any(abs(float(timestamp) - float(target)) <= 0.26 for target in fail_timestamps)
+            )
+            if fail_all or near_failed or (frames_fail_on is not None and len(extract_calls) == frames_fail_on):
+                raise visual.VisualError("boom frame")
+            Path(dest).parent.mkdir(parents=True, exist_ok=True)
+            Path(dest).write_bytes(b"frame:" + str(timestamp).encode("ascii"))
+
+        def fake_tile(frame_dir, count, sheet_path, **kwargs):
+            Path(sheet_path).write_bytes(b"sheet:" + str(count).encode("ascii"))
+            return int((count + kwargs.get("columns", 3) - 1) // kwargs.get("columns", 3))
+
+        def fake_analyze(*args, **kwargs):
+            return {
+                "available": True,
+                "method": "mock pixels",
+                "frames_analyzed": 5,
+                "mean_brightness": 120.0,
+                "brightness_std": 40.0,
+                "dark_frame_ratio": 0.0,
+                "mean_detail": 9.0,
+                "mean_motion": 2.0,
+                "static_frame_ratio": 0.0,
+                "letterbox_pct": 0.0,
+                "pillarbox_pct": 0.0,
+                "warnings": list(mechanical_warnings or []),
+            }
+
+        patches = [
+            mock.patch.object(visual, "probe_media", side_effect=fake_probe),
+            mock.patch.object(visual, "extract_frame", side_effect=fake_extract),
+            mock.patch.object(visual, "tile_frames", side_effect=fake_tile),
+            mock.patch.object(visual, "analyze_pixels", side_effect=fake_analyze),
+            mock.patch.object(visual, "find_ffmpeg", return_value="/fake/ffmpeg"),
+            mock.patch.object(visual, "find_ffprobe", return_value="/fake/ffprobe"),
+        ]
+        return patches, extract_calls
+
+    def test_build_local_video_evidence_and_relative_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            out = base / "previews" / "clip"
+            patches, calls = self._patch_build(probe_durations=[3.0], mechanical_warnings=["frame warning"])
+            for patcher in patches:
+                patcher.start()
+            try:
+                result = visual.build_visual_evidence(
+                    ["clip.mp4"], out, base_dir=base, samples=6, columns=3, frame_width=320
+                )
+            finally:
+                for patcher in reversed(patches):
+                    patcher.stop()
+            self.assertEqual(result["evidence_type"], "video_frames")
+            self.assertEqual(result["frame_count"], 6)
+            self.assertEqual(result["columns"], 3)
+            self.assertEqual(result["rows"], 2)
+            self.assertEqual(result["contact_sheet"], "previews/clip/contact-sheet.jpg")
+            self.assertEqual(result["frames"][0]["path"], "previews/clip/frame-01.jpg")
+            self.assertEqual([frame["timestamp"] for frame in result["frames"]], [0.25, 0.75, 1.25, 1.75, 2.25, 2.75])
+            self.assertEqual([frame["timecode"] for frame in result["frames"]][0], "00:00:00.25")
+            self.assertIn("frame warning", result["warnings"])
+            self.assertEqual(result["mechanical"]["frames_analyzed"], 5)
+            self.assertTrue(result["needs_visual_review"])
+            self.assertIsNone(result["review"])
+            self.assertEqual(len(calls), 6)
+
+    def test_build_sampling_range_multi_source_offsets_and_thinning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # Two preview segments, each 2s, offsets 10s and 30s; 6 samples split 3/3.
+            patches, calls = self._patch_build(probe_durations=[2.0, 2.0])
+            for patcher in patches:
+                patcher.start()
+            try:
+                result = visual.build_visual_evidence(
+                    [
+                        {"path": "segment-a.mp4", "start": 0.0, "end": 2.0, "offset": 10.0, "label": "preview 10-12s"},
+                        {"path": "segment-b.mp4", "start": 0.0, "end": 2.0, "offset": 30.0, "label": "preview 30-32s"},
+                    ],
+                    base / "out",
+                    base_dir=base,
+                    samples=6,
+                )
+            finally:
+                for patcher in reversed(patches):
+                    patcher.stop()
+            self.assertEqual(result["frame_count"], 6)
+            self.assertEqual(len(calls), 6)
+            self.assertEqual([frame["timestamp"] for frame in result["frames"]], [10.333, 11.0, 11.667, 30.333, 31.0, 31.667])
+            self.assertEqual(result["frames"][0]["source_label"], "preview 10-12s")
+            self.assertEqual(result["mechanical"]["sources_analyzed"], 2)
+            self.assertEqual(result["mechanical"]["frames_analyzed"], 10)
+
+    def test_build_partial_extraction_failure_warns_and_keeps_contiguous_frames(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            patches, _calls = self._patch_build(fail_timestamps=[1.125], probe_durations=[3.0])
+            for patcher in patches:
+                patcher.start()
+            try:
+                result = visual.build_visual_evidence(["clip.mp4"], base / "out", base_dir=base, samples=4)
+            finally:
+                for patcher in reversed(patches):
+                    patcher.stop()
+            self.assertEqual(result["frame_count"], 3)
+            self.assertEqual([frame["index"] for frame in result["frames"]], [1, 2, 3])
+            self.assertEqual([Path(frame["path"]).name for frame in result["frames"]], ["frame-01.jpg", "frame-02.jpg", "frame-03.jpg"])
+            self.assertTrue(any("skipped during extraction" in item for item in result["warnings"]))
+
+    def test_build_all_frames_failed_or_missing_ffmpeg_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            patches, _ = self._patch_build(fail_all=True, probe_durations=[3.0])
+            for patcher in patches:
+                patcher.start()
+            try:
+                with self.assertRaises(visual.VisualError):
+                    visual.build_visual_evidence(["clip.mp4"], Path(tmp) / "out", samples=1)
+            finally:
+                for patcher in reversed(patches):
+                    patcher.stop()
+        with mock.patch.object(visual, "find_ffmpeg", return_value=None):
+            with self.assertRaises(visual.VisualError):
+                visual.build_visual_evidence(["clip.mp4"], "/tmp/never", samples=1)
+
+    def test_build_thumbnail_only_warns_and_uses_single_image(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            patches, calls = self._patch_build(probe_durations=[0.04])
+            for patcher in patches:
+                patcher.start()
+            try:
+                result = visual.build_visual_evidence(
+                    [{"path": "thumb.jpg", "is_image": True}],
+                    base / "thumb-out",
+                    base_dir=base,
+                    evidence_type="thumbnail_only",
+                    samples=6,
+                )
+            finally:
+                for patcher in reversed(patches):
+                    patcher.stop()
+            self.assertEqual(result["evidence_type"], "thumbnail_only")
+            self.assertEqual(result["frame_count"], 1)
+            self.assertIsNone(result["frames"][0]["timestamp"])
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(any("thumbnail/poster only" in item for item in result["warnings"]))
+
+    def test_build_rejects_empty_or_bad_range(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(visual, "find_ffmpeg", return_value="/fake/ffmpeg"), mock.patch.object(
+                visual, "find_ffprobe", return_value="/fake/ffprobe"
+            ), mock.patch.object(
+                visual,
+                "probe_media",
+                return_value={"duration": 3.0, "width": 640, "height": 360, "video_codec": "h264", "audio_codec": "aac", "r_frame_rate": "25/1", "format": "mp4"},
+            ):
+                with self.assertRaises(visual.VisualError):
+                    visual.build_visual_evidence(["clip.mp4"], Path(tmp) / "out", start=2.0, end=1.0)
+                with self.assertRaises(visual.VisualError):
+                    visual.build_visual_evidence([], Path(tmp) / "out")
+
+
+class ReviewAndThumbnailTests(unittest.TestCase):
+    def _visual(self, base: Path) -> dict:
+        sheet = base / "contact.jpg"
+        _write_sheet(sheet)
+        return {
+            "evidence_type": "video_frames",
+            "contact_sheet": "contact.jpg",
+            "sheet_sha256": visual.sha256_file(sheet),
+            "frames": [{"index": 1}, {"index": 2}],
+            "warnings": ["letterbox"],
+            "needs_visual_review": True,
+            "review": None,
+        }
+
+    def test_record_review_pass_reject_uncertain_and_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            info = self._visual(base)
+            passed = visual.record_review(info, base_dir=base, verdict="pass", matches="raw moonwalk", notes="checked", reviewer="reviewer-a")
+            self.assertEqual(passed["review"]["verdict"], "pass")
+            self.assertFalse(passed["needs_visual_review"])
+            self.assertEqual(passed["review"]["matches"], "raw moonwalk")
+            self.assertEqual(passed["review"]["frames_reviewed"], 2)
+            self.assertEqual(info["review"], None)  # input dict not mutated
+            rejected = visual.record_review(info, base_dir=base, verdict="reject", issues="wrong year")
+            self.assertTrue(rejected["needs_visual_review"])
+            self.assertEqual(rejected["review"]["issues"], "wrong year")
+            with self.assertRaises(visual.VisualError):
+                visual.record_review(info, base_dir=base, verdict="reject")
+            with self.assertRaises(visual.VisualError):
+                visual.record_review(info, base_dir=base, verdict="maybe")
+            with self.assertRaises(visual.VisualError):
+                visual.record_review(info, base_dir=base, verdict="pass")  # pass needs matches
+            with self.assertRaises(visual.VisualError):
+                visual.record_review(dict(info, evidence_type="thumbnail_only"), base_dir=base, verdict="pass", matches="x")
+            changed = dict(info, sheet_sha256="0" * 64)
+            with self.assertRaises(visual.VisualError):
+                visual.record_review(changed, base_dir=base, verdict="pass", matches="x")
+            missing = dict(info, contact_sheet="missing.jpg")
+            with self.assertRaises(visual.VisualError):
+                visual.record_review(missing, base_dir=base, verdict="pass", matches="x")
+            with self.assertRaises(visual.VisualError):
+                visual.record_review({}, base_dir=base, verdict="pass", matches="x")
+
+    def test_fetch_thumbnail_local_server_magic_size_and_errors(self) -> None:
+        jpeg = b"\xff\xd8\xff\xe0" + b"0" * 60
+        png = b"\x89PNG\r\n\x1a\n" + b"1" * 30
+        routes = {
+            "/ok.jpg": (200, "image/jpeg", jpeg),
+            "/ok.png": (200, "application/octet-stream", png),
+            "/html": (200, "text/html", b"<html>blocked</html>"),
+            "/big.jpg": (200, "image/jpeg", b"\xff\xd8\xff" + b"x" * 200),
+            "/missing.jpg": (404, "text/plain", b"no"),
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                status, ctype, body = routes.get(self.path, (404, "text/plain", b"no"))
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                info = visual.fetch_thumbnail(base + "/ok.jpg", Path(tmp) / "thumbs")
+                self.assertEqual(info["extension"], ".jpg")
+                self.assertEqual(info["bytes"], len(jpeg))
+                self.assertEqual(Path(info["path"]).name, "thumbnail.jpg")
+                self.assertEqual(visual.sha256_file(info["path"]), hashlib.sha256(jpeg).hexdigest())
+                png_info = visual.fetch_thumbnail(base + "/ok.png", Path(tmp) / "thumbs-png")
+                self.assertEqual(png_info["extension"], ".png")
+                with self.assertRaises(visual.VisualError):
+                    visual.fetch_thumbnail(base + "/html", Path(tmp) / "thumbs")
+                with self.assertRaises(visual.VisualError):
+                    visual.fetch_thumbnail(base + "/big.jpg", Path(tmp) / "thumbs", max_bytes=50)
+                with self.assertRaises(visual.VisualError):
+                    visual.fetch_thumbnail(base + "/missing.jpg", Path(tmp) / "thumbs")
+                with self.assertRaises(visual.VisualError):
+                    visual.fetch_thumbnail("file:///etc/passwd", Path(tmp) / "thumbs")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class CertificateAndCliIntegrationTests(unittest.TestCase):
+    def _run_main(self, argv: list) -> tuple:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = sa.main(argv)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def _fake_visual(self, out_dir: Path, file_name: str = "clip.mp4") -> dict:
+        sheet_rel = f"previews/{Path(file_name).stem}/contact-sheet.jpg"
+        sheet = out_dir / sheet_rel
+        _write_sheet(sheet)
+        return {
+            "version": 1,
+            "evidence_type": "video_frames",
+            "frame_origin": "local_download",
+            "generated_at": "2026-12-22T00:00:00Z",
+            "contact_sheet": sheet_rel,
+            "frame_dir": f"previews/{Path(file_name).stem}",
+            "sheet_sha256": visual.sha256_file(sheet),
+            "sheet_bytes": sheet.stat().st_size,
+            "frame_count": 6,
+            "columns": 3,
+            "rows": 2,
+            "frames": [
+                {"index": i, "path": f"previews/{Path(file_name).stem}/frame-{i:02d}.jpg", "timestamp": i * 0.5, "timecode": f"00:00:0{i}.50", "source_label": file_name}
+                for i in range(1, 7)
+            ],
+            "media": {"width": 640, "height": 360, "duration": 3.0, "video_codec": "h264", "audio_codec": "aac", "r_frame_rate": "25/1", "format": "mp4"},
+            "mechanical": {
+                "available": True,
+                "method": "mock pixels",
+                "frames_analyzed": 6,
+                "mean_brightness": 100.0,
+                "brightness_std": 20.0,
+                "dark_frame_ratio": 0.0,
+                "mean_detail": 9.0,
+                "mean_motion": 2.0,
+                "static_frame_ratio": 0.0,
+                "letterbox_pct": 0.0,
+                "pillarbox_pct": 0.0,
+                "warnings": [],
+            },
+            "warnings": ["mock warning"],
+            "needs_visual_review": True,
+            "review": None,
+        }
+
+    def test_build_evidence_uses_relative_paths_and_review_roundtrip_in_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "footage"
+            out.mkdir()
+            clip = out / "clip.mp4"
+            clip.write_bytes(b"fake video")
+            sheet_rel = "previews/clip/contact-sheet.jpg"
+            sheet = out / sheet_rel
+            _write_sheet(sheet)
+            evidence = {
+                "version": 1,
+                "evidence_type": "video_frames",
+                "frame_origin": "local_download",
+                "generated_at": "2026-12-22T00:00:00Z",
+                "contact_sheet": sheet_rel,
+                "frame_dir": "previews/clip",
+                "sheet_sha256": visual.sha256_file(sheet),
+                "sheet_bytes": sheet.stat().st_size,
+                "frame_count": 2,
+                "columns": 2,
+                "rows": 1,
+                "frames": [
+                    {"index": 1, "path": "previews/clip/frame-01.jpg", "timestamp": 0.0, "timecode": "00:00:00.00", "source_label": "clip.mp4"},
+                    {"index": 2, "path": "previews/clip/frame-02.jpg", "timestamp": 1.0, "timecode": "00:00:01.00", "source_label": "clip.mp4"},
+                ],
+                "media": {"width": 640, "height": 360, "duration": 2.0, "video_codec": "h264", "audio_codec": "aac", "r_frame_rate": "25/1", "format": "mp4"},
+                "mechanical": {"available": True, "frames_analyzed": 2, "mean_brightness": 100.0, "brightness_std": 20.0, "dark_frame_ratio": 0.0, "mean_detail": 8.0, "mean_motion": 1.0, "static_frame_ratio": 0.0, "letterbox_pct": 0.0, "pillarbox_pct": 0.0, "warnings": []},
+                "warnings": [],
+                "needs_visual_review": True,
+                "review": None,
+            }
+            entry = {
+                "file": "clip.mp4",
+                "title": "Clip",
+                "source_url": "https://example.test/clip.mp4",
+                "license": sa.NO_LICENSE,
+                "downloaded_at": sa.utc_now(),
+                "method": "direct",
+                "bytes": 10,
+            }
+            sa.write_manifest(out, [entry])
+            record = {"entry": dict(entry), "path": str(clip)}
+            with mock.patch.object(sa.visual, "build_visual_evidence", return_value=evidence) as build:
+                attached = sa._attach_visual_evidence(record, out)
+            self.assertIsNotNone(attached)
+            self.assertEqual(record["entry"]["visual"]["contact_sheet"], sheet_rel)
+            self.assertEqual(record["entry"]["contact_sheet"], sheet_rel)
+            self.assertTrue(record["entry"]["needs_visual_review"])
+            self.assertEqual(build.call_args.kwargs["base_dir"], out)
+
+            # preview of the same local file attaches to its manifest entry
+            with mock.patch.object(sa.visual, "build_visual_evidence", return_value=evidence):
+                code, stdout, stderr = self._run_main(["preview", str(clip), "--out", str(out), "--json", "--no-install"])
+            self.assertEqual(code, 0, stderr)
+            payload = json.loads(stdout)
+            self.assertEqual(payload["out_dir"], str(out.resolve()))
+            self.assertEqual(payload["targets"][0]["visual"]["evidence_type"], "video_frames")
+            self.assertEqual(payload["targets"][0]["attached_to_manifest"], "clip.mp4")
+            manifest = json.loads((out / "sources.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["assets"][0]["visual"]["contact_sheet"], sheet_rel)
+
+            # review pass updates manifest/CREDITS and marks needs_visual_review false
+            code, stdout, stderr = self._run_main([
+                "review", str(out), "--file", "clip.mp4", "--verdict", "pass",
+                "--matches", "raw test pattern", "--notes", "checked sheet", "--json",
+            ])
+            self.assertEqual(code, 0, stderr)
+            reviewed = json.loads(stdout)
+            self.assertEqual(reviewed["visual"]["review"]["verdict"], "pass")
+            self.assertFalse(reviewed["needs_visual_review"])
+            manifest = json.loads((out / "sources.json").read_text(encoding="utf-8"))
+            asset = manifest["assets"][0]
+            self.assertEqual(asset["visual"]["review"]["verdict"], "pass")
+            self.assertEqual(asset["visual"]["review"]["matches"], "raw test pattern")
+            self.assertFalse(asset["needs_visual_review"])
+            credits = (out / "CREDITS.md").read_text(encoding="utf-8")
+            self.assertIn("**Contact sheet:**", credits)
+            self.assertIn("**Visual review:** pass", credits)
+            self.assertIn("raw test pattern", credits)
+
+            # reject/uncertain need issues or notes; file path shorthand works
+            code, _stdout, stderr = self._run_main(["review", str(clip), "--verdict", "reject"])
+            self.assertEqual(code, 2)
+            self.assertIn("needs --issues or --notes", stderr)
+            code, stdout, _stderr = self._run_main([
+                "review", str(clip), "--verdict", "reject", "--issues", "wrong team", "--json",
+            ])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(stdout)["visual"]["review"]["verdict"], "reject")
+            self.assertTrue(json.loads(stdout)["needs_visual_review"])
+
+    def test_review_errors_missing_manifest_evidence_multiple_assets_and_hash_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "empty"
+            out.mkdir()
+            code, _stdout, stderr = self._run_main(["review", str(out), "--verdict", "pass"])
+            self.assertEqual(code, 2)
+            self.assertIn("no sources.json", stderr)
+
+            out2 = Path(tmp) / "multi"
+            out2.mkdir()
+            entry = {
+                "file": "a.mp4", "title": "A", "license": sa.NO_LICENSE, "downloaded_at": "now", "method": "direct", "bytes": 1,
+            }
+            sa.write_manifest(out2, [entry, dict(entry, file="b.mp4")])
+            code, _stdout, stderr = self._run_main(["review", str(out2), "--verdict", "pass"])
+            self.assertEqual(code, 2)
+            self.assertIn("multiple assets", stderr)
+            code, _stdout, stderr = self._run_main(["review", str(out2), "--file", "a.mp4", "--verdict", "pass"])
+            self.assertEqual(code, 2)
+            self.assertIn("no visual evidence", stderr)
+
+            out3 = Path(tmp) / "hash"
+            out3.mkdir()
+            sheet = out3 / "previews" / "x" / "contact-sheet.jpg"
+            _write_sheet(sheet)
+            bad = {
+                "file": "a.mp4", "title": "A", "license": sa.NO_LICENSE, "downloaded_at": "now", "method": "direct", "bytes": 1,
+                "visual": {"contact_sheet": "previews/x/contact-sheet.jpg", "sheet_sha256": "0" * 64, "evidence_type": "video_frames"},
+            }
+            sa.write_manifest(out3, [bad])
+            code, _stdout, stderr = self._run_main(["review", str(out3), "--verdict", "pass", "--matches", "seen"])
+            self.assertEqual(code, 2)
+            self.assertIn("changed since", stderr)
+
+    def test_cmd_download_auto_attaches_visual_and_no_contact_sheet_skips(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "downloads"
+            out.mkdir()
+            clip = out / "clip.mp4"
+            clip.write_bytes(b"fake video")
+            entry = {
+                "file": "clip.mp4", "title": "Clip", "source_url": "https://example.test/x", "license": sa.NO_LICENSE,
+                "downloaded_at": sa.utc_now(), "method": "direct", "bytes": 10,
+            }
+            evidence = self._fake_visual(out)
+            with mock.patch.object(sa, "download_any", return_value=[{"entry": dict(entry), "path": str(clip)}]), mock.patch.object(
+                sa.visual, "build_visual_evidence", return_value=evidence
+            ) as build:
+                code, stdout, stderr = self._run_main(["download", "https://example.test/x", "--out", str(out), "--json"])
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(build.call_count, 1)
+            result = json.loads(stdout)
+            self.assertEqual(result["downloads"][0]["entry"]["visual"]["contact_sheet"], "previews/clip/contact-sheet.jpg")
+            manifest = json.loads((out / "sources.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["assets"][0]["visual"]["evidence_type"], "video_frames")
+            self.assertIn("Visual review:** pending", (out / "CREDITS.md").read_text(encoding="utf-8"))
+
+            out2 = Path(tmp) / "downloads2"
+            out2.mkdir()
+            clip2 = out2 / "clip2.mp4"
+            clip2.write_bytes(b"fake video")
+            entry2 = dict(entry, file="clip2.mp4")
+            with mock.patch.object(sa, "download_any", return_value=[{"entry": dict(entry2), "path": str(clip2)}]), mock.patch.object(
+                sa.visual, "build_visual_evidence", return_value=evidence
+            ) as build2:
+                code, stdout, stderr = self._run_main(["download", "https://example.test/x", "--out", str(out2), "--json", "--no-contact-sheet"])
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(build2.call_count, 0)
+            self.assertNotIn("visual", json.loads(stdout)["downloads"][0]["entry"])
+
+    def test_attach_visual_evidence_unavailable_failure_and_enabled_false(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            clip = out / "clip.mp4"
+            clip.write_bytes(b"not real video")
+            entry = {"file": "clip.mp4", "title": "Clip"}
+            record = {"entry": entry, "path": str(clip)}
+            with mock.patch.object(sa.visual, "build_visual_evidence", side_effect=RuntimeError("ffmpeg broken")):
+                evidence = sa._attach_visual_evidence(record, out)
+            self.assertEqual(evidence["evidence_type"], "unavailable")
+            self.assertIn("ffmpeg broken", evidence["error"])
+            self.assertTrue(entry["needs_visual_review"])
+            self.assertIsNone(sa._attach_visual_evidence(record, out, enabled=False))
+            self.assertIsNone(sa._attach_visual_evidence({"entry": entry, "path": str(out / "missing.mp4")}, out))
+
+    def test_parser_defaults_and_no_contact_sheet_flags(self) -> None:
+        parser = sa.build_parser()
+        find_args = parser.parse_args(["find", "Apollo 11"])
+        self.assertTrue(find_args.contact_sheet)
+        find_no = parser.parse_args(["find", "Apollo 11", "--no-contact-sheet"])
+        self.assertFalse(find_no.contact_sheet)
+        download_args = parser.parse_args(["download", "https://example.test/x"])
+        self.assertTrue(download_args.contact_sheet)
+        download_no = parser.parse_args(["download", "https://example.test/x", "--no-contact-sheet"])
+        self.assertFalse(download_no.contact_sheet)
+        preview_args = parser.parse_args(["preview", "clip.mp4"])
+        self.assertEqual(preview_args.samples, visual.DEFAULT_SAMPLES)
+        self.assertEqual(preview_args.columns, visual.DEFAULT_COLUMNS)
+        self.assertEqual(preview_args.frame_width, visual.DEFAULT_FRAME_WIDTH)
+        self.assertEqual(preview_args.out, "previews")
+        self.assertEqual(preview_args.func, sa.cmd_preview)
+        review_args = parser.parse_args(["review", "footage/out", "--verdict", "pass"])
+        self.assertEqual(review_args.func, sa.cmd_review)
+        self.assertEqual(review_args.verdict, "pass")
+
+
+class RemotePreviewHelperTests(unittest.TestCase):
+    def test_download_preview_segments_builds_offsets_and_format_selector(self) -> None:
+        commands: list[list] = []
+
+        def fake_run(command, **kwargs):
+            commands.append(list(command))
+            output = command[command.index("-o") + 1]
+            prefix = output.split("%(ext)s")[0]
+            Path(prefix + "mp4").write_bytes(b"clip-bytes")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            sa.subprocess, "run", side_effect=fake_run
+        ), mock.patch.object(
+            visual, "probe_media", return_value={"duration": 2.5, "width": 854, "height": 480, "video_codec": "h264"}
+        ):
+            specs, errors = sa._download_preview_clip_segments(
+                "yt-dlp",
+                "https://www.youtube.com/watch?v=test",
+                100.0,
+                Path(tmp),
+                range_start=None,
+                range_end=None,
+                samples=6,
+                ffmpeg=sys.executable,
+            )
+        self.assertEqual(errors, [])
+        self.assertEqual(len(specs), 3)
+        offsets = [item["offset"] for item in specs]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertLess(offsets[0], 20.0)
+        self.assertGreater(offsets[2], 75.0)
+        self.assertTrue(all(item["end"] == 2.5 and item["start"] == 0.0 for item in specs))
+        self.assertEqual(len(commands), 3)
+        command = commands[0]
+        self.assertIn("worstvideo[height<=480][ext=mp4]/worstvideo[height<=480]/worstvideo[ext=mp4]/worstvideo/worst", command)
+        self.assertIn("--download-sections", command)
+        self.assertIn("--force-keyframes-at-cuts", command)
+        self.assertIn("--ffmpeg-location", command)
+
+    def test_download_preview_segments_reports_failure_and_rejects_bad_range(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            sa.subprocess,
+            "run",
+            return_value=SimpleNamespace(returncode=1, stdout="", stderr="ERROR: segment boom"),
+        ):
+            specs, errors = sa._download_preview_clip_segments(
+                "yt-dlp", "https://example.test/v", 30.0, Path(tmp),
+                range_start=None, range_end=None, samples=6, ffmpeg=sys.executable,
+            )
+        self.assertEqual(specs, [])
+        self.assertTrue(any("segment boom" in item for item in errors))
+        with tempfile.TemporaryDirectory() as tmp:
+            specs, errors = sa._download_preview_clip_segments(
+                "yt-dlp", "https://example.test/v", None, Path(tmp),
+                range_start=None, range_end=None, samples=6, ffmpeg=None,
+            )
+        self.assertEqual(specs, [])
+        self.assertTrue(errors)
+
+    def test_preview_remote_falls_back_to_thumbnail_with_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            thumb = out / "previews" / "x" / "thumbnail.jpg"
+            _write_sheet(thumb, b"\xff\xd8\xff\xe0thumb")
+            evidence = {
+                "version": 1,
+                "evidence_type": "thumbnail_only",
+                "contact_sheet": "previews/x/contact-sheet.jpg",
+                "frame_count": 1,
+                "frames": [{"index": 1, "timestamp": None, "timecode": None}],
+                "warnings": ["preview segments failed", "thumbnail/poster only"],
+                "mechanical": {"available": True},
+                "needs_visual_review": True,
+                "review": None,
+            }
+            with mock.patch.object(sa, "find_ytdlp", return_value="yt-dlp"), mock.patch.object(
+                sa, "ytdlp_probe", return_value={"title": "Clip title", "duration": 31.0, "thumbnail": "https://img.example/t.jpg", "webpage_url": "https://example.test/v"}
+            ), mock.patch.object(
+                sa.visual, "fetch_thumbnail", return_value={"path": str(thumb)}
+            ), mock.patch.object(
+                sa, "_download_preview_clip_segments", return_value=([], ["segment 1 failed: boom"])
+            ), mock.patch.object(
+                sa.visual, "build_visual_evidence", return_value=evidence
+            ) as build:
+                result = sa._preview_remote_target(
+                    "https://example.test/v",
+                    out,
+                    samples=6,
+                    columns=3,
+                    frame_width=320,
+                    start=None,
+                    end=None,
+                    thumbnail_only=False,
+                    allow_install=False,
+                    ytdlp="yt-dlp",
+                    ffmpeg="/usr/bin/ffmpeg",
+                    ffprobe="/usr/bin/ffprobe",
+                    timeout=60,
+                )
+            self.assertEqual(result["kind"], "yt_dlp_url")
+            self.assertEqual(result["title"], "Clip title")
+            self.assertEqual(result["visual"]["evidence_type"], "thumbnail_only")
+            self.assertEqual(result["preview_segment_errors"], ["segment 1 failed: boom"])
+            kwargs = build.call_args.kwargs
+            self.assertEqual(kwargs["evidence_type"], "thumbnail_only")
+            self.assertTrue(any("preview segments failed" in item for item in kwargs["warnings"]))
+
+    def test_preview_remote_reports_unresolvable_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sa, "find_ytdlp", return_value=None):
+            result = sa._preview_remote_target(
+                "https://example.test/not-video",
+                Path(tmp),
+                samples=6, columns=3, frame_width=320, start=None, end=None,
+                thumbnail_only=True, allow_install=False, ytdlp=None, ffmpeg=None, ffprobe=None, timeout=10,
+            )
+        self.assertIn("yt-dlp", result["error"])
+        with tempfile.TemporaryDirectory() as tmp:
+            result = sa._preview_target(
+                "not-a-url-or-file", Path(tmp), samples=6, columns=3, frame_width=320,
+                start=None, end=None, thumbnail_only=False, allow_install=False,
+                ytdlp=None, ffmpeg=None, ffprobe=None,
+            )
+        self.assertIn("not an existing local file", result["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()

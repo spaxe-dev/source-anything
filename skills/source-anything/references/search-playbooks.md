@@ -378,7 +378,7 @@ The API also has `/v1/audio/` (CC music and SFX), but no video endpoint. Anonymo
 Run this checklist on every finalist:
 
 1. **Entity check** — exact team/player, event + season + date, product model, venue. Read the description, not just the title.
-2. **Frame check** — thumbnail or contact sheet at the actual crop; no watermark, wrong kit, wrong sponsor, wrong year, stray caption or letterbox.
+2. **Frame check** — open the real-frame contact sheet (auto-generated after download under `<out>/previews/<slug>-<hash>/contact-sheet.jpg`, or create one with `sa.py preview URL --out previews`). Look at identity, kit/sponsor/year, stray caption, watermark, crop/bars and odd frames; an uploader thumbnail (`thumbnail_only`) is not a frame check. Record your verdict with `sa.py review <out-or-file> --verdict pass|reject|uncertain --matches "what you saw" --issues "problems"`.
 3. **File check** — `ffprobe` for codec, resolution, frame rate and duration; decode check with `ffmpeg -v error -i file -f null -`.
 4. **Licence signal check** — licence line on the source page, author/credit, restrictions (editorial, NC, ND, SA, no AI, platform-only). Screenshot or quote the evidence if the page is likely to change.
 5. **Provenance check** — page URL, direct file URL, download date, timecode, credit line. `sa.py` writes these on download; add `shot`, `beat`, `changes` and any clip timecode by hand.

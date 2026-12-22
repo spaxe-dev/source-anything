@@ -52,7 +52,7 @@ SKILL_REL = "skills/source-anything/SKILL.md"
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 META_FLAGS = {"--help", "--version"}
-SA_SUBCOMMANDS = ("find", "download", "inspect", "doctor", "research")
+SA_SUBCOMMANDS = ("find", "download", "inspect", "doctor", "research", "preview", "review")
 
 # Lines containing these patterns are reported unless a clear negation precedes them.
 GATEKEEPING_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [

@@ -2,9 +2,9 @@
 
 `sa.py find` used to rank YouTube candidates with title-keyword guesswork: subject tokens, view counts, duration and a verified-channel flag. That let wrong people, wrong seasons, wrong sport codes, fan edits and hour-long compilations climb the list.
 
-`scripts/verify.py` replaces that with an **evidence-based verification layer**. It parses what the request actually asks for (classifying entity vs event/news vs generic-footage requests and product/tech topics), scores every candidate from 0 to 1, attaches human-readable signals and reasons, dedupes across angles, probes finalist metadata-only (resolution plus yt-dlp `categories`, `tags`, `channel`, `uploader_id`, `description` and `channel_is_verified`), classifies source content type, and (with `--deep`) checks chapters and captions for the finalists.
+`scripts/verify.py` replaces that with an **evidence-based verification layer**. It parses what the request actually asks for (classifying entity vs event/news vs generic-footage requests and product/tech topics), scores every candidate from 0 to 1, attaches human-readable signals and reasons, dedupes across angles, probes finalist metadata-only (resolution plus yt-dlp `categories`, `tags`, `channel`, `uploader_id`, `description` and `channel_is_verified`), classifies source content type, and (with `--deep`) checks chapters and captions for the finalists. Metadata ranking is paired with **real-frame visual evidence** from `scripts/visual.py` (`sa.py preview`, automatic post-download contact sheets and `sa.py review`) so a rank or thumbnail is never presented as visual verification.
 
-**Responsibility:** verification is a sourcing aid, not clearance and not a gate. It records signals about identity fit from metadata; it never refuses, blocks or hides a candidate because confidence is low, and it makes no licence judgement. Low confidence means "check the frames and the source page before using this". The user decides licensing and is responsible for compliance — see [DISCLAIMER.md](../DISCLAIMER.md). No DRM, paywall, login or bot-challenge bypass is involved: deep mode only reads metadata and public subtitle tracks with `yt-dlp --skip-download`.
+**Responsibility:** verification is a sourcing aid, not clearance and not a gate. It records signals about identity fit from metadata and from sampled frames; it never refuses, blocks or hides a candidate because confidence is low, and it makes no licence judgement. Low confidence means "open the contact sheet and check the source page before using this". The user decides licensing and is responsible for compliance — see [DISCLAIMER.md](../DISCLAIMER.md). No DRM, paywall, login or bot-challenge bypass is involved: deep mode reads metadata and public subtitle tracks with `yt-dlp --skip-download`; visual previews sample public media/thumbnail URLs or read local files.
 
 ## What gets parsed from a request
 
@@ -226,7 +226,7 @@ The payload also carries `verification`: `{"engine": "verify", "deep": bool, "de
 
 Markdown output shows resolution and `confidence 0.96` on each candidate line, a compact `signals:` line (top five by weight), `quality flags:` and `auto-download: skipped (...)` lines when relevant, and with `--deep` a `moments:` line such as `1:12–1:55 [chapter] "Onboard pole lap"`. A `Verification focus:` line summarises parsed constraints (kind/domain, soft/date terms, year, season, exclusions, sport, shots). When `--download` skips candidates, an `### Auto-download skips` section lists title, confidence, height, flags and each reason.
 
-Auto-download in `find --download N` skips candidates that fail the effective `--min-confidence` floor (auto: `0.60` entity/news/sport, `0.42` generic/b-roll; explicit override wins), the `--min-height P|auto` gate (known heights below the effective floor; unknown resolution passes with a note), the projected `--total-mb` budget (default 500 MB; sizes come from declared bytes, probed bitrate × duration or a height-based estimate and over-budget items record `projected_bytes` and a clear reason), low-value title/channel flags, misleading resolution claims, or the event/news authentic-source requirement, then continues to the next eligible candidate per angle (a blocked commentary rank 1 falls through to the next eligible agency candidate); skipped candidates remain in the list and in JSON, and auto-downloaded candidates/entries carry `thumbnail` + `needs_visual_review: true` for contact-sheet checks before editing. Auto mode also selects a high-confidence verified/archive candidate as a recorded fallback when every candidate for that angle was skipped only on resolution, or reports the remedy. Explicit `sa.py download URL` is not affected by these gates and remains unlimited by default; `--download-commentary` opts into commentary auto-download for event/news. `find --dry-run` runs the same planning path and returns `plan` (source, angle, title, URL, `projected_bytes`, `estimated_size_source`, pick reason/notes) plus `projected_total_bytes`/`projected_total_mb` without downloading media or writing files. For example a clean 4K `Rainy Night City Street` loop with angle `rain` matches via lemma canonicalisation and clears the generic floor, while a `4K` clip whose metadata is 720p stays blocked by the misleading-claim flag. A DPH-style `0.589` candidate clears the generic `0.42` floor but fails an explicit `--min-confidence 0.60` or an entity/news query.
+Auto-download in `find --download N` skips candidates that fail the effective `--min-confidence` floor (auto: `0.60` entity/news/sport, `0.42` generic/b-roll; explicit override wins), the `--min-height P|auto` gate (known heights below the effective floor; unknown resolution passes with a note), the projected `--total-mb` budget (default 500 MB; sizes come from declared bytes, probed bitrate × duration or a height-based estimate and over-budget items record `projected_bytes` and a clear reason), low-value title/channel flags, misleading resolution claims, or the event/news authentic-source requirement, then continues to the next eligible candidate per angle (a blocked commentary rank 1 falls through to the next eligible agency candidate); skipped candidates remain in the list and in JSON, and auto-downloaded candidates/entries carry `thumbnail` + `needs_visual_review: true`; successful downloads get real-frame contact sheets and `visual` evidence automatically (see "Visual evidence and review" below), pending a recorded review verdict. Auto mode also selects a high-confidence verified/archive candidate as a recorded fallback when every candidate for that angle was skipped only on resolution, or reports the remedy. Explicit `sa.py download URL` is not affected by these gates and remains unlimited by default; `--download-commentary` opts into commentary auto-download for event/news. `find --dry-run` runs the same planning path and returns `plan` (source, angle, title, URL, `projected_bytes`, `estimated_size_source`, pick reason/notes) plus `projected_total_bytes`/`projected_total_mb` without downloading media or writing files. For example a clean 4K `Rainy Night City Street` loop with angle `rain` matches via lemma canonicalisation and clears the generic floor, while a `4K` clip whose metadata is 720p stays blocked by the misleading-claim flag. A DPH-style `0.589` candidate clears the generic `0.42` floor but fails an explicit `--min-confidence 0.60` or an entity/news query.
 
 ## Deep mode (`--deep`)
 
@@ -273,9 +273,90 @@ lookup["year_confirmed"]     # bool
 
 Lower-level pieces are public too: `verify.fetch_video_evidence(target, ytdlp, ...)` (cached chapters + captions evidence), `verify.match_evidence(evidence, query_terms)` (pure timestamp matcher), `verify.parse_vtt(text)` (WebVTT/SRT parser), `verify.parse_intent(...)`, `verify.verify_candidate(candidate, intent)`, `verify.apply_lookup(result, intent, lookup)`, `verify.candidate_keys(candidate)` and `verify.dedupe_candidates(...)`.
 
+## Visual evidence and review (real frames)
+
+`scripts/visual.py` extracts actual decoded frames with ffmpeg/ffprobe, builds a contact sheet, measures objective pixel properties, fetches thumbnails when needed and records review verdicts. It is standard-library Python; ffmpeg/ffprobe are optional external tools.
+
+### Commands
+
+```bash
+# Before downloading: real frames from a local file, direct URL or yt-dlp-supported URL
+python3 skills/source-anything/scripts/sa.py preview "https://www.youtube.com/watch?v=ID" --out previews
+python3 skills/source-anything/scripts/sa.py preview footage/clip.mp4 --out footage/clip --samples 6 --columns 3 --frame-width 320
+python3 skills/source-anything/scripts/sa.py preview "URL" --out previews --start 10 --end 20 --thumbnail-only
+
+# After downloading: automatic contact sheet -> open the JPEG with your image viewer -> record the verdict
+python3 skills/source-anything/scripts/sa.py review footage/clip --file clip.mp4 \
+  --verdict pass --matches "raw moonwalk, Apollo 11, 1969" --notes "6 frames checked; no watermark"
+python3 skills/source-anything/scripts/sa.py review footage/clip --file clip.mp4 \
+  --verdict reject --issues "wrong year (2024 kit), burned-in channel logo"
+```
+
+| Flag | Default | What it does |
+|---|---|---|
+| `preview --out DIR` | `previews` | Output directory; each target gets `previews/<slug>-<hash>/frame-01.jpg…`, `frame-02.jpg…` and `contact-sheet.jpg` (rows/columns in JSON). |
+| `preview --samples N` | `6` | Frames sampled per target (1–12), evenly spaced across the range; each frame's timestamp/timecode is recorded. |
+| `preview --columns N` | `3` | Contact-sheet grid columns (1–4). |
+| `preview --frame-width PX` | `320` | Width of each extracted frame (160–960); height keeps aspect ratio. |
+| `preview --start SECONDS` / `--end SECONDS` | full file | Sample only this interval. |
+| `preview --thumbnail-only` | off | For URLs, fetch only the uploader thumbnail/poster and skip low-res preview segments; evidence is explicitly marked `thumbnail_only`. |
+| `preview --no-install` | off | Do not auto-install yt-dlp if absent. |
+| `review --file FILE` | single asset | Asset file name inside `sources.json` (required when the folder has multiple assets). The positional argument may be the output folder or the downloaded media file. |
+| `review --verdict pass\|reject\|uncertain` | required | Visual verdict after actually inspecting the contact sheet. `pass` is refused for `thumbnail_only` uploader artwork and requires `--matches`. |
+| `review --matches TEXT` | — | What the frames show (subject/person, kit/year, angle, etc.); required for `pass`. |
+| `review --issues TEXT` | — | Visible problems (wrong entity/year/kit, watermark, blur/static, bars). Required (or `--notes`) for `reject`/`uncertain`. |
+| `review --notes TEXT` | — | Additional review notes. |
+| `review --reviewer NAME` | `agent` | Reviewer label stored with the verdict. |
+| `--json` | off | Machine-readable output for either command. |
+| `find` / `download --no-contact-sheet` | off | Skip automatic post-download contact sheets; explicit `preview` still works later. |
+
+### Automatic evidence after downloads
+
+When ffmpeg **and** ffprobe are on `PATH`, every successful `find --download`, `--download-open`, `--download-research` or `download` file gets a contact sheet under `<out>/previews/<slug>-<hash>/` before `sources.json`/`CREDITS.md` are written. Manifest entries gain:
+
+| Field | Meaning |
+|---|---|
+| `visual.evidence_type` | `video_frames` (decoded frames from the video; remote previews use low-res preview segments), `image` (single still), `thumbnail_only` (uploader artwork only — not frames) or `unavailable` (ffmpeg/ffprobe missing or extraction failed). |
+| `visual.frame_origin` | `local_download`, `local_file`, `remote_direct_url`, `remote_lowres_preview_clips`, `uploader_thumbnail` or `still_image`. |
+| `visual.contact_sheet` / `frame_dir` / `frames` | Relative paths plus per-frame index, `timestamp` and `timecode`. Paths are relative to the manifest/output directory. |
+| `visual.sheet_sha256` / `sheet_bytes` | Contact-sheet hash and size; `review` refuses a verdict if the sheet changed after extraction. |
+| `visual.media` | Decoded width, height, duration, codecs, frame-rate and format from ffprobe. |
+| `visual.mechanical` | Objective pixel checks from decoded raw frames: `frames_analyzed`, `mean_brightness`, `brightness_std`, `min/max_frame_brightness`, `dark_frame_ratio`, `mean_detail`, `mean_motion`, `static_frame_ratio`, `letterbox_pct`/`pillarbox_pct`, `warnings`. |
+| `visual.warnings` | Combined mechanical + extraction/fallback warnings (e.g. mostly black, low detail/possible blurred card, near-static, bars, thumbnail-only, low-res preview segments). |
+| `visual.needs_visual_review` / `review` | Starts `true`/`null`; `sa.py review` records `verdict`, `reviewed_at`, `reviewer`, `sheet_sha256`, `frames_reviewed`, `matches`, `issues`, `notes`. `needs_visual_review` stays true unless the verdict is `pass`. |
+| top-level `contact_sheet` | Convenience path copied from `visual.contact_sheet`. |
+
+`CREDITS.md` shows the contact-sheet path plus "Visual review: pending" or the recorded verdict/matches/issues, and `find`/`download` Markdown prints the sheet path under each downloaded file. Images (`.jpg`, `.png`, `.webp`, …) get a single still "image" visual check instead of a multi-frame video sheet. If ffmpeg/ffprobe are absent or extraction fails, the entry records `visual.evidence_type: "unavailable"` with an error and keeps `needs_visual_review: true`; the download itself is never dropped.
+
+### How frames are sampled
+
+- Local files and direct URLs: timestamps are evenly distributed with half-step margins across the clip (or `--start`/`--end`), e.g. six frames at 0.25, 0.75, 1.25, 1.75, 2.25 and 2.75 s for a 3 s clip. Each frame is scaled to `--frame-width` and tiled into one JPEG with 8 px padding/margins.
+- yt-dlp-supported URLs: `preview` probes metadata, then downloads up to three tiny low-resolution preview segments (≤480p video-only, ~2.5 s each, around 1/6, 1/2 and 5/6 of the duration) and samples two frames per segment (or frames distributed across the segments). This means real video frames are checked without fetching the whole file. Each frame records its original-video timestamp using the segment offset.
+- If preview segments or ffmpeg/ffprobe are unavailable but yt-dlp metadata has a thumbnail, `preview` saves the uploader thumbnail as a single `thumbnail_only` frame and emits a prominent warning. Uploader thumbnails are often clickbait/edited artwork and are **never** presented as sampled video frames.
+- A direct media URL without a known extension is tried through yt-dlp metadata; local paths must exist. Plain HTML pages that yt-dlp cannot resolve return a clear error — use `inspect`/`download` or pass the media URL.
+
+### Mechanical pixel checks vs actual review
+
+`visual.analyze_pixels` decodes up to 24 luminance frames at 96×54 with ffmpeg and computes:
+
+- `dark_frame_ratio` — share of sampled frames with mean luma below 12; 0.8+ warns "mostly dark/black frames".
+- `mean_detail` — mean horizontal+vertical luma edge energy; below 1.5 warns "very low pixel detail (possible blank, blurred or static card)".
+- `mean_motion` / `static_frame_ratio` — mean consecutive-frame luma difference and share of transitions below 0.35; near-zero motion over 3+ frames warns "near-static frame sequence (possible freeze/static image)".
+- `letterbox_pct` / `pillarbox_pct` — contiguous fully dark edge rows/columns across sampled frames; 8%+ warns about bars. An almost entirely black clip reports black, not fake bars.
+
+These are objective warnings from pixels, not judgements of subject, quality or rights. **The agent or person must visually inspect the contact sheet** (entity/person, kit/sponsor/year, watermark/caption, crop/orientation, odd frames) and run `sa.py review`. On `pass` (requires `--matches` describing what was seen; refused for `thumbnail_only`), `needs_visual_review` becomes false and the verdict + sheet hash is recorded. On `reject`/`uncertain`, provide `--issues` or `--notes`; the entry remains flagged for attention. If a preview was generated with `sa.py preview` for a local file inside a folder with `sources.json`, the evidence is attached back to that asset so `review` can be run immediately.
+
+### Limits of visual evidence
+
+- No built-in semantic vision model. The CLI does not know "Lewis Hamilton", "Apollo 11" or "spoiled milk" from pixels; it extracts real frames, flags objective anomalies and stores the agent/person's verdict. Identity, era/kit and endorsement judgement is done by the viewer.
+- No audio inspection, speech analysis or content moderation.
+- URL previews sample short low-resolution preview segments; sharpness and resolution checks on the final download still come from ffprobe/decoded frames of the actual file. Low-res segments may hide fine text/watermarks; use frame-level review of the downloaded file for final quality.
+- Mechanical checks use luminance at 96×54, so they can miss subtle blur/artifacts, watermarks, wrong logos or letterbox padding blended into a dark scene; they can also flag intentionally dark/static/letterboxed cinematic footage. Treat warnings as prompts to look, not automatic verdicts.
+- Contact sheets are local evidence files, not legal proof of ownership, identity or licence.
+
 ## Limits
 
-- **No vision model, no frame or audio inspection.** Verification reads titles, channel names, descriptions, durations, verified flags, format metadata, thumbnail URLs, chapter titles and captions only. A thumbnail URL may be exposed for manual/agent inspection, but Source Anything does not inspect pixels and never claims visual verification. It cannot see whether the right person is on screen, whether the kit/sponsor/car is the right year, whether the clip is watermarked, letterboxed, vertical or low quality. The contact-sheet and source-page checks in [search-playbooks.md](search-playbooks.md) §8 still apply.
+- **Visual evidence is real frames + mechanical checks + viewer review, not a built-in vision model.** Metadata ranking still reads titles, channels, descriptions, durations, verified flags, chapter titles and captions; `visual.py` separately decodes frames, builds a contact sheet, measures objective pixel warnings and records a verdict only when an agent/person looks and calls `sa.py review`. Do not present an unreviewed sheet or `thumbnail_only` fallback as visually verified. The contact-sheet and source-page checks in [search-playbooks.md](search-playbooks.md) §8 still apply.
 - **Still heuristic.** Weights, thresholds, aliases, demonyms, event-term groups, angle synonyms, sport markers, official-channel/news-agency/brand names and quality patterns are hand-tuned tables in `scripts/verify.py`, not a learned model. Niche nicknames, non-English titles, transliterations, rebrands and new competitions can be missed; add them to the tables and tests when you find a gap.
 - **Titles lie.** Clickbait, mislabelled reuploads, recaps covering several years, or a title mentioning a team only in passing can still score well or poorly. A static “BLURRED TO AVOID COPYRIGHT ISSUES” card with an ordinary title cannot be detected from metadata alone; `--min-confidence` and title flags reduce risk, and frames still need checking. `year_unverified` and `women_required_missing` are soft because titles often omit context that descriptions or the footage itself confirm.
 - **Resolution probing is expected metadata, not a decode.** The probe reports source height from yt-dlp metadata (cached per video id, bounded timeout/concurrency); a title can still claim 4K and deliver 720p (flagged `misleading_resolution`), an unknown resolution passes `--min-height` with a note, and download-time caps (`--max-height`) still decide the actual encoded file. `--min-height auto` detects archive/historical intent from years <= 1995, archive/footage wording, archive-institution names/sources and `--archive` (heuristic; explicit `--min-height P` always overrides), so authentic SD archive footage such as Library of Congress 1906 films or NASA 720p moonwalk reels is not rejected by a modern 1080p default. Budget projections are estimates; actual downloaded bytes are counted afterwards and `--total-mb 0` disables the find budget.
@@ -286,7 +367,7 @@ Lower-level pieces are public too: `verify.fetch_video_evidence(target, ytdlp, .
 
 ## Tests
 
-`tests/test_verify.py` covers intent parsing (including entity/event/generic classification, soft event/date terms, demonyms and hard `--words`), pure scoring cases (correct entity vs wrong person, lookalike names and model numbers, wrong year/season, news/event calibration and verified news agencies, Kerch commentary vs FRANCE 24 authentic-source gates and `--download-commentary` override, Apollo Peekaboo Kidz vs Associated Press/NASA/AP Archive content classification and kids demotion, product/tech official brand channels, quality title flags and resolution/misleading-claim signals, wrong sport code, exclusions, gender, matchups, official vs fan uploads, shorts and compilations, angle synonyms and event term synonyms), dedupe by id and normalised title, generic chapter filtering and bounded deep commentary cues, neutral deep no-match/no-data behavior, probe metadata (resolution, categories, tags, channel, uploader_id, channel_is_verified) caching/failures, deep lookups against a fake `yt-dlp` script (manual/auto captions, missing chapters/subtitles, timeout, non-zero exits, caching, `--skip-download` flags) and mocked `find` integration including resolution/metadata re-ranking, commentary fall-through to agencies, auto-download gates/skip reporting with thumbnail + `needs_visual_review`, `--deep` re-ranking and Markdown/JSON output. Run everything with:
+`tests/test_visual.py` covers frame/timestamp planning, contact-sheet assembly and relative paths, thumbnail-only warnings, partial/all extraction failures, multi-source preview offsets, mechanical pixel metrics/warnings (black, static, letterbox, detail/motion), thumbnail download magic/type/size checks against a local loopback server, review verdict validation and sheet hash checks, automatic post-download manifest/CREDITS integration, preview/review CLI flows and remote preview fallback logic. `tests/test_verify.py` covers intent parsing (including entity/event/generic classification, soft event/date terms, demonyms and hard `--words`), pure scoring cases (correct entity vs wrong person, lookalike names and model numbers, wrong year/season, news/event calibration and verified news agencies, Kerch commentary vs FRANCE 24 authentic-source gates and `--download-commentary` override, Apollo Peekaboo Kidz vs Associated Press/NASA/AP Archive content classification and kids demotion, product/tech official brand channels, quality title flags and resolution/misleading-claim signals, wrong sport code, exclusions, gender, matchups, official vs fan uploads, shorts and compilations, angle synonyms and event term synonyms), dedupe by id and normalised title, generic chapter filtering and bounded deep commentary cues, neutral deep no-match/no-data behavior, probe metadata (resolution, categories, tags, channel, uploader_id, channel_is_verified) caching/failures, deep lookups against a fake `yt-dlp` script (manual/auto captions, missing chapters/subtitles, timeout, non-zero exits, caching, `--skip-download` flags) and mocked `find` integration including resolution/metadata re-ranking, commentary fall-through to agencies, auto-download gates/skip reporting with thumbnail + `needs_visual_review`, `--deep` re-ranking and Markdown/JSON output. Run everything with:
 
 ```bash
 python3 -m unittest discover -s tests -v

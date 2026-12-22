@@ -18,6 +18,7 @@ How `sa.py download` and `sa.py find --download` fetch files without leaving bro
 | `--section START-END` | off | off | Fetch only a time range. Native partial engines cover progressive MP4/MOV, HLS VOD and static DASH SegmentTemplate; other formats use yt-dlp + ffmpeg. `--max-duration` checks the clip length. |
 | `--source-page URL` | off | — | Provenance page URL for an explicit direct asset: records `origin_page`/`page_title`, fetches page title/licence evidence (Commons File pages use the MediaWiki extmetadata API; other pages use bounded static HTML extraction), and merges page-level signals as secondary evidence without overwriting platform/media primary signals. Exclusive to explicit downloads; it never refuses a download over its licence signal. |
 | `--transcode h264` | off | off | Re-encode a downloaded video to H.264/AAC MP4 when it is not already editor-ready; needs ffmpeg and ffprobe. |
+| `--no-contact-sheet` | off | off | Skip automatic post-download real-frame extraction/contact sheets and mechanical pixel checks (on by default when ffmpeg + ffprobe are on PATH). Evidence can be generated later with `sa.py preview`. |
 | `--embedded` | off | — | Parse page HTML for embedded/direct media instead of letting yt-dlp handle the page first. |
 | `--limit N` | `1` | — | With `--embedded`, download up to N candidates. |
 | `--angle TEXT` / `--shot TEXT` | — | — | Optional labels stored as `angle` / `shot` on each downloaded entry (manual/research downloads); shown in `CREDITS.md`. |
@@ -70,10 +71,15 @@ When `ffprobe` is available, every downloaded audio/video file is probed after i
 | `angle` / `shot` | Optional labels (`find` sets `angle`; `download --angle/--shot` sets both) kept on every entry shape (null when unset). |
 | `origin_page` / `page_title` | Origin page context for direct/CDN/research media, `--source-page`, and Wikimedia Commons extmetadata (derived `File:` page URL and page title); human-readable title and origin host are used for `title`/`publisher` when the media URL itself only has a filename or CDN host. |
 | `source_page_error` | Present when `--source-page` or automatic Commons page-metadata fetch failed; the explicit download is kept and its primary signal recorded. |
+| `visual` / `contact_sheet` / `needs_visual_review` | Real-frame evidence produced after download when ffmpeg + ffprobe are available: `visual.evidence_type` (`video_frames`/`image`/`unavailable`), `contact_sheet` (relative `previews/<slug>-<hash>/contact-sheet.jpg`), frame timestamps, sheet hash, decoded `media`, `mechanical` pixel checks, warnings and `review` verdict. Pending until `sa.py review`. |
 
 `duration` is also read from `ffprobe` (falling back to yt-dlp metadata for yt-dlp downloads). Images (`.jpg`, `.png`, `.webp`, `.gif`, `.tif`, `.svg`, etc.) are not treated as video and get no codec fields.
 
-When `editor_ready` is `false`, `sa.py` prints a warning to stderr, the markdown report shows `codecs: … — warning: …`, and the manifest keeps the actual values so the edit can decide whether to transcode, proxy or re-source. `CREDITS.md` stays licence-focused. The fields are recorded even if the file came from a direct URL or an open archive, so a VP9 WebM from Wikimedia or an AV1 MP4 from YouTube is visible before import.
+When `editor_ready` is `false`, `sa.py` prints a warning to stderr, the markdown report shows `codecs: … — warning: …`, and the manifest keeps the actual values so the edit can decide whether to transcode, proxy or re-source. `CREDITS.md` also lists the visual contact sheet and pending/reviewed status. The fields are recorded even if the file came from a direct URL or an open archive, so a VP9 WebM from Wikimedia or an AV1 MP4 from YouTube is visible before import.
+
+### Automatic visual evidence after downloads
+
+After each successful file lands (direct, yt-dlp, embedded, open-source or partial), `find` and `download` invoke `visual.build_visual_evidence` when both `ffmpeg` and `ffprobe` are on `PATH`. With defaults this samples six frames (3×2 grid) into `<out>/previews/<slug>-<hash>/frame-01.jpg…` plus `contact-sheet.jpg`, probes decoded resolution/duration/codecs and runs mechanical pixel checks (black frames, low detail, near-static sequence, letterbox/pillarbox bars). The manifest entry gets a `visual` object and top-level `contact_sheet`; `needs_visual_review` stays `true` until an agent/person opens the sheet and records `sa.py review ... --verdict pass|reject|uncertain`. Images get one still frame with `evidence_type: "image"`. If ffmpeg/ffprobe are missing, extraction fails, or the file is unreadable, the entry records `visual.evidence_type: "unavailable"` with the error and the download still succeeds. Use `--no-contact-sheet` to skip this step; `sa.py preview FILE --out <out>` regenerates/attaches evidence later. See [verification.md](verification.md) for the schema, preview flags and `review` behavior.
 
 ### Incremental, atomic provenance
 
@@ -216,9 +222,9 @@ A failed direct download removes its `.part` file for non-retryable HTTP errors,
 
 | Tool state | Behaviour |
 |---|---|
-| `ffmpeg` absent, `ffprobe` present | Single-file yt-dlp selector only (no merge, no H.264 preference, no yt-dlp `--section`, no `--transcode`). Native `--section` MP4/MOV and HLS still work with keyframe/segment-aligned output; native DASH and exact re-encode need ffmpeg. Direct resume/retries/caps work. Codec fields and the not-H.264/AAC warning still work; direct `--max-duration` and yt-dlp post-check still work. |
-| `ffprobe` absent, `ffmpeg` present | Merged H.264/AAC preference still runs; no codec fields or codec warnings; direct `--max-duration` and `--transcode h264` unavailable; yt-dlp `--max-duration` still works from metadata/filter (not for `--section` clips). Native `--section` engines use estimated clip duration for `--max-duration`. |
-| Both absent | Direct downloads, resume, retries, `--max-mb`, yt-dlp single-file downloads and native `--section` MP4/MOV/HLS aligned clips work. No yt-dlp `--section`, no exact re-encode/DASH mux, no H.264 preference, no codec manifest fields, no direct duration check; yt-dlp `--max-duration` uses metadata/filter only. |
+| `ffmpeg` absent, `ffprobe` present | Single-file yt-dlp selector only (no merge, no H.264 preference, no yt-dlp `--section`, no `--transcode`, no real-frame contact sheets; downloads record `visual.evidence_type: "unavailable"`). Native `--section` MP4/MOV and HLS still work with keyframe/segment-aligned output; native DASH and exact re-encode need ffmpeg. Direct resume/retries/caps work. Codec fields and the not-H.264/AAC warning still work; direct `--max-duration` and yt-dlp post-check still work. |
+| `ffprobe` absent, `ffmpeg` present | Merged H.264/AAC preference still runs; no codec fields or codec warnings; direct `--max-duration` and `--transcode h264` unavailable; yt-dlp `--max-duration` still works from metadata/filter (not for `--section` clips). Native `--section` engines use estimated clip duration for `--max-duration`. No automatic contact sheets (`visual.evidence_type: "unavailable"`); `sa.py preview` on URLs falls back to uploader thumbnail with a warning. |
+| Both absent | Direct downloads, resume, retries, `--max-mb`, yt-dlp single-file downloads and native `--section` MP4/MOV/HLS aligned clips work. No yt-dlp `--section`, no exact re-encode/DASH mux, no H.264 preference, no codec manifest fields, no direct duration check, no visual frame evidence/contact sheets (`visual.evidence_type: "unavailable"`); preview on URLs can only fetch uploader thumbnail if yt-dlp metadata is available; yt-dlp `--max-duration` uses metadata/filter only. |
 
 `ffmpeg` and `ffprobe` are never auto-installed. Check what is available with `sa.py doctor --json`.
 
@@ -246,6 +252,13 @@ ffmpeg -v error -i footage/clip/*.mp4 -f null -
 
 # Manifest codec fields
 python3 -c 'import json; print({k: v for k, v in json.load(open("footage/clip/sources.json"))["assets"][0].items() if "codec" in k or k in ("container", "editor_ready", "resumed_from_bytes", "transcode")})'
+
+# Real-frame contact sheet + pixel checks, then record your visual verdict after viewing the JPEG
+python3 skills/source-anything/scripts/sa.py preview footage/clip --out footage/clip --json
+python3 skills/source-anything/scripts/sa.py review footage/clip --file clip.mp4 --verdict pass --matches "checked 6 frames, right subject" --notes "no watermark or bars"
+
+# Manifest visual evidence and review status
+python3 -c 'import json; a=json.load(open("footage/clip/sources.json"))["assets"][0]; print(a.get("contact_sheet"), a.get("visual", {}).get("evidence_type"), a.get("visual", {}).get("review"))'
 
 # Offline test suite (local HTTP servers and fake yt-dlp/ffmpeg scripts)
 python3 -m unittest discover -s tests -v
