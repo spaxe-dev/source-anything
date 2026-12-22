@@ -1550,7 +1550,12 @@ class StockFindTests(unittest.TestCase):
             try:
                 stdout = io.StringIO()
                 with mock.patch.dict(
-                    os.environ, {"UNSPLASH_ACCESS_KEY": "super-secret-unsplash"}, clear=True
+                    os.environ,
+                    {
+                        "SOURCE_ANYTHING_CACHE": str(Path(tmp) / "cache"),
+                        "UNSPLASH_ACCESS_KEY": "super-secret-unsplash",
+                    },
+                    clear=True,
                 ), mock.patch.object(sa, "find_ytdlp", return_value=None), mock.patch.object(
                     sa, "find_ffmpeg", return_value=None
                 ), contextlib.redirect_stdout(stdout):
@@ -1575,9 +1580,11 @@ class StockFindTests(unittest.TestCase):
             os.chdir(tmp)
             try:
                 stdout = io.StringIO()
-                with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
-                    sa, "find_ytdlp", return_value=None
-                ), mock.patch.object(sa, "find_ffmpeg", return_value=None), contextlib.redirect_stdout(stdout):
+                with mock.patch.dict(
+                    os.environ, {"SOURCE_ANYTHING_CACHE": str(Path(tmp) / "cache")}, clear=True
+                ), mock.patch.object(sa, "find_ytdlp", return_value=None), mock.patch.object(
+                    sa, "find_ffmpeg", return_value=None
+                ), contextlib.redirect_stdout(stdout):
                     code = sa.main(["doctor", "--check-stock"])
                 self.assertEqual(code, 0)
                 text = stdout.getvalue()
