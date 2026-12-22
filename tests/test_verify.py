@@ -1232,7 +1232,10 @@ class FindIntegrationTests(unittest.TestCase):
         parser = sa.build_parser()
         defaults = parser.parse_args(["find", "Lewis Hamilton"])
         self.assertAlmostEqual(defaults.min_confidence, 0.6)
-        self.assertEqual(defaults.min_height, 1080)
+        self.assertEqual(defaults.min_height, "auto")
+        self.assertEqual(defaults.total_mb, sa.FIND_DEFAULT_TOTAL_MB)
+        self.assertFalse(defaults.dry_run)
+        self.assertFalse(defaults.archive)
         args = parser.parse_args(
             [
                 "find", "Lewis Hamilton", "--deep", "--words", "not soccer", "--per-angle", "2",
@@ -1896,12 +1899,16 @@ class FindQualityGateTests(unittest.TestCase):
         self.assertGreater(high["confidence"], low["confidence"])
         self.assertTrue(high["auto_download"]["eligible"])
         self.assertFalse(low["auto_download"]["eligible"])
-        self.assertTrue(any("below --min-height 1080p" in reason for reason in low["auto_download"]["reasons"]))
+        self.assertTrue(any("below --min-height 1080px" in reason for reason in low["auto_download"]["reasons"]))
+        self.assertTrue(
+            any("use --min-height 480 (or 720) for archive footage" in reason for reason in low["auto_download"]["reasons"])
+        )
         json.dumps(payload)
         text = sa.render_find_markdown(payload)
         self.assertIn("resolution 1920x1080 (yt-dlp metadata probe)", text)
         self.assertIn("resolution 640x360 (yt-dlp metadata probe)", text)
-        self.assertIn("auto-download: skipped (resolution 640x360 below --min-height 1080p)", text)
+        self.assertIn("auto-download: skipped (resolution 640x360 below --min-height 1080px", text)
+        self.assertIn("use --min-height 480 (or 720) for archive footage", text)
 
     def test_auto_download_gates_skip_flagged_lowres_lowconf_and_record_reasons(self) -> None:
         raw = [
@@ -1959,7 +1966,7 @@ class FindQualityGateTests(unittest.TestCase):
         self.assertEqual(len(skips), 3)
         by_skip_id = {str(skip["url"]).rsplit("=", 1)[-1]: skip for skip in skips}
         self.assertTrue(any("low-value title/channel flag" in reason for reason in by_skip_id["flag0000001"]["reasons"]))
-        self.assertTrue(any("below --min-height 1080p" in reason for reason in by_skip_id["lowr0000001"]["reasons"]))
+        self.assertTrue(any("below --min-height 1080px" in reason for reason in by_skip_id["lowr0000001"]["reasons"]))
         self.assertTrue(any("below --min-confidence 0.60" in reason for reason in by_skip_id["bad00000001"]["reasons"]))
         self.assertEqual(by_skip_id["lowr0000001"]["height"], 360)
         self.assertIn("explainer", by_skip_id["flag0000001"]["flags"])
@@ -1967,7 +1974,8 @@ class FindQualityGateTests(unittest.TestCase):
         text = sa.render_find_markdown(payload)
         self.assertIn("### Auto-download skips (3)", text)
         self.assertIn("low-value title/channel flag", text)
-        self.assertIn("below --min-height 1080p", text)
+        self.assertIn("below --min-height 1080px", text)
+        self.assertIn("use --min-height 480 (or 720) for archive footage", text)
         self.assertIn("below --min-confidence 0.60", text)
         self.assertIn("quality flags: explainer", text)
 
@@ -1980,7 +1988,10 @@ class FindQualityGateTests(unittest.TestCase):
         lowres["quality"] = verify.quality_info(lowres)
         blocked = sa._auto_download_gate(lowres, min_confidence=0.6, min_height=1080)
         self.assertFalse(blocked["allowed"])
-        self.assertTrue(any("below --min-height 1080p" in reason for reason in blocked["reasons"]))
+        self.assertTrue(any("below --min-height 1080px" in reason for reason in blocked["reasons"]))
+        self.assertTrue(
+            any("use --min-height 480 (or 720) for archive footage" in reason for reason in blocked["reasons"])
+        )
         relaxed = sa._auto_download_gate(lowres, min_confidence=0.6, min_height=720)
         self.assertTrue(relaxed["allowed"])
         disabled = sa._auto_download_gate(lowres, min_confidence=0.0, min_height=0)
@@ -2052,6 +2063,170 @@ class FindQualityGateTests(unittest.TestCase):
         self.assertIsNone(quality["resolution"]["label"])
         self.assertEqual(quality["resolution"]["source"], "unavailable")
         self.assertIn("metadata probe failed", quality["resolution"]["reason"])
+
+
+    def test_auto_min_height_accepts_archive_loc_640x480_and_nasa_720p(self) -> None:
+        loc = {
+            "id": "loc00000001",
+            "title": "San Francisco earthquake and fire, April 18, 1906",
+            "channel": "Library of Congress", "verified": False,
+            "duration": 600, "views": 1000, "width": 640, "height": 480,
+            "url": "https://www.youtube.com/watch?v=loc00000001",
+        }
+        nasa = {
+            "id": "nasa0000001",
+            "title": "Apollo 11 Moonwalk Montage",
+            "channel": "NASA Johnson", "verified": True,
+            "duration": 180, "views": 1000, "width": 1280, "height": 720,
+            "url": "https://www.youtube.com/watch?v=nasa0000001",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            downloaded: list[str] = []
+
+            def fake_download(url, target_dir, **kwargs):
+                downloaded.append(url)
+                return self._fake_record(Path(target_dir), loc if "loc" in url else nasa)
+
+            with mock.patch.object(sa, "find_ytdlp", return_value="/fake/yt-dlp"), mock.patch.object(
+                sa, "yt_search", return_value=[dict(loc)]
+            ), mock.patch.object(sa, "download_via_ytdlp", side_effect=fake_download):
+                loc_payload = sa.run_find(
+                    "1906 San Francisco earthquake", sources=["youtube"], allow_install=False,
+                    download_n=1, out_dir=str(root / "loc"),
+                )
+            loc_candidate = loc_payload["angles"][0]["candidates"][0]
+            self.assertEqual(loc_payload["verification"]["min_height"], 480)
+            self.assertTrue(loc_payload["verification"]["archive_intent"])
+            self.assertTrue(loc_candidate["auto_download"]["eligible"])
+            self.assertEqual(loc_candidate["auto_download"]["min_height"], 480)
+            self.assertIn("https://www.youtube.com/watch?v=loc00000001", downloaded)
+            self.assertEqual(loc_payload["downloads"][0]["entry"]["file"], "loc00000001.mp4")
+
+            with mock.patch.object(sa, "find_ytdlp", return_value="/fake/yt-dlp"), mock.patch.object(
+                sa, "yt_search", return_value=[dict(nasa)]
+            ), mock.patch.object(sa, "download_via_ytdlp", side_effect=fake_download):
+                nasa_payload = sa.run_find(
+                    "Apollo 11", angles_arg="moonwalk", sources=["youtube"], allow_install=False,
+                    download_n=1, out_dir=str(root / "nasa"),
+                )
+        nasa_candidate = nasa_payload["angles"][0]["candidates"][0]
+        self.assertEqual(nasa_payload["verification"]["min_height"], 480)
+        self.assertTrue(nasa_payload["verification"]["archive_intent"])
+        self.assertTrue(nasa_candidate["auto_download"]["eligible"])
+        self.assertEqual(nasa_candidate["auto_download"]["min_height"], 480)
+        self.assertIn("https://www.youtube.com/watch?v=nasa0000001", downloaded)
+
+    def test_explicit_min_height_overrides_archive_auto_and_zero_disables(self) -> None:
+        loc = {
+            "id": "loc00000001",
+            "title": "San Francisco earthquake and fire, April 18, 1906",
+            "channel": "Library of Congress", "verified": False,
+            "duration": 600, "views": 1000, "width": 640, "height": 480,
+            "url": "https://www.youtube.com/watch?v=loc00000001",
+        }
+        with mock.patch.object(sa, "find_ytdlp", return_value="/fake/yt-dlp"), mock.patch.object(
+            sa, "yt_search", return_value=[dict(loc)]
+        ):
+            blocked = sa.run_find(
+                "1906 San Francisco earthquake", sources=["youtube"], allow_install=False,
+                min_height=1080,
+            )
+            disabled = sa.run_find(
+                "1906 San Francisco earthquake", sources=["youtube"], allow_install=False,
+                min_height=0,
+            )
+        blocked_candidate = blocked["angles"][0]["candidates"][0]
+        self.assertEqual(blocked["verification"]["min_height"], 1080)
+        self.assertFalse(blocked_candidate["auto_download"]["eligible"])
+        reasons = " ".join(blocked_candidate["auto_download"]["reasons"])
+        self.assertIn("below --min-height 1080px", reasons)
+        self.assertIn("use --min-height 480 (or 720) for archive footage", reasons)
+        self.assertEqual(disabled["verification"]["min_height"], 0)
+        self.assertTrue(disabled["angles"][0]["candidates"][0]["auto_download"]["eligible"])
+
+    def test_auto_fallback_selects_verified_sd_candidate_when_only_resolution_skip(self) -> None:
+        raw = [{
+            "id": "hd720000001",
+            "title": "Lewis Hamilton Onboard Pole Lap",
+            "channel": "FORMULA 1", "verified": True,
+            "duration": 180, "views": 100, "width": 1280, "height": 720,
+            "url": "https://www.youtube.com/watch?v=hd720000001",
+        }]
+        out_dir = self.root / "fallback-out"
+        downloaded: list[str] = []
+
+        def fake_download(url, target_dir, **kwargs):
+            downloaded.append(url)
+            return self._fake_record(Path(target_dir), raw[0])
+
+        with mock.patch.object(sa, "find_ytdlp", return_value="/fake/yt-dlp"), mock.patch.object(
+            sa, "yt_search", return_value=[dict(raw[0])]
+        ), mock.patch.object(sa, "download_via_ytdlp", side_effect=fake_download):
+            payload = sa.run_find(
+                "Lewis Hamilton", angles_arg="onboard", sources=["youtube"], per_angle=1,
+                download_n=1, out_dir=str(out_dir), allow_install=False,
+            )
+        self.assertEqual(downloaded, ["https://www.youtube.com/watch?v=hd720000001"])
+        self.assertEqual(len(payload["downloads"]), 1)
+        candidate = payload["angles"][0]["candidates"][0]
+        self.assertTrue(candidate["auto_download"].get("fallback_selected"))
+        self.assertTrue(any("auto fallback" in note.get("note", "") for note in payload["download_notes"]))
+        skip_reasons = " ".join(
+            reason for skip in payload["download_skips"] for reason in (skip.get("reasons") or [])
+        )
+        self.assertIn("use --min-height 480 (or 720) for archive footage", skip_reasons)
+
+    def test_auto_reports_clear_remedy_when_only_unverified_sd_skipped(self) -> None:
+        raw = [{
+            "id": "sd720000001",
+            "title": "Lewis Hamilton Onboard Pole Lap",
+            "channel": "Some Channel", "verified": False,
+            "duration": 180, "views": 100, "width": 1280, "height": 720,
+            "url": "https://www.youtube.com/watch?v=sd720000001",
+        }]
+        out_dir = self.root / "report-out"
+        with mock.patch.object(sa, "find_ytdlp", return_value="/fake/yt-dlp"), mock.patch.object(
+            sa, "yt_search", return_value=[dict(raw[0])]
+        ), mock.patch.object(sa, "download_via_ytdlp") as downloader:
+            payload = sa.run_find(
+                "Lewis Hamilton", angles_arg="onboard", sources=["youtube"], per_angle=1,
+                download_n=1, out_dir=str(out_dir), allow_install=False,
+            )
+        downloader.assert_not_called()
+        self.assertEqual(payload["downloads"], [])
+        self.assertTrue(any(
+            "skipped only on resolution" in error.get("message", "")
+            and "use --min-height 480 (or 720) for archive footage" in error.get("message", "")
+            for error in payload["download_errors"]
+        ))
+
+
+class ArchiveIntentTests(unittest.TestCase):
+    def test_archive_intent_detection_and_min_height_resolution(self) -> None:
+        self.assertTrue(verify.parse_intent("1906 San Francisco earthquake").archive)
+        self.assertTrue(verify.parse_intent("1950s factory assembly line").archive)
+        self.assertTrue(verify.parse_intent("Apollo 11 moonwalk").archive)
+        self.assertTrue(verify.parse_intent("Library of Congress newsreel").archive)
+        self.assertTrue(verify.parse_intent("British Pathé election").archive)
+        self.assertTrue(verify.parse_intent("Lewis Hamilton", archive=True).archive)
+        self.assertFalse(verify.parse_intent("Lewis Hamilton").archive)
+        self.assertFalse(verify.parse_intent("Kerch Bridge strike December 2026").archive)
+        self.assertEqual(verify.resolve_min_height("auto", archive=True), 480)
+        self.assertEqual(verify.resolve_min_height("auto", archive=False), 1080)
+        self.assertEqual(verify.resolve_min_height(720, archive=True), 720)
+        self.assertEqual(verify.resolve_min_height(0, archive=True), 0)
+        with self.assertRaises(ValueError):
+            verify.resolve_min_height("bogus")
+        with self.assertRaises(ValueError):
+            verify.resolve_min_height(-5)
+
+    def test_archive_source_match_for_loc_nasa_and_british_pathe(self) -> None:
+        self.assertTrue(verify.archive_source_match({"channel": "Library of Congress"}))
+        self.assertTrue(verify.archive_source_match({"channel": "NASA Johnson"}))
+        self.assertTrue(verify.archive_source_match({"channel": "British Pathé"}))
+        self.assertTrue(verify.archive_source_match({"title": "Apollo 11 (National Archives)"}))
+        self.assertFalse(verify.archive_source_match({"channel": "Some Channel", "title": "Pole lap"}))
 
 
 if __name__ == "__main__":

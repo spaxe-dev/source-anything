@@ -50,13 +50,16 @@ PEXELS_API_KEY=... python3 skills/source-anything/scripts/sa.py find "rainy city
 | `--per-angle N` | `3` | YouTube candidates returned per shot angle. |
 | `--open-limit N` | `5` | Candidates per open source. |
 | `--download N` | off | Download up to the top N YouTube candidates per angle, skipping candidates below the auto-download gates and falling through to the next eligible candidate if one fails. |
-| `--download-open N` | off | Download up to the top N open-source results with usable media (direct Wikimedia/Openverse/stock media, NASA asset manifests, archived video with a resolved derivative), preferring known open licences and higher resolution/duration. The pick reason appears in Markdown/JSON and `sources.json`. Explicit downloads remain allowed for any licence signal. |
+| `--download-open N` | off | Download up to the top N open-source results with usable media (direct Wikimedia/Openverse/stock media, NASA asset manifests, archived video with a resolved derivative), preferring Public Domain/CC0 then CC-BY/BY-SA, original archival sources and higher-resolution originals over SD reuploads; known heights below the resolved `--min-height` are skipped and recorded in `download_skips`, unknown dimensions pass with a note. The pick reason appears in Markdown/JSON and `sources.json`. Explicit downloads remain allowed for any licence signal. |
 | `--max-duration SECONDS` | `1800` | When downloading, skip YouTube candidates longer than this and move to the next candidate; `0` disables the limit. |
 | `--out DIR` | `footage/<subject-slug>` when downloading | Output folder. |
 | `--max-height N` | `1080` | Maximum video height for yt-dlp downloads. |
 | `--max-mb N` | `0` (unlimited) | Maximum file size in MB for downloads, direct and yt-dlp; `0` is unlimited. |
 | `--min-confidence X` | `0.60` | Auto-download confidence floor (0–1): lower-confidence finalists stay listed with skip reasons but are not auto-fetched; `0` disables. |
-| `--min-height P` | `1080` | Auto-download source-height floor: finalists with a probed height below this stay listed but are skipped; unknown height passes with a note; `0` disables. |
+| `--min-height P\|auto` | `auto` | Source-height gate for `--download` and `--download-open`: known heights below the floor stay listed but are skipped with a remedy hint; unknown height passes with a note. `auto` resolves to 1080px for modern requests and 480px for historical/archive queries (years <= 1995, archive terms, archive institutions, `--archive`) or archive-source candidates; explicit `P` overrides, `0` disables. |
+| `--archive` | off | Treat the request as archive/historical footage for auto defaults and open original-source preference. |
+| `--total-mb N` | `500` | Total projected/actual size budget across `find` auto-downloads; over-budget candidates are skipped with `projected_bytes`; `0` = unlimited. Explicit `download` stays unlimited. |
+| `--dry-run` | off | Plan `find` auto-downloads with projected sizes and skip reasons without fetching media or writing files; JSON adds `plan`/`projected_total_bytes`/`budget`. |
 | `--no-install` | off | Do not auto-install yt-dlp. |
 | `--json` | off | Machine-readable output. |
 

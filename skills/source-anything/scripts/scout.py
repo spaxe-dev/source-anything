@@ -97,6 +97,23 @@ STOCK_PROVIDERS = {
 LICENSE_TIERS = ("open", "conditional", "unknown")
 LICENSE_TIER_RANK = {"open": 2, "conditional": 1, "unknown": 0}
 LICENSE_BONUS = {"open": 2.0, "conditional": 0.5, "unknown": 0.0}
+# Finer ordering inside the existing coarse tiers (license_tier values stay
+# unchanged for backward compatibility): Public Domain/CC0 > CC-BY/CC-BY-SA >
+# other open terms (stock/NASA guidelines) > conditional > unknown.
+LICENSE_SUBTIERS = ("public_domain", "cc_by", "open_other", "conditional", "unknown")
+LICENSE_SUBTIER_RANK = {
+    "public_domain": 4,
+    "cc_by": 3,
+    "open_other": 2,
+    "conditional": 1,
+    "unknown": 0,
+}
+ARCHIVAL_INSTITUTION_RE = re.compile(
+    r"library of congress|loc\.gov|\bloc[-_ ]|national archives|\bnara\b|prelinger|"
+    r"british path[eé]|national aeronautics|\bnasa\b|miles brothers|"
+    r"\bap archive\b|wikimedia commons",
+    re.IGNORECASE,
+)
 
 
 def _contact_fragment() -> str:
@@ -386,6 +403,85 @@ def _item_license_spdx(item: dict) -> Optional[str]:
     return license_profile(item.get("license"), item.get("license_url"), item.get("source")).get("spdx")
 
 
+def _item_license_subtier(
+    item: dict, tier: Optional[str] = None, spdx: Optional[str] = None
+) -> str:
+    """Finer licence ranking inside the existing open/conditional/unknown tiers."""
+    tier = tier or _item_license_tier(item)
+    if tier == "unknown":
+        return "unknown"
+    if tier == "conditional":
+        return "conditional"
+    code = str(spdx or _item_license_spdx(item) or "").upper()
+    text = str(item.get("license") or "").lower()
+    url = str(item.get("license_url") or "").lower()
+    if code in ("CC0-1.0", "PDM-1.0") or "pdm-1.0" in url or "publicdomain" in url:
+        return "public_domain"
+    if (
+        "public domain" in text
+        or "no known copyright" in text
+        or "no known restrictions" in text
+        or "cc0" in text
+        or licensing.is_public_domain_claim(item.get("license"))
+    ):
+        return "public_domain"
+    if code.startswith("CC-BY") or "creativecommons.org/licenses/by" in url or "cc by" in text:
+        return "cc_by"
+    return "open_other"
+
+
+def _effective_height(width: Any, height: Any) -> float:
+    w = _as_number(width) or 0.0
+    h = _as_number(height) or 0.0
+    if h > 0:
+        return h
+    if w > 0:
+        return w * 9.0 / 16.0
+    return 0.0
+
+
+def _resolution_tier(width: Any, height: Any) -> str:
+    effective = _effective_height(width, height)
+    if effective <= 0:
+        return "unknown"
+    if effective >= 2160:
+        return "2160p"
+    if effective >= 1440:
+        return "1440p"
+    if effective >= 1080:
+        return "1080p"
+    if effective >= 720:
+        return "720p"
+    if effective >= 480:
+        return "480p"
+    return "sd"
+
+
+def _resolution_penalty(width: Any, height: Any) -> float:
+    """Gating quality penalty so an SD reupload cannot beat an HD original on a tiny edge.
+
+    Unknown dimensions are neutral (auto-download reports a note instead).
+    """
+    effective = _effective_height(width, height)
+    if effective <= 0 or effective >= 720:
+        return 0.0
+    if effective >= 480:
+        return 0.75
+    return 2.0
+
+
+def _is_original_source(item: dict) -> bool:
+    source = str(item.get("source") or "").strip().lower()
+    if source != "archive":
+        return source in ("wikimedia", "nasa", "openverse") or source in STOCK_SOURCES
+    fields = (
+        "title", "author", "creator", "description", "rights", "license",
+        "identifier", "page_url", "collection", "subject",
+    )
+    text = " ".join(str(item.get(key) or "") for key in fields)
+    return bool(ARCHIVAL_INSTITUTION_RE.search(text))
+
+
 def _resolution_score(width: Any, height: Any) -> float:
     w = _as_number(width) or 0.0
     h = _as_number(height) or 0.0
@@ -484,9 +580,25 @@ def _score_open_entry(item: dict, token_sets: list[list[str]]) -> tuple[float, d
     prior = SOURCE_PRIOR.get(source_name, 0.0)
     tier = _item_license_tier(item)
     spdx = _item_license_spdx(item)
+    subtier = _item_license_subtier(item, tier, spdx)
     quality = _quality_score(item)
     proximity = _title_proximity(token_sets, item.get("title") or "")
-    score = relevance + prior + LICENSE_BONUS.get(tier, 0.0) + quality + 0.35 * proximity
+    width_value = _positive_int(item.get("width"))
+    height_value = _positive_int(item.get("height"))
+    resolution_tier = _resolution_tier(width_value, height_value)
+    resolution_penalty = _resolution_penalty(width_value, height_value)
+    original_source = _is_original_source(item)
+    archive_reupload = source_name == "archive" and not original_source
+    source_adjust = -0.15 if archive_reupload else 0.0
+    score = (
+        relevance
+        + prior
+        + LICENSE_BONUS.get(tier, 0.0)
+        + quality
+        + 0.35 * proximity
+        + source_adjust
+        - resolution_penalty
+    )
     title_tokens = tokenize(item.get("title") or "")
     precision = hits / max(1, len(title_tokens)) if token_sets else 0.0
     details = {
@@ -497,14 +609,21 @@ def _score_open_entry(item: dict, token_sets: list[list[str]]) -> tuple[float, d
         "proximity": proximity,
         "source_prior": prior,
         "license_tier": tier,
+        "license_subtier": subtier,
+        "license_subtier_rank": LICENSE_SUBTIER_RANK.get(subtier, 0),
         "license_spdx": spdx,
         "quality_score": quality,
         "resolution_score": max(
             _resolution_score(item.get("width"), item.get("height")),
             _resolution_score(item.get("thumbnail_width"), item.get("thumbnail_height")),
         ),
-        "width": _positive_int(item.get("width")),
-        "height": _positive_int(item.get("height")),
+        "resolution_tier": resolution_tier,
+        "resolution_penalty": resolution_penalty,
+        "original_source": original_source,
+        "archive_reupload": archive_reupload,
+        "source_adjust": source_adjust,
+        "width": width_value,
+        "height": height_value,
         "duration": _as_number(item.get("duration")),
         "metadata_coverage": round(meta_cov, 4),
     }
@@ -531,20 +650,32 @@ def explain_open_result(item: dict, query: Any) -> dict:
     if len(license_text) > 60:
         license_text = license_text[:59].rstrip() + "…"
     tier = details["license_tier"]
+    subtier = details.get("license_subtier") or "unknown"
     if tier == "open":
-        reason_part = f"open licence ({license_text})"
+        reason_part = f"open licence [{subtier}] ({license_text})"
     elif tier == "conditional":
         reason_part = f"licence needs review ({license_text})"
     else:
         reason_part = "licence unknown (verify on source page)"
     parts = [reason_part]
     if details.get("width") and details.get("height"):
-        parts.append(f"{details['width']}x{details['height']}")
+        resolution_text = f"{details['width']}x{details['height']}"
+        resolution_tier = details.get("resolution_tier")
+        if resolution_tier and resolution_tier != "unknown":
+            resolution_text += f" ({resolution_tier})"
+        parts.append(resolution_text)
+    elif details.get("resolution_tier") and details.get("resolution_tier") != "unknown":
+        parts.append(f"resolution {details['resolution_tier']}")
     duration = _format_evidence_duration(details.get("duration"))
     if duration:
         parts.append(duration)
     parts.append(f"relevance {details['relevance']:.2f}")
     parts.append(f"quality {details['quality_score']:.2f}")
+    penalty = details.get("resolution_penalty")
+    if isinstance(penalty, (int, float)) and penalty > 0:
+        parts.append(f"low-resolution penalty -{penalty:g}")
+    if details.get("archive_reupload"):
+        parts.append("archive reupload")
     source_name = str(item.get("source") or "").strip().lower()
     if source_name:
         parts.append(source_name)
@@ -569,13 +700,16 @@ def rank_open_results(
     ``min_proximity`` optionally drops full-coverage titles whose query tokens
     are scattered far apart (partial titles are governed by ``min_coverage``).
     Known open licences sort ahead of conditional/unrecognized ones; within a
-    tier, title relevance, proximity, source prior and resolution/duration
-    evidence decide. Items are returned as the same dicts, unmutated, with
-    stable tie-breaking by input order. No fields are added, so callers keep
-    their output schema.
+    tier, finer licence subtiers order Public Domain/CC0 ahead of CC-BY/BY-SA
+    and other open terms, then title relevance, proximity, source prior and
+    resolution/duration evidence decide. Low-resolution items carry a quality
+    penalty and Archive reuploads lose a small source adjustment so an SD copy
+    cannot outrank a higher-resolution original on a tiny relevance edge. Items
+    are returned as the same dicts, unmutated, with stable tie-breaking by
+    input order. No fields are added, so callers keep their output schema.
     """
     token_sets = _query_token_sets(query)
-    scored: list[tuple[int, float, int, dict]] = []
+    scored: list[tuple[int, int, float, int, dict]] = []
     for position, item in enumerate(results or []):
         if not isinstance(item, dict):
             continue
@@ -590,9 +724,10 @@ def rank_open_results(
         ):
             continue
         tier_rank = LICENSE_TIER_RANK.get(details["license_tier"], 0)
-        scored.append((-tier_rank, -details["score"], position, item))
-    scored.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
-    ranked = [item for _tier, _score, _position, item in scored]
+        subtier_rank = LICENSE_SUBTIER_RANK.get(details.get("license_subtier"), 0)
+        scored.append((-tier_rank, -subtier_rank, -details["score"], position, item))
+    scored.sort(key=lambda entry: (entry[0], entry[1], entry[2], entry[3]))
+    ranked = [item for _tier, _subtier, _score, _position, item in scored]
     if limit is not None:
         ranked = ranked[: max(0, int(limit))]
     return ranked
