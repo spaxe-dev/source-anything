@@ -437,6 +437,17 @@ class ReviewAndThumbnailTests(unittest.TestCase):
 
 
 class CertificateAndCliIntegrationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Offline tests must not depend on ffmpeg/ffprobe being installed on the runner.
+        self._ffmpeg_patch = mock.patch.object(sa, "find_ffmpeg", return_value="/fake/ffmpeg")
+        self._ffprobe_patch = mock.patch.object(sa, "find_ffprobe", return_value="/fake/ffprobe")
+        self._ffmpeg_patch.start()
+        self._ffprobe_patch.start()
+
+    def tearDown(self) -> None:
+        self._ffprobe_patch.stop()
+        self._ffmpeg_patch.stop()
+
     def _run_main(self, argv: list) -> tuple:
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
@@ -658,6 +669,12 @@ class CertificateAndCliIntegrationTests(unittest.TestCase):
             self.assertTrue(entry["needs_visual_review"])
             self.assertIsNone(sa._attach_visual_evidence(record, out, enabled=False))
             self.assertIsNone(sa._attach_visual_evidence({"entry": entry, "path": str(out / "missing.mp4")}, out))
+            with mock.patch.object(sa, "find_ffmpeg", return_value=None):
+                missing_entry = {"file": "clip.mp4", "title": "Clip"}
+                missing_record = {"entry": missing_entry, "path": str(clip)}
+                unavailable = sa._attach_visual_evidence(missing_record, out)
+                self.assertIn("ffmpeg", unavailable["error"])
+                self.assertEqual(unavailable["evidence_type"], "unavailable")
 
     def test_parser_defaults_and_no_contact_sheet_flags(self) -> None:
         parser = sa.build_parser()

@@ -1027,6 +1027,10 @@ def find_ffmpeg() -> Optional[str]:
     return shutil.which("ffmpeg")
 
 
+def find_ffprobe() -> Optional[str]:
+    return shutil.which("ffprobe")
+
+
 def _unlink_quiet(path: Any) -> None:
     try:
         Path(path).unlink()
@@ -1213,7 +1217,7 @@ def _attach_visual_evidence(
     is_image = file_path.suffix.lower() in visual.IMAGE_EXTS
     preview_dir = _visual_preview_dir(target_dir, str(file_path.resolve()), label=file_path.stem)
     ffmpeg = find_ffmpeg()
-    ffprobe = shutil.which("ffprobe")
+    ffprobe = find_ffprobe()
     evidence: Optional[dict] = None
     if not ffmpeg or not ffprobe:
         evidence = {
@@ -7640,7 +7644,7 @@ def cmd_preview(args: argparse.Namespace) -> int:
     allow_install = not bool(getattr(args, "no_install", False))
     ytdlp = None
     ffmpeg = find_ffmpeg()
-    ffprobe = shutil.which("ffprobe")
+    ffprobe = find_ffprobe()
     results = []
     for target in args.targets:
         eprint(f"[sa] previewing {target} ...")
