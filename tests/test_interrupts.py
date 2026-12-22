@@ -143,7 +143,7 @@ class SignalCleanupAndStateTests(unittest.TestCase):
             self.assertEqual(len(payload["downloads"]), 1)
             self.assertEqual(payload["interrupted_download"]["url"], candidates[1]["url"])
             self.assertIn("second.mp4.part", payload["partial_files_cleaned"])
-            self.assertEqual(payload["manifest"], str(out / "sources.json"))
+            self.assertEqual(Path(payload["manifest"]).resolve(), (out / "sources.json").resolve())
             manifest = json.loads((out / "sources.json").read_text(encoding="utf-8"))
             self.assertEqual([asset["file"] for asset in manifest["assets"]], ["first.mp4"])
             state = json.loads((out / "find-state.json").read_text(encoding="utf-8"))
