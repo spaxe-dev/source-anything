@@ -519,6 +519,7 @@ class ScoutTests(unittest.TestCase):
             'incategory:"Videos of cricket" filetype:webm',
         )
 
+        scout.clear_wikimedia_cache()
         captured = []
         replies = [
             {"error": {"code": "cirrussearch-too-busy-error"}},
@@ -531,15 +532,16 @@ class ScoutTests(unittest.TestCase):
 
         with mock.patch.object(scout, "get_json", side_effect=fake_get_json), mock.patch.object(
             scout.time, "sleep"
-        ) as sleeper:
+        ) as sleeper, mock.patch.object(scout.random, "uniform", return_value=0.0):
             self.assertEqual(
                 scout.search_wikimedia('category:"Videos of cricket"', "video", 3, 5, 1), []
             )
         self.assertEqual(len(captured), 2)
-        sleeper.assert_called_once_with(1.5)
+        sleeper.assert_called_once_with(2.0)
         params = urllib.parse.parse_qs(urllib.parse.urlsplit(captured[0]).query)
         self.assertEqual(params["gsrsearch"], ['incategory:"Videos of cricket" filetype:video'])
         self.assertEqual(params["gsrnamespace"], ["6"])
+        scout.clear_wikimedia_cache()
 
     def test_nasa_filters_noise_dedupes_and_ranks(self) -> None:
         def row(nasa_id, title, media_type="image", date="1969-07-20T00:00:00Z", desc="", keywords=None):
@@ -1028,21 +1030,323 @@ class ArchiveEnrichmentAndDedupeTests(unittest.TestCase):
         self.assertEqual(out, [same_identifier, same_title_one, other_source])
 
     def test_wikimedia_busy_retries_exhausted_surfaces_error_code(self) -> None:
-        replies = [{"error": {"code": "cirrussearch-too-busy-error"}} for _ in range(4)]
+        scout.clear_wikimedia_cache()
+        calls = []
+
+        def fake_get_json(url, timeout=20, retries=1):
+            calls.append(url)
+            if "gsrsearch" in url and "commons.wikimedia.org" in url:
+                return {"error": {"code": "cirrussearch-too-busy-error"}}
+            if "/rest.php/v1/search/page" in url:
+                raise RuntimeError("HTTP 503 from commons.wikimedia.org: media search unavailable")
+            if "en.wikipedia.org" in url:
+                raise RuntimeError("HTTP 503 from en.wikipedia.org: lookup unavailable")
+            raise AssertionError(f"unexpected Wikimedia fallback URL: {url}")
+
+        with mock.patch.object(scout, "get_json", side_effect=fake_get_json), mock.patch.object(
+            scout.time, "sleep"
+        ) as sleeper, mock.patch.object(scout.random, "uniform", return_value=0.0):
+            with self.assertRaises(RuntimeError) as ctx:
+                scout.search_wikimedia("robots", "video", 3, 5, 1)
+        primary_calls = [url for url in calls if "gsrsearch" in url and "commons.wikimedia.org" in url]
+        self.assertEqual(len(primary_calls), 5)
+        self.assertEqual(len(calls), 7)  # 5 primary + MediaSearch REST + Wikipedia lookup
+        self.assertEqual([call.args[0] for call in sleeper.call_args_list], [2.0, 4.0, 8.0, 16.0])
+        message = str(ctx.exception)
+        self.assertIn("cirrussearch-too-busy-error", message)
+        self.assertIn("5 attempts", message)
+        self.assertIn("MediaSearch REST", message)
+        self.assertIn("Wikipedia/Wikidata Commons files", message)
+        self.assertIn("fallback failed", message)
+        scout.clear_wikimedia_cache()
+
+    def test_wikimedia_busy_retry_after_and_cap(self) -> None:
+        scout.clear_wikimedia_cache()
+        replies = [
+            {"error": {"code": "maxlag", "retry-after": "7"}},
+            {"query": {"pages": []}},
+        ]
 
         def fake_get_json(url, timeout=20, retries=1):
             return replies.pop(0)
 
-        with mock.patch.object(scout, "get_json", side_effect=fake_get_json) as getter, mock.patch.object(
+        with mock.patch.object(scout, "get_json", side_effect=fake_get_json), mock.patch.object(
+            scout.time, "sleep"
+        ) as sleeper, mock.patch.object(scout.random, "uniform", return_value=0.0):
+            self.assertEqual(scout.search_wikimedia("robots", "video", 3, 5, 1), [])
+            sleeper.assert_called_once_with(7.0)
+            self.assertEqual(scout._wikimedia_busy_delay(10, {"retry-after": "120"}), 30.0)
+            self.assertEqual(scout._wikimedia_busy_delay(0, None), 2.0)
+            self.assertEqual(scout._wikimedia_busy_delay(1, None), 4.0)
+            self.assertEqual(scout._wikimedia_busy_delay(2, None), 8.0)
+            self.assertEqual(scout._wikimedia_busy_delay(3, None), 16.0)
+        scout.clear_wikimedia_cache()
+
+    def test_wikimedia_http_retry_after_is_honoured_and_long_wait_not_retried(self) -> None:
+        scout.clear_wikimedia_cache()
+        calls = []
+
+        def fake_get_json(url, timeout=20, retries=1):
+            calls.append(url)
+            if len(calls) == 1:
+                raise RuntimeError(
+                    "HTTP 429 from commons.wikimedia.org: slow down (retry after 12s)"
+                )
+            return {"query": {"pages": []}}
+
+        with mock.patch.object(scout, "get_json", side_effect=fake_get_json), mock.patch.object(
+            scout.time, "sleep"
+        ) as sleeper, mock.patch.object(scout.random, "uniform", return_value=0.0):
+            self.assertEqual(scout.search_wikimedia("retry after subject", "video", 3, 5, 1), [])
+        self.assertEqual(len(calls), 2)
+        sleeper.assert_called_once_with(12.0)
+        scout.clear_wikimedia_cache()
+
+        long_wait_calls = []
+
+        def long_wait(url, timeout=20, retries=1):
+            long_wait_calls.append(url)
+            raise RuntimeError("HTTP 429 from commons.wikimedia.org: slow (retry after 120s)")
+
+        with mock.patch.object(scout, "get_json", side_effect=long_wait), mock.patch.object(
             scout.time, "sleep"
         ) as sleeper:
             with self.assertRaises(RuntimeError) as ctx:
-                scout.search_wikimedia("robots", "video", 3, 5, 1)
-        self.assertEqual(getter.call_count, 4)
-        self.assertEqual([call.args[0] for call in sleeper.call_args_list], [1.5, 3.0, 6.0])
-        message = str(ctx.exception)
-        self.assertIn("cirrussearch-too-busy-error", message)
-        self.assertIn("4 attempts", message)
+                scout.search_wikimedia("long wait subject", "video", 3, 5, 1)
+        self.assertEqual(len(long_wait_calls), 1)
+        sleeper.assert_not_called()
+        self.assertIn("retry after 120s", str(ctx.exception))
+        scout.clear_wikimedia_cache()
+
+    def test_wikimedia_busy_falls_back_to_mediasearch_and_title_lookup(self) -> None:
+        scout.clear_wikimedia_cache()
+        calls = []
+        imageinfo_payload = {
+            "query": {
+                "pages": [
+                    {
+                        "title": "File:Apollo 11 landing.webm",
+                        "imageinfo": [
+                            {
+                                "mime": "video/webm",
+                                "url": "https://upload.wikimedia.org/wikipedia/commons/a/ab/Apollo_11_landing.webm",
+                                "descriptionurl": "https://commons.wikimedia.org/wiki/File:Apollo_11_landing.webm",
+                                "width": 1280,
+                                "height": 720,
+                                "size": 12345,
+                                "extmetadata": {
+                                    "LicenseShortName": {"value": "Public domain"},
+                                    "Artist": {"value": "NASA"},
+                                },
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+
+        def fake_get_json(url, timeout=20, retries=1):
+            calls.append(url)
+            params = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+            if "gsrsearch" in params:
+                return {"error": {"code": "cirrussearch-too-busy-error"}}
+            if "/rest.php/v1/search/page" in url:
+                self.assertIn("Apollo 11 filetype:video", params["q"][0])
+                return {"pages": [{"title": "File:Apollo 11 landing.webm"}]}
+            if params.get("titles") == ["File:Apollo 11 landing.webm"]:
+                self.assertEqual(params.get("action"), ["query"])
+                self.assertEqual(params.get("prop"), ["imageinfo"])
+                return imageinfo_payload
+            raise AssertionError(f"unexpected URL: {url}")
+
+        with mock.patch.object(scout, "get_json", side_effect=fake_get_json), mock.patch.object(
+            scout.time, "sleep"
+        ) as sleeper, mock.patch.object(scout.random, "uniform", return_value=0.0):
+            payload = scout.scout("Apollo 11", "video", ["wikimedia"], 3, 5, 1)
+        self.assertEqual(len(payload["results"]), 1)
+        self.assertEqual(payload["results"][0]["title"], "Apollo 11 landing.webm")
+        self.assertEqual(payload["results"][0]["author"], "NASA")
+        self.assertEqual(len([url for url in calls if "gsrsearch" in url]), 5)
+        self.assertEqual([call.args[0] for call in sleeper.call_args_list], [2.0, 4.0, 8.0, 16.0])
+        self.assertTrue(
+            any(
+                error["source"] == "wikimedia"
+                and "fallback" in error["message"]
+                and "MediaSearch REST" in error["message"]
+                for error in payload["errors"]
+            ),
+            payload["errors"],
+        )
+        scout.clear_wikimedia_cache()
+
+    def test_wikimedia_busy_falls_back_to_wikidata_after_mediasearch_error(self) -> None:
+        scout.clear_wikimedia_cache()
+        calls = []
+        imageinfo_payload = {
+            "query": {
+                "pages": [
+                    {
+                        "title": "File:Apollo 11 moonwalk.webm",
+                        "imageinfo": [
+                            {
+                                "mime": "video/webm",
+                                "url": "https://upload.wikimedia.org/wikipedia/commons/a/ab/Apollo_11_moonwalk.webm",
+                                "descriptionurl": "https://commons.wikimedia.org/wiki/File:Apollo_11_moonwalk.webm",
+                                "extmetadata": {"LicenseShortName": {"value": "Public domain"}},
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+
+        def fake_get_json(url, timeout=20, retries=1):
+            calls.append(url)
+            params = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+            if "en.wikipedia.org" in url:
+                return {"query": {"pages": [{"pageprops": {"wikibase_item": "Q43653"}}]}}
+            if "gsrsearch" in params and "commons.wikimedia.org" in url:
+                return {"error": {"code": "cirrussearch-too-busy-error"}}
+            if "/rest.php/v1/search/page" in url:
+                raise RuntimeError("HTTP 503 from commons.wikimedia.org: media search down")
+            if "wikidata.org" in url:
+                self.assertEqual(params.get("ids"), ["Q43653"])
+                return {
+                    "entities": {
+                        "Q43653": {
+                            "claims": {
+                                "P10": [
+                                    {
+                                        "mainsnak": {
+                                            "datavalue": {"value": "Apollo 11 moonwalk.webm"}
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            if params.get("titles") == ["File:Apollo 11 moonwalk.webm"]:
+                return imageinfo_payload
+            raise AssertionError(f"unexpected URL: {url}")
+
+        with mock.patch.object(scout, "get_json", side_effect=fake_get_json), mock.patch.object(
+            scout.time, "sleep"
+        ), mock.patch.object(scout.random, "uniform", return_value=0.0):
+            items = scout.search_wikimedia("Apollo 11", "video", 3, 5, 1)
+        self.assertEqual([item["title"] for item in items], ["Apollo 11 moonwalk.webm"])
+        self.assertTrue(any("Wikipedia/Wikidata Commons files" in warning for warning in items.warnings))
+        self.assertTrue(any("MediaSearch REST" in warning for warning in items.warnings))
+        self.assertTrue(any("en.wikipedia.org" in url or "wikidata.org" in url for url in calls))
+        scout.clear_wikimedia_cache()
+
+    def test_wikimedia_category_busy_falls_back_to_category_members(self) -> None:
+        scout.clear_wikimedia_cache()
+        calls = []
+        category_payload = {
+            "query": {
+                "pages": [
+                    {
+                        "title": "File:Cricket shot.webm",
+                        "imageinfo": [
+                            {
+                                "mime": "video/webm",
+                                "url": "https://upload.wikimedia.org/wikipedia/commons/a/ab/Cricket_shot.webm",
+                                "descriptionurl": "https://commons.wikimedia.org/wiki/File:Cricket_shot.webm",
+                                "extmetadata": {"LicenseShortName": {"value": "CC BY 4.0"}},
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+
+        def fake_get_json(url, timeout=20, retries=1):
+            calls.append(url)
+            params = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+            if params.get("gsrsearch"):
+                return {"error": {"code": "cirrussearch-too-busy-error"}}
+            if params.get("generator") == ["categorymembers"]:
+                self.assertEqual(params.get("gcmtitle"), ["Category:Videos of cricket"])
+                return category_payload
+            raise AssertionError(f"unexpected URL: {url}")
+
+        with mock.patch.object(scout, "get_json", side_effect=fake_get_json), mock.patch.object(
+            scout.time, "sleep"
+        ), mock.patch.object(scout.random, "uniform", return_value=0.0):
+            items = scout.search_wikimedia('category:"Videos of cricket"', "video", 3, 5, 1)
+        self.assertEqual([item["title"] for item in items], ["Cricket shot.webm"])
+        self.assertTrue(any("Commons category members" in warning for warning in items.warnings))
+        self.assertTrue(any("generator=categorymembers" in url for url in calls))
+        scout.clear_wikimedia_cache()
+
+    def test_wikimedia_direct_file_title_lookup_skips_cirrussearch(self) -> None:
+        scout.clear_wikimedia_cache()
+        calls = []
+        payload = {
+            "query": {
+                "pages": [
+                    {
+                        "title": "File:Apollo 11 crew.jpg",
+                        "imageinfo": [
+                            {
+                                "mime": "image/jpeg",
+                                "url": "https://upload.wikimedia.org/wikipedia/commons/a/ab/Apollo_11_crew.jpg",
+                                "descriptionurl": "https://commons.wikimedia.org/wiki/File:Apollo_11_crew.jpg",
+                                "width": 400,
+                                "height": 300,
+                                "extmetadata": {"LicenseShortName": {"value": "Public domain"}},
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+
+        def fake_get_json(url, timeout=20, retries=1):
+            calls.append(url)
+            return payload
+
+        with mock.patch.object(scout, "get_json", side_effect=fake_get_json):
+            items = scout.search_wikimedia("File:Apollo 11 crew.jpg", "image", 3, 5, 1)
+        self.assertEqual([item["title"] for item in items], ["Apollo 11 crew.jpg"])
+        self.assertEqual(len(calls), 1)
+        params = urllib.parse.parse_qs(urllib.parse.urlsplit(calls[0]).query)
+        self.assertEqual(params.get("titles"), ["File:Apollo 11 crew.jpg"])
+        self.assertNotIn("gsrsearch", params)
+        self.assertEqual(params.get("prop"), ["imageinfo"])
+        scout.clear_wikimedia_cache()
+
+    def test_wikimedia_search_cache_hit_and_copy_isolation(self) -> None:
+        scout.clear_wikimedia_cache()
+        payload = {
+            "query": {
+                "pages": [
+                    {
+                        "index": 1,
+                        "title": "File:Cached image.jpg",
+                        "imageinfo": [
+                            {
+                                "mime": "image/jpeg",
+                                "url": "https://upload.wikimedia.org/wikipedia/commons/a/ab/Cached_image.jpg",
+                                "descriptionurl": "https://commons.wikimedia.org/wiki/File:Cached_image.jpg",
+                                "extmetadata": {"LicenseShortName": {"value": "CC BY 4.0"}},
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+        with mock.patch.object(scout, "get_json", return_value=payload) as getter:
+            first = scout.search_wikimedia("Cached image subject", "image", 3, 5, 0)
+            second = scout.search_wikimedia("Cached image subject", "image", 3, 5, 0)
+            self.assertEqual(getter.call_count, 1)
+            self.assertEqual([item["title"] for item in second], ["Cached image.jpg"])
+            first[0]["title"] = "Mutated"
+            third = scout.search_wikimedia("Cached image subject", "image", 3, 5, 0)
+            self.assertEqual([item["title"] for item in third], ["Cached image.jpg"])
+            self.assertEqual(getter.call_count, 1)
+        scout.clear_wikimedia_cache()
 
     def test_archive_search_respects_retry_after(self) -> None:
         class FakeResponse:

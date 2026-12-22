@@ -1198,6 +1198,267 @@ def from_open_source(source: Optional[str], license_text: Optional[str], license
     )
 
 
+# --------------------------------------------------------------------------
+# Wikimedia Commons file-page metadata (extmetadata)
+# --------------------------------------------------------------------------
+
+
+def _clean_meta_text(value: Any, limit: Optional[int] = 300) -> Optional[str]:
+    """Flatten and strip HTML from a MediaWiki extmetadata value safely."""
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        value = value.get("value")
+    if isinstance(value, (list, tuple)):
+        value = ", ".join(
+            part for part in (_clean_meta_text(item, None) for item in value) if part
+        )
+    if not isinstance(value, str):
+        value = str(value)
+    text = re.sub(r"(?is)<(script|style)\b[^>]*>.*?</\1>", " ", value)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = html.unescape(text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return None
+    if limit and len(text) > limit:
+        text = text[: limit - 1].rstrip() + "…"
+    return text
+
+
+def _commons_file_page_url(filename: str) -> Optional[str]:
+    name = urllib.parse.unquote(str(filename or "").strip()).replace(" ", "_").lstrip("/")
+    if not name or "/" in name:
+        return None
+    quoted = urllib.parse.quote(name, safe="()_,!$&'()*+,;=:@")
+    return "https://commons.wikimedia.org/wiki/File:" + quoted
+
+
+def commons_file_page_from_upload_url(url: Any) -> Optional[str]:
+    """Derive the Commons ``File:`` page URL from an upload.wikimedia.org URL.
+
+    Handles direct originals (``/wikipedia/commons/a/ab/Name.webm``) and
+    thumbnail paths (``/wikipedia/commons/thumb/a/ab/Name.webm/640px-Name.webm``),
+    including percent-encoded file names. Other wikis/CDNs return ``None``.
+    """
+    if not url:
+        return None
+    try:
+        parts = urllib.parse.urlsplit(str(url).strip())
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https"):
+        return None
+    host = (parts.hostname or "").lower().strip(".")
+    if host != "upload.wikimedia.org":
+        return None
+    segments = [segment for segment in (parts.path or "").split("/") if segment]
+    if len(segments) < 5:
+        return None
+    if segments[0].lower() != "wikipedia" or segments[1].lower() != "commons":
+        return None
+    rest = segments[2:]
+    if rest[0].lower() == "thumb":
+        if len(rest) < 4:
+            return None
+        raw_name = rest[3]
+    else:
+        if len(rest) < 3:
+            return None
+        raw_name = rest[2]
+    filename = urllib.parse.unquote(raw_name).strip()
+    if not filename:
+        return None
+    return _commons_file_page_url(filename)
+
+
+def normalize_commons_file_page(url: Any) -> Optional[str]:
+    """Return the canonical Commons ``File:`` page URL for a Commons file-page URL."""
+    if not url:
+        return None
+    try:
+        parts = urllib.parse.urlsplit(str(url).strip())
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https"):
+        return None
+    host = (parts.hostname or "").lower().strip(".")
+    if host not in ("commons.wikimedia.org", "commons.m.wikimedia.org"):
+        return None
+    path = parts.path or ""
+    raw_title: Optional[str] = None
+    if path.lower().startswith("/wiki/"):
+        raw_title = urllib.parse.unquote(path[len("/wiki/") :])
+    elif path.lower().rstrip("/") in ("/w/index.php", "/index.php"):
+        query = urllib.parse.parse_qs(parts.query or "")
+        for key in ("title", "page"):
+            values = query.get(key) or []
+            if values:
+                raw_title = urllib.parse.unquote(values[0])
+                break
+    if not raw_title or not raw_title.lower().startswith("file:"):
+        return None
+    filename = raw_title[5:].strip()
+    if not filename:
+        return None
+    return _commons_file_page_url(filename)
+
+
+def commons_file_title_from_page_url(url: Any) -> Optional[str]:
+    """Return a MediaWiki ``File:Name`` title for a Commons file page or upload URL."""
+    page = normalize_commons_file_page(url) or commons_file_page_from_upload_url(url)
+    if not page:
+        return None
+    try:
+        path = urllib.parse.urlsplit(page).path or ""
+    except ValueError:
+        return None
+    raw = urllib.parse.unquote(path[len("/wiki/") :])
+    if not raw.lower().startswith("file:"):
+        return None
+    filename = raw[5:].replace("_", " ").strip()
+    return f"File:{filename}" if filename else None
+
+
+def commons_file_page_from_title(title: Any) -> Optional[str]:
+    text = str(title or "").strip()
+    if text.lower().startswith("file:"):
+        text = text[5:]
+    text = text.strip()
+    if not text:
+        return None
+    return _commons_file_page_url(text)
+
+
+def _extmetadata_value(meta: dict, key: str, limit: Optional[int] = 300) -> Optional[str]:
+    if not isinstance(meta, dict):
+        return None
+    return _clean_meta_text(meta.get(key), limit)
+
+
+def _extmetadata_url(value: Optional[str]) -> Optional[str]:
+    if not value:
+        return None
+    text = value.strip()
+    if text.startswith("//"):
+        text = "https:" + text
+    try:
+        parts = urllib.parse.urlsplit(text)
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return None
+    return text
+
+
+def parse_commons_extmetadata(
+    extmetadata: Any,
+    *,
+    page_url: Optional[str] = None,
+    page_title: Optional[str] = None,
+) -> dict:
+    """Parse MediaWiki Commons ``extmetadata`` into rights evidence and creator facts.
+
+    Returns parsed fields plus a page-level/underlying-work signal built from
+    ``LicenseShortName``/``UsageTerms``/``LicenseUrl`` and ``Copyrighted``.
+    Artist/Credit are stripped of HTML for attribution; they are not a licence.
+    This is recorded evidence, never clearance.
+    """
+    meta = extmetadata if isinstance(extmetadata, dict) else {}
+    license_short = _extmetadata_value(meta, "LicenseShortName", 200)
+    usage_terms = _extmetadata_value(meta, "UsageTerms", 300)
+    copyrighted = _extmetadata_value(meta, "Copyrighted", 40)
+    artist = _extmetadata_value(meta, "Artist", 200)
+    credit = _extmetadata_value(meta, "Credit", 200)
+    description = _extmetadata_value(meta, "ImageDescription", 300)
+    date_value = _extmetadata_value(meta, "DateTimeOriginal", 80)
+    license_url = _extmetadata_url(_extmetadata_value(meta, "LicenseUrl", 500))
+    creator = artist or credit
+
+    evidence_bits: list[str] = []
+    if license_short:
+        evidence_bits.append(f'LicenseShortName "{license_short}"')
+    if usage_terms:
+        evidence_bits.append(f'UsageTerms "{usage_terms}"')
+    if copyrighted:
+        evidence_bits.append(f'Copyrighted "{copyrighted}"')
+    if artist:
+        evidence_bits.append(f'Artist "{artist}"')
+    if credit:
+        evidence_bits.append(f'Credit "{credit}"')
+    evidence = "; ".join(evidence_bits) or "no licence fields present"
+
+    license_text = license_short or usage_terms
+    copyrighted_false = str(copyrighted or "").strip().lower() in ("false", "no", "0")
+    pd_claim = bool(license_text and is_public_domain_claim(license_text)) or (
+        copyrighted_false and not license_text
+    )
+
+    signal: Optional[dict] = None
+    signals: list[dict] = []
+    if license_text or license_url or copyrighted_false:
+        reason = (
+            f"Wikimedia Commons page metadata (extmetadata): {evidence}. "
+            "Page-level source-page rights evidence for the underlying work, recorded separately "
+            "from any player/platform licence; not legal clearance. Verify at the source."
+        )
+        match = _normalize_evidence(text=license_text, url=license_url)
+        if match:
+            confidence = "high"
+        elif pd_claim:
+            confidence = "high" if license_text else "medium"
+        elif license_text or license_url:
+            confidence = "medium"
+        else:
+            confidence = "low"
+        if license_text or license_url:
+            pd_label = (
+                "Public domain (declared on Wikimedia Commons page; verify)"
+                if pd_claim and not match
+                else None
+            )
+            signal = signal_from_evidence(
+                text=license_text,
+                url=license_url,
+                scope="page-level",
+                confidence=confidence,
+                source="wikimedia:extmetadata",
+                reason=reason,
+                raw=evidence,
+                label=pd_label,
+                rights_basis="underlying-work",
+            )
+        else:
+            signal = make_signal(
+                spdx=None,
+                label="Public domain (declared on Wikimedia Commons page; verify)",
+                scope="page-level",
+                confidence=confidence,
+                source="wikimedia:extmetadata",
+                reason=reason,
+                raw=evidence,
+                rights_basis="underlying-work",
+            )
+        signals.append(signal)
+
+    return {
+        "page_url": page_url,
+        "page_title": page_title,
+        "license_short_name": license_short,
+        "usage_terms": usage_terms,
+        "copyrighted": copyrighted,
+        "artist": artist,
+        "credit": credit,
+        "creator": creator,
+        "description": description,
+        "date": date_value,
+        "license_url": license_url,
+        "signal": signal,
+        "signals": signals,
+        "evidence": evidence if evidence_bits else None,
+    }
+
+
 def from_loose(text: Optional[str], url: Optional[str]) -> Optional[dict]:
     """Build a low-confidence signal for caller-supplied legacy licence values."""
     text = text.strip() if isinstance(text, str) and text.strip() else None

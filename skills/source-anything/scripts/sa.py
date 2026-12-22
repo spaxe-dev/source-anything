@@ -2085,6 +2085,327 @@ def _direct_fetch_once(
         }
 
 
+# --------------------------------------------------------------------------
+# Wikimedia Commons metadata and source-page provenance
+# --------------------------------------------------------------------------
+
+COMMONS_API_URL = "https://commons.wikimedia.org/w/api.php"
+SOURCE_PAGE_TIMEOUT = 10
+SOURCE_PAGE_MAX_BYTES = 1_500_000
+
+
+def _page_title_from_url(url: Optional[str]) -> Optional[str]:
+    try:
+        path = urllib.parse.urlsplit(str(url or "")).path or ""
+    except ValueError:
+        return None
+    name = Path(urllib.parse.unquote(path)).name
+    if not name:
+        return None
+    stripped = re.sub(r"(?i)^file:", "", name)
+    human = _humanize_slug(stripped)
+    return _one_line(human, 200) if human else None
+
+
+def _fetch_commons_file_metadata(
+    page_url: str, *, timeout: int = SOURCE_PAGE_TIMEOUT, retries: int = 1
+) -> dict:
+    """Fetch MediaWiki ``prop=imageinfo&iiprop=extmetadata`` for a Commons File page."""
+    canonical = (
+        licensing.normalize_commons_file_page(page_url)
+        or licensing.commons_file_page_from_upload_url(page_url)
+        or licensing.commons_file_page_from_title(page_url)
+    )
+    if not canonical:
+        raise ValueError("not a Wikimedia Commons File page URL")
+    title = licensing.commons_file_title_from_page_url(canonical) or _page_title_from_url(canonical)
+    fallback_title = title or _page_title_from_url(canonical)
+    params = {
+        "action": "query",
+        "format": "json",
+        "formatversion": "2",
+        "titles": title or fallback_title or "",
+        "prop": "imageinfo",
+        "iiprop": "extmetadata|url|size|mime",
+        "iiurlwidth": "640",
+        "redirects": "1",
+    }
+    api_url = COMMONS_API_URL + "?" + urllib.parse.urlencode(params)
+    payload = scout.get_json(
+        api_url,
+        timeout=max(3, min(30, int(timeout))),
+        retries=max(0, min(2, int(retries))),
+        max_bytes=SOURCE_PAGE_MAX_BYTES,
+    )
+    if not isinstance(payload, dict):
+        raise RuntimeError("Wikimedia Commons API returned a non-object response")
+    if payload.get("error"):
+        error = payload.get("error")
+        code = error.get("code") if isinstance(error, dict) else str(error)
+        raise RuntimeError(f"Wikimedia API error: {code or 'unknown'}")
+    pages = (payload.get("query") or {}).get("pages") or []
+    if isinstance(pages, dict):
+        pages = list(pages.values())
+    page = next(
+        (item for item in pages if isinstance(item, dict) and item.get("imageinfo")),
+        next((item for item in pages if isinstance(item, dict)), None),
+    )
+    if not page or page.get("missing") or not page.get("imageinfo"):
+        return {
+            "kind": "commons",
+            "page_url": canonical,
+            "page_title": fallback_title,
+            "publisher": "Wikimedia Commons",
+            "creator": None,
+            "signals": [],
+            "primary": None,
+            "license_url": None,
+            "parsed": None,
+            "error": "Commons File page not found",
+        }
+    imageinfo = (page.get("imageinfo") or [{}])[0]
+    if not isinstance(imageinfo, dict):
+        imageinfo = {}
+    parsed = licensing.parse_commons_extmetadata(
+        imageinfo.get("extmetadata") or {},
+        page_url=canonical,
+        page_title=_one_line(page.get("title"), 200) or fallback_title,
+    )
+    resolved_title = _one_line(page.get("title"), 200) or parsed.get("page_title") or fallback_title
+    parsed["page_title"] = resolved_title
+    primary = parsed.get("signal") if isinstance(parsed.get("signal"), dict) else None
+    signals = [item for item in (parsed.get("signals") or []) if isinstance(item, dict)]
+    return {
+        "kind": "commons",
+        "page_url": canonical,
+        "page_title": resolved_title,
+        "publisher": "Wikimedia Commons",
+        "creator": parsed.get("creator"),
+        "signals": signals,
+        "primary": primary,
+        "license_url": parsed.get("license_url") or (primary.get("url") if primary else None),
+        "parsed": parsed,
+        "imageinfo": {
+            "url": imageinfo.get("url"),
+            "descriptionurl": imageinfo.get("descriptionurl"),
+            "mime": imageinfo.get("mime"),
+            "width": imageinfo.get("width"),
+            "height": imageinfo.get("height"),
+        },
+        "error": None,
+    }
+
+
+def _fetch_source_page_context(
+    page_url: str, *, timeout: int = SOURCE_PAGE_TIMEOUT, retries: int = 1
+) -> dict:
+    """Fetch page title and page-level licence evidence for a source/provenance page.
+
+    Wikimedia Commons File pages use the public MediaWiki extmetadata API (no
+    HTML scraping); other pages use the bounded static HTML extractor. Failures
+    are reported in ``error`` and never block an explicit download.
+    """
+    raw_url = str(page_url or "").strip()
+    commons_page = (
+        licensing.normalize_commons_file_page(raw_url)
+        or licensing.commons_file_page_from_upload_url(raw_url)
+    )
+    if commons_page:
+        try:
+            return _fetch_commons_file_metadata(commons_page, timeout=timeout, retries=retries)
+        except Exception as exc:  # noqa: BLE001 - best-effort provenance enrichment
+            return {
+                "kind": "commons",
+                "page_url": commons_page,
+                "page_title": licensing.commons_file_title_from_page_url(commons_page)
+                or _page_title_from_url(commons_page),
+                "publisher": "Wikimedia Commons",
+                "creator": None,
+                "signals": [],
+                "primary": None,
+                "license_url": None,
+                "parsed": None,
+                "error": _summarize_exception(exc, 240),
+            }
+    try:
+        final_page, html_text = embed.fetch_html(
+            raw_url,
+            timeout=max(3, min(20, int(timeout))),
+            max_bytes=2_000_000,
+        )
+        extracted = embed.extract_embedded(html_text, final_page)
+    except Exception as exc:  # noqa: BLE001 - best-effort provenance enrichment
+        return {
+            "kind": "page",
+            "page_url": raw_url,
+            "page_title": _page_title_from_url(raw_url),
+            "publisher": None,
+            "creator": None,
+            "signals": [],
+            "primary": None,
+            "license_url": None,
+            "error": _summarize_exception(exc, 240),
+        }
+    page_signal = extracted.get("license") if isinstance(extracted.get("license"), dict) else None
+    signals = licensing.merge_signals(extracted.get("license_signals"), page_signal)
+    license_url = extracted.get("license_url")
+    if not signals and license_url:
+        derived = licensing.signal_from_evidence(
+            url=license_url,
+            scope="page-level",
+            confidence="medium",
+            source="page-link",
+            reason=(
+                "Licence URL detected on the source page; page-level signal only, "
+                "not proof of clearance."
+            ),
+            rights_basis="page",
+        )
+        signals = [derived]
+        page_signal = derived
+    primary = (
+        page_signal
+        if isinstance(page_signal, dict) and licensing._has_evidence(page_signal)
+        else (signals[0] if signals else None)
+    )
+    resolved_url = final_page or raw_url
+    return {
+        "kind": "page",
+        "page_url": resolved_url,
+        "page_title": _one_line(extracted.get("title"), 200) or _page_title_from_url(resolved_url),
+        "publisher": None,
+        "creator": None,
+        "signals": signals,
+        "primary": primary,
+        "license_url": license_url or (primary.get("url") if primary else None),
+        "error": None,
+    }
+
+
+def _commons_context_for_url(
+    url: str, *, timeout: int = SOURCE_PAGE_TIMEOUT, retries: int = 1
+) -> Optional[dict]:
+    page = (
+        licensing.normalize_commons_file_page(url)
+        or licensing.commons_file_page_from_upload_url(url)
+    )
+    if not page:
+        return None
+    return _fetch_source_page_context(page, timeout=timeout, retries=retries)
+
+
+def _apply_source_page_context(entry: dict, context: Optional[dict]) -> None:
+    """Merge fetched source-page provenance and page-level signals into a manifest entry.
+
+    Existing platform/media primary signals are never overwritten: page-level
+    signals are added to ``license_signals`` and surfaced in the legacy
+    ``license`` string. When no primary signal exists, the page-level signal is
+    the best available evidence and becomes primary with its page-level scope.
+    """
+    if not isinstance(entry, dict) or not isinstance(context, dict):
+        return
+    page_url = context.get("page_url")
+    if _is_http_url(str(page_url or "")):
+        entry["origin_page"] = str(page_url)
+        if not entry.get("license_checked_on"):
+            entry["license_checked_on"] = str(page_url)
+    page_title = _one_line(context.get("page_title"), 200)
+    if page_title and not _one_line(entry.get("page_title")):
+        entry["page_title"] = page_title
+    if context.get("error"):
+        entry["source_page_error"] = _one_line(context.get("error"), 240)
+
+    context_publisher = _one_line(context.get("publisher"), 160)
+    context_creator = _one_line(context.get("creator"), 200)
+    current_publisher = _one_line(entry.get("publisher"), 160)
+    current_creator = _one_line(entry.get("creator"), 160)
+    if context_publisher:
+        entry["publisher"] = context_publisher
+        if context_creator:
+            publisher_like = {
+                context_publisher,
+                current_publisher,
+                _human_hostname(entry.get("source_url")),
+                _human_hostname(entry.get("direct_url")),
+                "upload.wikimedia.org",
+                "commons.wikimedia.org",
+            }
+            if (
+                not current_creator
+                or current_creator in publisher_like
+                or _is_cdn_host(_human_hostname(current_creator))
+                or current_creator.lower().startswith("unknown")
+            ):
+                entry["creator"] = context_creator
+        elif not current_creator or current_creator == current_publisher:
+            entry["creator"] = context_publisher
+    elif page_url:
+        if (
+            not current_publisher
+            or _is_cdn_host(_human_hostname(current_publisher))
+            or current_publisher.lower().startswith("unknown")
+        ):
+            readable = _readable_publisher(str(page_url), entry.get("source_url"))
+            if readable and readable != "Unknown":
+                entry["publisher"] = readable
+        if not entry.get("creator") and entry.get("publisher"):
+            entry["creator"] = entry["publisher"]
+
+    signals = [
+        item
+        for item in (context.get("signals") or [])
+        if isinstance(item, dict) and licensing._has_evidence(item)
+    ]
+    primary = context.get("primary")
+    if not (isinstance(primary, dict) and licensing._has_evidence(primary)):
+        primary = signals[0] if signals else None
+    if not isinstance(primary, dict) or not licensing._has_evidence(primary):
+        legacy_url = context.get("license_url")
+        if legacy_url and _is_no_license(entry.get("license")):
+            derived = licensing.signal_from_evidence(
+                url=str(legacy_url),
+                scope="page-level",
+                confidence="medium",
+                source="page-link",
+                reason="Licence URL recorded for the source page; page-level signal only, not clearance.",
+                rights_basis="page",
+            )
+            if licensing._has_evidence(derived):
+                primary, signals = derived, [derived]
+        if not isinstance(primary, dict) or not licensing._has_evidence(primary):
+            return
+    page_signals = licensing.merge_signals(primary, signals)
+    if not _entry_has_primary_signal(entry):
+        entry.update(licensing.entry_fields(primary, page_signals))
+        if not entry.get("license_url"):
+            entry["license_url"] = primary.get("url") or context.get("license_url")
+        entry["license"] = _legacy_signal_text(primary)
+        if len(page_signals) > 1:
+            _append_secondary_license_note(entry)
+        return
+    if "license_scope" not in entry:
+        legacy = licensing.from_ytdlp(
+            {"license": entry.get("license"), "extractor_key": entry.get("extractor")}
+        )
+        if legacy.get("source") == "none" or not licensing._has_evidence(legacy):
+            legacy = licensing.from_loose(entry.get("license"), entry.get("license_url")) or legacy
+        if licensing._has_evidence(legacy):
+            entry.update(
+                licensing.entry_fields(
+                    legacy, licensing.merge_signals(entry.get("license_signals"), page_signals)
+                )
+            )
+        else:
+            entry["license_signals"] = licensing.merge_signals(
+                entry.get("license_signals"), page_signals
+            )
+    else:
+        entry["license_signals"] = licensing.merge_signals(
+            entry.get("license_signals"), page_signals
+        )
+    _append_secondary_license_note(entry)
+
+
 def download_direct(
     media_url: str,
     out_dir: Any,
@@ -2257,6 +2578,17 @@ def download_direct(
     final_url = final.get("final_url") or media_url
     page = source_page or final_url
     origin = origin_page if _is_http_url(str(origin_page or "")) else None
+    commons_context: Optional[dict] = None
+    if not origin:
+        commons_page = (
+            licensing.commons_file_page_from_upload_url(final_url)
+            or licensing.commons_file_page_from_upload_url(media_url)
+            or licensing.normalize_commons_file_page(page)
+        )
+        if commons_page:
+            commons_context = _fetch_source_page_context(
+                commons_page, timeout=SOURCE_PAGE_TIMEOUT, retries=1
+            )
     resolved_publisher = _normalize_publisher(publisher, origin or page) or _readable_publisher(
         origin or page, final_url
     )
@@ -2305,6 +2637,8 @@ def download_direct(
         _append_secondary_license_note(entry)
     if extra:
         entry.update(extra)
+    if commons_context is not None:
+        _apply_source_page_context(entry, commons_context)
     return {"entry": entry, "path": str(target)}
 
 
@@ -2934,6 +3268,8 @@ def write_manifest(
             lines.append(f"- **Embedded on page:** {asset['embedded_on']}")
         if asset.get("page_title") and _one_line(asset.get("page_title")) != title:
             lines.append(f"- **Page title:** {_one_line(asset['page_title'])}")
+        if asset.get("source_page_error"):
+            lines.append(f"- **Source-page metadata error:** {_one_line(asset['source_page_error'])}")
         if research:
             research_bits: list[str] = []
             if research.get("subject"):
@@ -3476,6 +3812,7 @@ def download_any(
     creator: Optional[str] = None,
     origin_page: Optional[str] = None,
     page_title: Optional[str] = None,
+    source_page: Optional[str] = None,
     angle: Optional[str] = None,
     shot: Optional[str] = None,
 ) -> list[dict]:
@@ -3490,6 +3827,22 @@ def download_any(
             "(Source Anything does not follow logins or bypass challenges)"
         )
     section = normalize_section(section)
+    source_context: Optional[dict] = None
+    if source_page:
+        source_page = _encode_url(str(source_page).strip())
+        if not _is_http_url(source_page):
+            raise ValueError("--source-page must start with http:// or https://")
+        source_context = _fetch_source_page_context(
+            source_page, timeout=SOURCE_PAGE_TIMEOUT, retries=1
+        )
+        if not origin_page:
+            origin_page = source_context.get("page_url") or source_page
+        if not page_title and source_context.get("page_title"):
+            page_title = source_context.get("page_title")
+        if not publisher and source_context.get("publisher"):
+            publisher = source_context.get("publisher")
+        if not creator and source_context.get("creator"):
+            creator = source_context.get("creator")
     attribution: dict[str, Any] = {
         "title": title,
         "publisher": publisher,
@@ -3500,10 +3853,18 @@ def download_any(
         "shot": shot,
     }
 
+    def finish(records: list[dict]) -> list[dict]:
+        if source_context is not None:
+            for record in records or []:
+                entry = record.get("entry") if isinstance(record, dict) else None
+                if isinstance(entry, dict):
+                    _apply_source_page_context(entry, source_context)
+        return records
+
     if render and not _looks_media(url):
         # Explicit --render: go straight to the optional browser renderer for
         # page URLs (direct media and stream URLs do not need a browser).
-        return download_embedded_page(
+        return finish(download_embedded_page(
             url,
             out_dir,
             limit=limit,
@@ -3517,13 +3878,13 @@ def download_any(
             render=True,
             render_backend=render_backend,
             **attribution,
-        )
+        ))
 
     if embedded and not _looks_media(url):
         # In pure embedded mode only HTML pages are expected here; direct media
         # URLs (including .jpg/.png) fall through to the direct-download path.
         try:
-            return download_embedded_page(
+            return finish(download_embedded_page(
                 url,
                 out_dir,
                 limit=limit,
@@ -3535,7 +3896,7 @@ def download_any(
                 timeout=timeout,
                 transcode=transcode,
                 **attribution,
-            )
+            ))
         except embed.NotHtmlError as exc:
             if _is_probable_media_type(exc.content_type):
                 try:
@@ -3550,7 +3911,7 @@ def download_any(
                         transcode=transcode,
                         **attribution,
                     )
-                    return [record]
+                    return finish([record])
                 except Exception as direct_exc:  # noqa: BLE001
                     raise RuntimeError(
                         f"URL returned {exc.content_type}, but direct download failed: "
@@ -3563,24 +3924,29 @@ def download_any(
 
     if section and (_looks_direct(url) or _looks_stream(url)):
         try:
-            return [
-                _download_partial_native(
-                    url,
-                    out_dir,
-                    section,
-                    max_mb=max_mb,
-                    max_duration=max_duration,
-                    max_height=max_height,
-                    transcode=transcode,
-                    title=title,
-                    publisher=publisher,
-                    creator=creator,
-                    origin_page=origin_page,
-                    page_title=page_title,
-                    angle=angle,
-                    shot=shot,
+            partial_record = _download_partial_native(
+                url,
+                out_dir,
+                section,
+                max_mb=max_mb,
+                max_duration=max_duration,
+                max_height=max_height,
+                transcode=transcode,
+                title=title,
+                publisher=publisher,
+                creator=creator,
+                origin_page=origin_page,
+                page_title=page_title,
+                angle=angle,
+                shot=shot,
+            )
+            if not source_context:
+                partial_commons = _commons_context_for_url(
+                    url, timeout=SOURCE_PAGE_TIMEOUT, retries=1
                 )
-            ]
+                if partial_commons:
+                    _apply_source_page_context(partial_record["entry"], partial_commons)
+            return finish([partial_record])
         except partial.PartialFallback as exc:
             eprint(
                 f"[sa] native partial engine not applicable ({exc}); "
@@ -3597,7 +3963,7 @@ def download_any(
 
     if _looks_direct(url) and not section:
         try:
-            return [
+            return finish([
                 download_direct(
                     url,
                     out_dir,
@@ -3608,14 +3974,14 @@ def download_any(
                     transcode=transcode,
                     **attribution,
                 )
-            ]
+            ])
         except DirectDownloadError as direct_exc:
             if not direct_exc.fallback:
                 raise RuntimeError(_direct_error_message(direct_exc)) from direct_exc
             binary = find_ytdlp(allow_install=allow_install)
             if binary:
                 try:
-                    return [
+                    return finish([
                         download_via_ytdlp(
                             url,
                             out_dir,
@@ -3629,7 +3995,7 @@ def download_any(
                             transcode=transcode,
                             **attribution,
                         )
-                    ]
+                    ])
                 except (DownloadLimitError, DurationLimitError) as ytdlp_exc:
                     raise RuntimeError(f"download stopped: {ytdlp_exc}") from ytdlp_exc
                 except Exception as ytdlp_exc:  # noqa: BLE001
@@ -3658,7 +4024,13 @@ def download_any(
                 **attribution,
             )
             _enrich_page_license(record["entry"], url)
-            return [record]
+            if not source_context:
+                commons_context = _commons_context_for_url(
+                    url, timeout=SOURCE_PAGE_TIMEOUT, retries=1
+                )
+                if commons_context:
+                    _apply_source_page_context(record["entry"], commons_context)
+            return finish([record])
         except (DownloadLimitError, DurationLimitError):
             raise
         except Exception as exc:  # noqa: BLE001
@@ -3677,7 +4049,7 @@ def download_any(
         raise RuntimeError(ytdlp_error or "yt-dlp/ffmpeg is needed for stream URLs and section downloads")
 
     try:
-        return download_embedded_page(
+        return finish(download_embedded_page(
             url,
             out_dir,
             limit=limit,
@@ -3691,11 +4063,11 @@ def download_any(
             render=render,
             render_backend=render_backend,
             **attribution,
-        )
+        ))
     except embed.NotHtmlError:
         # The URL was actually a direct media endpoint without a media extension.
         try:
-            return [
+            return finish([
                 download_direct(
                     url,
                     out_dir,
@@ -3707,7 +4079,7 @@ def download_any(
                     transcode=transcode,
                     **attribution,
                 )
-            ]
+            ])
         except Exception as direct_exc:  # noqa: BLE001
             raise RuntimeError(
                 f"URL returned non-HTML content and direct download failed: {_summarize_exception(direct_exc)}"
@@ -4824,6 +5196,43 @@ def _combine_inspect_license(report: dict) -> None:
         report["license_url"] = primary.get("url")
 
 
+def _merge_inspect_source_context(report: dict, context: Optional[dict]) -> None:
+    """Record source-page/Commons provenance and page-level signals on an inspect report."""
+    if not isinstance(report, dict) or not isinstance(context, dict):
+        return
+    page_url = context.get("page_url")
+    if _is_http_url(str(page_url or "")):
+        report["origin_page"] = str(page_url)
+        if not report.get("license_checked_on"):
+            report["license_checked_on"] = str(page_url)
+    if context.get("page_title"):
+        report["page_title"] = _one_line(context.get("page_title"), 200)
+        if not report.get("title") or context.get("kind") == "commons":
+            report["title"] = report["page_title"]
+    if context.get("error"):
+        report["source_page_error"] = _one_line(context.get("error"), 240)
+    signals = [
+        item
+        for item in (context.get("signals") or [])
+        if isinstance(item, dict) and licensing._has_evidence(item)
+    ]
+    primary = context.get("primary")
+    if not (isinstance(primary, dict) and licensing._has_evidence(primary)):
+        primary = signals[0] if signals else None
+    existing_primary = report.get("license") if isinstance(report.get("license"), dict) else None
+    if signals or primary:
+        report["license_signals"] = licensing.merge_signals(
+            report.get("license_signals"), signals, primary, existing_primary
+        )
+    if not (existing_primary and licensing._has_evidence(existing_primary)):
+        if isinstance(primary, dict) and licensing._has_evidence(primary):
+            report["license"] = primary
+            if not report.get("license_url"):
+                report["license_url"] = primary.get("url") or context.get("license_url")
+    elif not report.get("license_url"):
+        report["license_url"] = context.get("license_url") or existing_primary.get("url")
+
+
 def inspect_urls(
     urls: list[str],
     probe_ytdlp: bool = True,
@@ -4856,6 +5265,7 @@ def inspect_urls(
             )
             reports.append(report)
             continue
+        commons_context = _commons_context_for_url(url)
         if _looks_direct(url):
             report["title"] = Path(parts.path).name
             report["final_url"] = url
@@ -4947,6 +5357,15 @@ def inspect_urls(
             except Exception as exc:  # noqa: BLE001
                 _verbose_log("inspect error", str(exc))
                 report["error"] = _summarize_exception(exc, 300)
+        if commons_context:
+            had_error = report.get("error")
+            _merge_inspect_source_context(report, commons_context)
+            if had_error and (commons_context.get("signals") or commons_context.get("primary")):
+                report["error"] = None
+                report["note"] = (
+                    f"HTML page extraction failed ({had_error}); Wikimedia Commons metadata "
+                    "was fetched via the public API."
+                )
         if ytdlp:
             report["yt_dlp"] = ytdlp_probe(ytdlp, url)
             _combine_inspect_license(report)
@@ -5003,6 +5422,12 @@ def render_inspect_markdown(reports: list[dict]) -> str:
         if report.get("rendered"):
             backend_name = report.get("render_backend") or "optional backend"
             lines.append(f"- Rendered: yes ({backend_name})")
+        if report.get("origin_page") and report.get("origin_page") != report.get("url"):
+            lines.append(f"- Origin page: {report['origin_page']}")
+        if report.get("page_title"):
+            lines.append(f"- Page title: {report['page_title']}")
+        if report.get("source_page_error"):
+            lines.append(f"- Source page metadata error: {report['source_page_error']}")
         if report.get("license_url"):
             lines.append(f"- Licence link detected: {report['license_url']}")
         primary = report.get("license")
@@ -5467,6 +5892,7 @@ def cmd_download(args: argparse.Namespace) -> int:
                 transcode=getattr(args, "transcode", None),
                 render=bool(getattr(args, "render", False)),
                 render_backend=getattr(args, "render_backend", None),
+                source_page=getattr(args, "source_page", None),
                 angle=angle_label,
                 shot=shot_label,
             )
@@ -5587,6 +6013,7 @@ def build_parser() -> argparse.ArgumentParser:
         "  sa.py download https://www.youtube.com/watch?v=ID --section 00:04:25-00:04:43\n"
         "  sa.py download https://example.com/article --embedded\n"
         "  sa.py download https://example.com/js-player --render --limit 2\n"
+        "  sa.py download https://cdn.example.org/clip.mp4 --source-page https://example.com/article\n"
         "  sa.py doctor --install\n"
     )
     parser = argparse.ArgumentParser(
@@ -5679,6 +6106,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_download.add_argument("--embedded", action="store_true", help="parse the page HTML for embedded media instead of letting yt-dlp handle the page URL first")
     p_download.add_argument("--render", action="store_true", help="render the page with an optional browser backend (Playwright or Obscura) before extracting media; never required for normal use")
     p_download.add_argument("--render-backend", choices=browser_fetch.BACKENDS, default=None, metavar="NAME", help=render_backend_help)
+    p_download.add_argument("--source-page", metavar="URL", default=None, help="provenance page URL for a direct asset: records origin_page/page_title and merges page title/licence signals as secondary evidence without overwriting platform/media primary signals (explicit downloads remain allowed for any licence signal)")
     p_download.add_argument("--section", metavar="START-END", help="download only this time range (needs ffmpeg), e.g. 00:04:25-00:04:43")
     p_download.add_argument("--angle", metavar="TEXT", default=None, help="optional shot-type label recorded on each downloaded entry (e.g. research, onboard)")
     p_download.add_argument("--shot", metavar="TEXT", default=None, help="optional free-form shot label recorded on each downloaded entry")

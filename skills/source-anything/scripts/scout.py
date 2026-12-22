@@ -27,8 +27,10 @@ import html
 import itertools
 import json
 import os
+import random
 import re
 import sys
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -53,7 +55,12 @@ NASA_GUIDELINES = "https://www.nasa.gov/nasa-brand-center/images-and-media/"
 MAX_RETRY_WAIT = 10.0
 OPENVERSE_LICENSE_TYPES = ("all", "all-cc", "commercial", "modification")
 MAX_EXPAND_LANGS = 4
-MAX_WIKIMEDIA_BUSY_ATTEMPTS = 4
+MAX_WIKIMEDIA_BUSY_ATTEMPTS = 5
+WIKIMEDIA_BUSY_BACKOFF_BASE = 2.0
+WIKIMEDIA_BUSY_BACKOFF_CAP = 30.0
+WIKIMEDIA_BUSY_JITTER_FRACTION = 0.25
+WIKIMEDIA_CACHE_TTL = 300.0
+WIKIMEDIA_CACHE_MAX = 64
 SOURCE_PRIOR = {
     "wikimedia": 0.5,
     "nasa": 0.4,
@@ -742,12 +749,17 @@ def _http_error_detail(exc: urllib.error.HTTPError) -> str:
     return detail
 
 
+class _JsonResponseTooLarge(Exception):
+    """Raised internally when a bounded JSON response exceeds max_bytes."""
+
+
 def get_json(
     url: str,
     timeout: int = 20,
     retries: int = 1,
     max_sleep: float = MAX_RETRY_WAIT,
     headers: Optional[dict] = None,
+    max_bytes: Optional[int] = None,
 ) -> dict:
     """GET a JSON document with a polite User-Agent and bounded retry.
 
@@ -756,7 +768,8 @@ def get_json(
     server-requested wait stops immediately and is reported in the error instead
     of sleeping or working around the limit. Extra ``headers`` (for example an
     optional stock API key) are merged over the default request headers and
-    never logged.
+    never logged. ``max_bytes`` bounds how much of the response body is read;
+    oversized documents fail cleanly without retrying.
     """
     last_error = "request failed"
     attempts = max(0, int(retries)) + 1
@@ -767,16 +780,23 @@ def get_json(
         request = urllib.request.Request(url, headers=request_headers)
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
-                raw = response.read()
+                if max_bytes is not None:
+                    raw = response.read(int(max_bytes) + 1)
+                else:
+                    raw = response.read()
+            if max_bytes is not None and len(raw) > int(max_bytes):
+                raise _JsonResponseTooLarge()
             return json.loads(raw.decode("utf-8", errors="replace"))
+        except _JsonResponseTooLarge:
+            raise RuntimeError(f"JSON response from {urllib.parse.urlsplit(url).netloc} exceeded max size of {max_bytes} bytes")
         except urllib.error.HTTPError as exc:
             netloc = urllib.parse.urlsplit(url).netloc
-            headers = exc.headers or {}
+            error_headers = exc.headers or {}
             retry_header = None
-            if hasattr(headers, "get"):
-                retry_header = headers.get("Retry-After")
+            if hasattr(error_headers, "get"):
+                retry_header = error_headers.get("Retry-After")
                 if retry_header is None:
-                    retry_header = headers.get("retry-after")
+                    retry_header = error_headers.get("retry-after")
             retry_after = _retry_after_seconds(retry_header)
             detail = _http_error_detail(exc)
             last_error = f"HTTP {exc.code} from {netloc}"
@@ -897,56 +917,145 @@ def _wikimedia_search_term(query: str, kind: str) -> str:
     return term
 
 
-def _wikimedia(kind: str, query: str, limit: int, timeout: int, retries: int = 1) -> list[dict]:
-    params = {
-        "action": "query",
-        "format": "json",
-        "formatversion": "2",
-        "maxlag": "5",
-        "generator": "search",
-        "gsrsearch": _wikimedia_search_term(query, kind),
-        "gsrnamespace": "6",
-        "gsrlimit": str(limit),
-        "prop": "imageinfo",
-        "iiprop": "url|mime|size|extmetadata",
-        "iiurlwidth": "640",
-    }
-    url = "https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(params)
+class WikimediaSearchResult(list):
+    """List of Wikimedia results with non-fatal fallback or partial warnings."""
 
-    payload: dict = {}
-    attempts = MAX_WIKIMEDIA_BUSY_ATTEMPTS if retries > 0 else 1
-    last_code = "cirrussearch-too-busy-error"
-    for attempt in range(attempts):
-        payload = get_json(url, timeout=timeout, retries=retries)
-        error = payload.get("error") or {}
-        if not error:
-            break
-        code = str(error.get("code", "")) or "unknown"
-        last_code = code
-        if ("busy" in code or "rate" in code or code == "maxlag") and attempt < attempts - 1:
-            delay = min(MAX_RETRY_WAIT, 1.5 * (2 ** attempt))
-            time.sleep(delay)
-            continue
-        if "busy" in code or "rate" in code or code == "maxlag":
-            continue
-        raise RuntimeError(f"Wikimedia API error: {code}")
-    error = payload.get("error") or {}
-    if error:
-        code = str(error.get("code", "")) or last_code
-        raise RuntimeError(
-            f"Wikimedia API error: {code} (search stayed busy after {attempts} attempts)"
+    def __init__(self, items: Any = (), warnings: Optional[list[str]] = None) -> None:
+        super().__init__(items)
+        self.warnings = [str(item) for item in (warnings or []) if str(item).strip()]
+
+
+class _WikimediaBusyError(RuntimeError):
+    """CirrusSearch stayed busy after all bounded retries."""
+
+    def __init__(self, code: str, attempts: int, error: Optional[dict] = None) -> None:
+        self.code = code or "unknown"
+        self.attempts = int(attempts)
+        self.error = error or {}
+        super().__init__(
+            f"Wikimedia API error: {self.code} (search stayed busy after {self.attempts} attempts)"
         )
 
-    pages = (payload.get("query") or {}).get("pages") or []
+
+_WIKIMEDIA_CACHE: dict[tuple, tuple[float, list[dict], list[str]]] = {}
+_WIKIMEDIA_CACHE_LOCK = threading.Lock()
+
+
+def clear_wikimedia_cache() -> None:
+    """Clear the in-process Wikimedia result cache (also used by tests)."""
+    with _WIKIMEDIA_CACHE_LOCK:
+        _WIKIMEDIA_CACHE.clear()
+
+
+def _wikimedia_cache_key(kind: str, query: str, limit: int) -> tuple:
+    return (str(kind), " ".join(str(query or "").split()).casefold(), int(limit))
+
+
+def _wikimedia_cache_get(key: tuple) -> Optional[WikimediaSearchResult]:
+    now = time.monotonic()
+    with _WIKIMEDIA_CACHE_LOCK:
+        entry = _WIKIMEDIA_CACHE.get(key)
+        if entry is None:
+            return None
+        created, items, warnings = entry
+        if now - created >= WIKIMEDIA_CACHE_TTL:
+            _WIKIMEDIA_CACHE.pop(key, None)
+            return None
+        # Return copies so callers (for example sa.py annotating open results)
+        # cannot mutate the cached dicts.
+        return WikimediaSearchResult([dict(item) for item in items], warnings)
+
+
+def _wikimedia_cache_put(key: tuple, items: list[dict], warnings: Optional[list[str]] = None) -> None:
+    now = time.monotonic()
+    with _WIKIMEDIA_CACHE_LOCK:
+        if key not in _WIKIMEDIA_CACHE and len(_WIKIMEDIA_CACHE) >= WIKIMEDIA_CACHE_MAX:
+            oldest = min(_WIKIMEDIA_CACHE, key=lambda item: _WIKIMEDIA_CACHE[item][0])
+            _WIKIMEDIA_CACHE.pop(oldest, None)
+        _WIKIMEDIA_CACHE[key] = (now, [dict(item) for item in items], list(warnings or []))
+
+
+def _wikimedia_is_busy_code(code: Any) -> bool:
+    text = str(code or "").lower()
+    return "busy" in text or "rate" in text or text == "maxlag"
+
+
+def _wikimedia_busy_delay(attempt: int, error: Optional[dict] = None) -> float:
+    """Retry-After-aware capped exponential backoff with small jitter.
+
+    Busy replies wait 2s, 4s, 8s, 16s (capped at 30s) unless the API error
+    carries a Retry-After-style value. Jitter is small so tests/retries stay
+    bounded while clients sharing an IP do not retry in lockstep.
+    """
+    requested: Optional[float] = None
+    if isinstance(error, dict):
+        for key in ("retry-after", "retry_after", "retryafter", "Retry-After"):
+            if error.get(key) is None:
+                continue
+            parsed = _retry_after_seconds(error.get(key))
+            if parsed is not None:
+                requested = parsed
+                break
+        if requested is None and isinstance(error.get("info"), str):
+            match = re.search(r"(?i)retry[- ]after[:\s]+(\d+(?:\.\d+)?)\s*s?", error["info"])
+            if match:
+                try:
+                    requested = max(0.0, float(match.group(1)))
+                except ValueError:
+                    requested = None
+    base = min(
+        WIKIMEDIA_BUSY_BACKOFF_CAP,
+        WIKIMEDIA_BUSY_BACKOFF_BASE * (2 ** max(0, int(attempt))),
+    )
+    delay = min(WIKIMEDIA_BUSY_BACKOFF_CAP, requested if requested is not None else base)
+    jitter_cap = min(1.0, delay * WIKIMEDIA_BUSY_JITTER_FRACTION)
+    jitter = random.uniform(0.0, jitter_cap) if jitter_cap > 0 else 0.0
+    return round(min(WIKIMEDIA_BUSY_BACKOFF_CAP, delay + jitter), 3)
+
+
+def _wikimedia_results_from_pages(
+    pages: Any,
+    kind: str,
+    limit: int,
+    *,
+    order: Optional[list[str]] = None,
+) -> list[dict]:
+    """Normalize Commons imageinfo pages into scout result dicts."""
     if isinstance(pages, dict):  # formatversion=1 fallback
         pages = list(pages.values())
-    pages.sort(key=lambda page: page.get("index", 0))
-
+    if not isinstance(pages, list):
+        return []
+    pages = [page for page in pages if isinstance(page, dict)]
+    if any("index" in page for page in pages):
+        pages.sort(key=lambda page: page.get("index", 0))
+    elif order:
+        order_map = {
+            str(title).replace("_", " ").casefold(): position
+            for position, title in enumerate(order)
+        }
+        pages.sort(
+            key=lambda page: order_map.get(
+                str(page.get("title") or "").replace("_", " ").casefold(), len(order)
+            )
+        )
     items: list[dict] = []
-    for page in pages[:limit]:
-        info = (page.get("imageinfo") or [{}])[0]
+    for page in pages:
+        info_list = page.get("imageinfo") or []
+        if not info_list:
+            continue
+        info = info_list[0] if isinstance(info_list[0], dict) else {}
         meta = info.get("extmetadata") or {}
-        mime = info.get("mime") or ""
+        mime = str(info.get("mime") or "")
+        if kind in ("video", "image"):
+            mime_kind = (
+                "video"
+                if mime.startswith("video/")
+                else "image"
+                if mime.startswith("image/")
+                else None
+            )
+            if mime_kind and mime_kind != kind:
+                continue
         actual_kind = "video" if (kind == "video" or mime.startswith("video/")) else "image"
         title = clean_text(page.get("title"))
         if title and title.lower().startswith("file:"):
@@ -982,7 +1091,384 @@ def _wikimedia(kind: str, query: str, limit: int, timeout: int, retries: int = 1
                 size_bytes=info.get("size"),
             )
         )
+        if len(items) >= limit:
+            break
     return items
+
+
+def _wikimedia_api_error(payload: Any, stage: str) -> Optional[RuntimeError]:
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if isinstance(error, dict):
+        code = str(error.get("code", "")) or "unknown"
+        return RuntimeError(f"Wikimedia API error: {code} ({stage})")
+    if error:
+        return RuntimeError(f"Wikimedia API error: {error} ({stage})")
+    if payload.get("errorKey"):
+        return RuntimeError(f"Wikimedia MediaSearch error: {payload.get('errorKey')} ({stage})")
+    return None
+
+
+def _wikimedia_primary(
+    kind: str, query: str, limit: int, timeout: int, retries: int
+) -> list[dict]:
+    params = {
+        "action": "query",
+        "format": "json",
+        "formatversion": "2",
+        "maxlag": "5",
+        "generator": "search",
+        "gsrsearch": _wikimedia_search_term(query, kind),
+        "gsrnamespace": "6",
+        "gsrlimit": str(limit),
+        "prop": "imageinfo",
+        "iiprop": "url|mime|size|extmetadata",
+        "iiurlwidth": "640",
+    }
+    url = "https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(params)
+    attempts = MAX_WIKIMEDIA_BUSY_ATTEMPTS if retries > 0 else 1
+    last_code = "cirrussearch-too-busy-error"
+    for attempt in range(attempts):
+        try:
+            payload = get_json(url, timeout=timeout, retries=retries)
+        except RuntimeError as exc:
+            # get_json stops on a Retry-After above its own short cap; honour a
+            # Wikimedia-sized wait (up to our 30s cap) before retrying the API
+            # search, otherwise propagate the error without hammering.
+            match = re.search(r"(?i)retry after\s+(\d+(?:\.\d+)?)s", str(exc))
+            if match and attempt < attempts - 1:
+                requested = float(match.group(1))
+                if requested <= WIKIMEDIA_BUSY_BACKOFF_CAP:
+                    time.sleep(_wikimedia_busy_delay(attempt, {"retry-after": str(requested)}))
+                    continue
+            raise
+        error = payload.get("error") or {}
+        if not error:
+            pages = (payload.get("query") or {}).get("pages") or []
+            return _wikimedia_results_from_pages(pages, kind, limit)
+        code = str(error.get("code", "")) or "unknown"
+        last_code = code
+        if _wikimedia_is_busy_code(code):
+            if attempt < attempts - 1:
+                delay = _wikimedia_busy_delay(attempt, error)
+                time.sleep(delay)
+                continue
+            raise _WikimediaBusyError(code, attempts, error)
+        raise RuntimeError(f"Wikimedia API error: {code}")
+    raise _WikimediaBusyError(last_code, attempts)
+
+
+def _wikimedia_title_lookup(
+    titles: list[str], kind: str, limit: int, timeout: int, retries: int
+) -> list[dict]:
+    """Fetch Commons imageinfo directly for known File: titles (no CirrusSearch)."""
+    clean_titles: list[str] = []
+    for raw_title in titles:
+        title = clean_text(raw_title)
+        if not title:
+            continue
+        if not title.lower().startswith("file:"):
+            title = "File:" + title
+        if title not in clean_titles:
+            clean_titles.append(title)
+    if not clean_titles:
+        return []
+    clean_titles = clean_titles[:20]
+    params = {
+        "action": "query",
+        "format": "json",
+        "formatversion": "2",
+        "titles": "|".join(clean_titles),
+        "prop": "imageinfo",
+        "iiprop": "url|mime|size|extmetadata",
+        "iiurlwidth": "640",
+        "redirects": "1",
+    }
+    url = "https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(params)
+    payload = get_json(url, timeout=timeout, retries=retries)
+    error = _wikimedia_api_error(payload, "title lookup")
+    if error:
+        raise error
+    pages = (payload.get("query") or {}).get("pages") or []
+    return _wikimedia_results_from_pages(pages, kind, limit, order=clean_titles)
+
+
+def _wikimedia_mediasearch(
+    query: str, kind: str, limit: int, timeout: int, retries: int
+) -> list[dict]:
+    """Fallback via the public Commons MediaSearch REST search endpoint."""
+    params = {
+        "q": _wikimedia_search_term(query, kind),
+        "limit": str(max(1, min(50, int(limit)))),
+    }
+    url = "https://commons.wikimedia.org/w/rest.php/v1/search/page?" + urllib.parse.urlencode(params)
+    payload = get_json(url, timeout=timeout, retries=retries)
+    error = _wikimedia_api_error(payload, "MediaSearch")
+    if error:
+        raise error
+    pages = payload.get("pages") if isinstance(payload, dict) else []
+    titles: list[str] = []
+    for item in pages or []:
+        if not isinstance(item, dict):
+            continue
+        title = clean_text(item.get("title"))
+        if title and title.lower().startswith("file:"):
+            titles.append(title)
+        if len(titles) >= limit:
+            break
+    if not titles:
+        return []
+    return _wikimedia_title_lookup(titles, kind, limit, timeout, retries)
+
+
+def _wikimedia_category_members(
+    category: str, kind: str, limit: int, timeout: int, retries: int
+) -> list[dict]:
+    """Fallback for category queries via categorymembers (no CirrusSearch)."""
+    name = str(category or "").strip().strip('"').strip("'").strip()
+    if not name:
+        return []
+    params = {
+        "action": "query",
+        "format": "json",
+        "formatversion": "2",
+        "generator": "categorymembers",
+        "gcmtitle": "Category:" + name,
+        "gcmtype": "file",
+        "gcmlimit": str(max(1, min(50, int(limit)))),
+        "prop": "imageinfo",
+        "iiprop": "url|mime|size|extmetadata",
+        "iiurlwidth": "640",
+    }
+    url = "https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(params)
+    payload = get_json(url, timeout=timeout, retries=retries)
+    error = _wikimedia_api_error(payload, "category members")
+    if error:
+        raise error
+    pages = (payload.get("query") or {}).get("pages") or []
+    return _wikimedia_results_from_pages(pages, kind, limit)
+
+
+def _wikimedia_category_from_query(query: str) -> Optional[str]:
+    match = re.match(r"(?i)^\s*(?:category|cat)\s*:\s*(.+?)\s*$", str(query or ""))
+    if match:
+        return match.group(1).strip().strip('"').strip("'") or None
+    match = re.search(r'(?i)\bincategory\s*:\s*"([^"]+)"', str(query or ""))
+    if match:
+        return match.group(1).strip() or None
+    return None
+
+
+def _wikimedia_explicit_file_title(query: str) -> Optional[str]:
+    match = re.match(r"(?i)^\s*file\s*:\s*(\S.*)$", str(query or ""))
+    if not match:
+        return None
+    title = match.group(1).strip()
+    return f"File:{title}" if title else None
+
+
+def _wikimedia_wikidata(
+    query: str, kind: str, limit: int, timeout: int, retries: int
+) -> list[dict]:
+    """Fallback via Wikipedia -> Wikidata COM files/category for known entities."""
+    wiki_params = {
+        "action": "query",
+        "format": "json",
+        "formatversion": "2",
+        "generator": "search",
+        "gsrsearch": " ".join(str(query or "").split()),
+        "gsrlimit": "1",
+        "prop": "pageprops",
+        "ppprop": "wikibase_item",
+    }
+    wiki_url = "https://en.wikipedia.org/w/api.php?" + urllib.parse.urlencode(wiki_params)
+    wiki_payload = get_json(wiki_url, timeout=timeout, retries=retries)
+    wiki_error = _wikimedia_api_error(wiki_payload, "Wikipedia lookup")
+    if wiki_error:
+        raise wiki_error
+    pages = (wiki_payload.get("query") or {}).get("pages") or []
+    if isinstance(pages, dict):
+        pages = list(pages.values())
+    qid: Optional[str] = None
+    for page in pages:
+        if not isinstance(page, dict):
+            continue
+        props = page.get("pageprops") or {}
+        if isinstance(props, dict) and props.get("wikibase_item"):
+            qid = str(props["wikibase_item"]).strip()
+            break
+    if not qid:
+        return []
+    wd_params = {
+        "action": "wbgetentities",
+        "format": "json",
+        "ids": qid,
+        "props": "claims",
+    }
+    wd_url = "https://www.wikidata.org/w/api.php?" + urllib.parse.urlencode(wd_params)
+    wd_payload = get_json(wd_url, timeout=timeout, retries=retries)
+    wd_error = _wikimedia_api_error(wd_payload, "Wikidata lookup")
+    if wd_error:
+        raise wd_error
+    entity = ((wd_payload.get("entities") or {}).get(qid)) or {}
+    claims = entity.get("claims") if isinstance(entity, dict) else {}
+    claims = claims if isinstance(claims, dict) else {}
+
+    def claim_strings(prop: str) -> list[str]:
+        values: list[str] = []
+        for claim in claims.get(prop) or []:
+            if not isinstance(claim, dict) or claim.get("rank") == "deprecated":
+                continue
+            snak = claim.get("mainsnak") or {}
+            datavalue = snak.get("datavalue") or {}
+            value = datavalue.get("value")
+            if isinstance(value, str) and value.strip():
+                values.append(value.strip())
+        return values
+
+    image_values = claim_strings("P18")
+    video_values = claim_strings("P10")
+    category_values = claim_strings("P373")
+    titles: list[str] = []
+    if kind == "video":
+        titles.extend(video_values)
+    elif kind == "image":
+        titles.extend(image_values)
+    else:
+        titles.extend(image_values + video_values)
+    deduped_titles: list[str] = []
+    seen: set[str] = set()
+    for title in titles:
+        key = title.replace("_", " ").casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped_titles.append(title)
+        if len(deduped_titles) >= 20:
+            break
+    results: list[dict] = []
+    if deduped_titles:
+        results.extend(_wikimedia_title_lookup(deduped_titles, kind, limit, timeout, retries))
+    if len(results) < limit and category_values:
+        try:
+            category_results = _wikimedia_category_members(
+                category_values[0], kind, limit - len(results), timeout, retries
+            )
+        except Exception:  # noqa: BLE001 - title results remain useful
+            category_results = []
+        existing = {str(item.get("media_url") or item.get("page_url") or "") for item in results}
+        for item in category_results:
+            identity = str(item.get("media_url") or item.get("page_url") or "")
+            if identity and identity in existing:
+                continue
+            results.append(item)
+            if len(results) >= limit:
+                break
+    return results[:limit]
+
+
+def _wikimedia_fallback(
+    kind: str,
+    query: str,
+    limit: int,
+    timeout: int,
+    retries: int,
+    primary_error: Exception,
+) -> WikimediaSearchResult:
+    """Try non-CirrusSearch fallbacks after CirrusSearch stays busy."""
+    primary_message = str(primary_error) or type(primary_error).__name__
+    fallback_errors: list[str] = []
+
+    def attempt(label: str, func: Any) -> Optional[list[dict]]:
+        try:
+            return func()
+        except Exception as exc:  # noqa: BLE001 - keep trying bounded fallbacks
+            fallback_errors.append(f"{label}: {exc}")
+            return None
+
+    stages: list[tuple[str, Any]] = []
+    category = _wikimedia_category_from_query(query)
+    if category:
+        stages.append(
+            (
+                "Commons category members",
+                lambda: _wikimedia_category_members(category, kind, limit, timeout, retries),
+            )
+        )
+    stages.extend(
+        [
+            (
+                "MediaSearch REST",
+                lambda: _wikimedia_mediasearch(query, kind, limit, timeout, retries),
+            ),
+            (
+                "Wikipedia/Wikidata Commons files",
+                lambda: _wikimedia_wikidata(query, kind, limit, timeout, retries),
+            ),
+        ]
+    )
+
+    completed_any = False
+    for label, func in stages:
+        results = attempt(label, func)
+        if results is None:
+            continue
+        completed_any = True
+        if results:
+            warning = (
+                f"Wikimedia search fallback: {primary_message}; used {label} for {query!r}"
+            )
+            if fallback_errors:
+                warning += "; earlier fallback error: " + "; ".join(fallback_errors)
+            return WikimediaSearchResult(results[:limit], [warning])
+        # A fallback that succeeded with zero results is not an error; keep
+        # trying other bounded fallbacks in case they know the entity.
+        fallback_errors.append(f"{label}: returned no results")
+
+    if completed_any:
+        warning = (
+            f"Wikimedia search fallback: {primary_message}; fallbacks returned no results for {query!r}"
+        )
+        if fallback_errors:
+            warning += " (" + "; ".join(fallback_errors[:3]) + ")"
+        return WikimediaSearchResult([], [warning])
+
+    detail = "; ".join(fallback_errors) if fallback_errors else "no fallback stage available"
+    raise RuntimeError(f"{primary_message}; fallback failed: {detail}") from primary_error
+
+
+def _wikimedia(kind: str, query: str, limit: int, timeout: int, retries: int = 1) -> list[dict]:
+    key = _wikimedia_cache_key(kind, query, limit)
+    cached = _wikimedia_cache_get(key)
+    if cached is not None:
+        return cached
+
+    explicit_title = _wikimedia_explicit_file_title(query)
+    if explicit_title:
+        try:
+            items = _wikimedia_title_lookup([explicit_title], kind, limit, timeout, retries)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"Wikimedia API error: title lookup failed: {exc}") from exc
+        results = WikimediaSearchResult(items)
+        _wikimedia_cache_put(key, results, results.warnings)
+        return results
+
+    try:
+        items = _wikimedia_primary(kind, query, limit, timeout, retries)
+        results = WikimediaSearchResult(items)
+        _wikimedia_cache_put(key, results, [])
+        return results
+    except Exception as primary_error:  # noqa: BLE001 - fall back to non-Cirrus endpoints
+        message = str(primary_error).lower()
+        if "http 429" in message or "retry after" in message or "rate limit" in message:
+            # Respect explicit rate limits instead of trying another endpoint.
+            raise
+        fallback_result = _wikimedia_fallback(
+            kind, query, limit, timeout, retries, primary_error
+        )
+        _wikimedia_cache_put(key, fallback_result, fallback_result.warnings)
+        return fallback_result
 
 
 def search_wikimedia(query: str, kind: str, limit: int, timeout: int, retries: int = 1) -> list[dict]:
@@ -991,16 +1477,22 @@ def search_wikimedia(query: str, kind: str, limit: int, timeout: int, retries: i
         return _wikimedia(kinds[0], query, limit, timeout, retries)
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(_wikimedia, each, query, limit, timeout, retries) for each in kinds]
-        groups, errors = [], []
+        groups, errors, warnings = [], [], []
         for future in futures:
             try:
-                groups.append(future.result())
+                items = future.result()
+                groups.append(items)
+                warnings.extend(getattr(items, "warnings", []) or [])
             except Exception as exc:  # noqa: BLE001
                 groups.append([])
                 errors.append(exc)
     if errors and not any(groups):
         raise errors[0]
-    return interleave(groups, limit)
+    if errors:
+        for exc in errors:
+            warnings.append(f"Wikimedia partial search failure: {exc}")
+    merged = interleave(groups, limit)
+    return WikimediaSearchResult(merged, warnings)
 
 
 # --------------------------------------------------------------------------
@@ -1909,6 +2401,8 @@ def scout(
                     except Exception as exc:  # noqa: BLE001 - keep the other kind's results
                         add_error(source, one_kind, exc)
                         continue
+                    for warning in getattr(items, "warnings", []) or []:
+                        add_error(source, one_kind, warning)
                     merged.extend(items or [])
                 if merged:
                     ranked = rank_open_results(dedupe_results(merged), queries)
@@ -1926,6 +2420,8 @@ def scout(
                 except Exception as exc:  # noqa: BLE001 - one failing source must not sink the rest
                     add_error(source, kind, exc)
                     continue
+                for warning in getattr(items, "warnings", []) or []:
+                    add_error(source, kind, warning)
                 merged.extend(items or [])
             if merged:
                 ranked = rank_open_results(dedupe_results(merged), queries)

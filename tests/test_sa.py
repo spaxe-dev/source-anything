@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -988,6 +989,367 @@ class OpenSelectionTests(unittest.TestCase):
         )
         markdown = sa.render_find_markdown(payload)
         self.assertIn("auto-download: skipped (no usable media", markdown)
+
+
+class WikimediaProvenanceTests(unittest.TestCase):
+    SF_UPLOAD_URL = (
+        "https://upload.wikimedia.org/wikipedia/commons/a/ab/"
+        "San_Francisco_Earthquake_aftermath%2C_1906.ogv"
+    )
+    SF_PAGE_URL = (
+        "https://commons.wikimedia.org/wiki/File:"
+        "San_Francisco_Earthquake_aftermath,_1906.ogv"
+    )
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.out = Path(self._tmp.name) / "out"
+        self._probe = mock.patch.object(sa, "_probe_media", return_value={})
+        self._probe.start()
+
+    def tearDown(self) -> None:
+        self._probe.stop()
+        self._tmp.cleanup()
+
+    def _commons_payload(
+        self, license_short="Public domain", license_url="", artist="Library of Congress"
+    ) -> dict:
+        return {
+            "query": {
+                "pages": [
+                    {
+                        "title": "File:San Francisco Earthquake aftermath, 1906.ogv",
+                        "imageinfo": [
+                            {
+                                "mime": "video/ogg",
+                                "url": self.SF_UPLOAD_URL,
+                                "descriptionurl": self.SF_PAGE_URL,
+                                "extmetadata": {
+                                    "LicenseShortName": {"value": license_short},
+                                    "UsageTerms": {"value": license_short},
+                                    "Copyrighted": {
+                                        "value": "False" if "domain" in license_short.lower() else "True"
+                                    },
+                                    "Artist": {
+                                        "value": f'<span class="vcard"><a href="https://example.org">{artist}</a></span>'
+                                    },
+                                    "Credit": {"value": "Library of Congress"},
+                                    "LicenseUrl": {"value": license_url},
+                                },
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+
+    def _fake_fetch(self, media_url, target_dir, name_base, existing, **kwargs):
+        suffix = Path(urllib.parse.urlsplit(media_url).path).suffix or ".mp4"
+        target = target_dir / (name_base + suffix)
+        part = target.with_name(target.name + ".part")
+        part.write_bytes(b"\x00" * 64)
+        return {
+            "target": target,
+            "part": part,
+            "resumed_from": 0,
+            "downloaded": 64,
+            "already_complete": False,
+            "content_type": "video/mp4",
+            "final_url": media_url,
+        }
+
+    def test_fetch_commons_metadata_api_params_and_parsing(self) -> None:
+        with mock.patch.object(sa.scout, "get_json", return_value=self._commons_payload()) as getter:
+            context = sa._fetch_commons_file_metadata(self.SF_UPLOAD_URL)
+        self.assertIsNone(context["error"])
+        self.assertEqual(context["kind"], "commons")
+        self.assertEqual(context["page_url"], self.SF_PAGE_URL)
+        self.assertEqual(context["page_title"], "File:San Francisco Earthquake aftermath, 1906.ogv")
+        self.assertEqual(context["publisher"], "Wikimedia Commons")
+        self.assertEqual(context["creator"], "Library of Congress")
+        signal = context["primary"]
+        self.assertEqual(signal["source"], "wikimedia:extmetadata")
+        self.assertEqual(signal["scope"], "page-level")
+        self.assertEqual(signal["confidence"], "high")
+        self.assertEqual(signal["rights_basis"], "underlying-work")
+        self.assertIsNone(context["license_url"])
+        url = getter.call_args.args[0]
+        params = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        self.assertEqual(params["action"], ["query"])
+        self.assertEqual(params["titles"], ["File:San Francisco Earthquake aftermath, 1906.ogv"])
+        self.assertEqual(params["prop"], ["imageinfo"])
+        self.assertIn("extmetadata", params["iiprop"][0])
+        self.assertIn("url", params["iiprop"][0])
+        self.assertIn("size", params["iiprop"][0])
+        kwargs = getter.call_args.kwargs
+        self.assertEqual(kwargs["max_bytes"], sa.SOURCE_PAGE_MAX_BYTES)
+        self.assertLessEqual(kwargs["timeout"], 10)
+        self.assertEqual(kwargs["retries"], 1)
+
+    def test_direct_upload_download_records_commons_provenance_and_manifest(self) -> None:
+        with mock.patch.object(sa, "_direct_fetch_once", side_effect=self._fake_fetch), mock.patch.object(
+            sa.scout, "get_json", return_value=self._commons_payload()
+        ):
+            record = sa.download_direct(self.SF_UPLOAD_URL, self.out)
+        entry = record["entry"]
+        self.assertTrue(Path(record["path"]).exists())
+        self.assertEqual(entry["publisher"], "Wikimedia Commons")
+        self.assertEqual(entry["creator"], "Library of Congress")
+        self.assertEqual(entry["origin_page"], self.SF_PAGE_URL)
+        self.assertEqual(entry["page_title"], "File:San Francisco Earthquake aftermath, 1906.ogv")
+        self.assertEqual(entry["license_scope"], "page-level")
+        self.assertEqual(entry["license_confidence"], "high")
+        self.assertEqual(entry["license_source"], "wikimedia:extmetadata")
+        self.assertEqual(entry["license_rights_basis"], "underlying-work")
+        self.assertIn("Public domain", entry["license_label"])
+        self.assertIn("Wikimedia Commons", entry["license_label"])
+        self.assertIsNone(entry["license_url"])
+        self.assertEqual(len(entry["license_signals"]), 1)
+        self.assertEqual(entry["license_checked_on"], self.SF_PAGE_URL)
+        self.assertNotIn("clearance", entry["license_label"].lower())
+
+        manifest_path, credits_path = sa.write_manifest(self.out, [entry])
+        saved = json.loads(manifest_path.read_text(encoding="utf-8"))
+        asset = saved["assets"][0]
+        self.assertEqual(asset["publisher"], "Wikimedia Commons")
+        self.assertEqual(asset["creator"], "Library of Congress")
+        self.assertEqual(asset["origin_page"], self.SF_PAGE_URL)
+        self.assertEqual(asset["license_source"], "wikimedia:extmetadata")
+        self.assertEqual(asset["license_scope"], "page-level")
+        self.assertEqual(asset["license_confidence"], "high")
+        credits = credits_path.read_text(encoding="utf-8")
+        self.assertIn("Wikimedia Commons / Library of Congress", credits)
+        self.assertIn(f"**Found on page:** {self.SF_PAGE_URL}", credits)
+        self.assertIn("LicenseShortName", credits)
+        self.assertIn("wikimedia:extmetadata", credits)
+        self.assertIn("not legal clearance", credits.split("**Licence evidence:**", 1)[1].splitlines()[0])
+
+    def test_direct_upload_cc_metadata_sets_license_url_and_creator(self) -> None:
+        payload = self._commons_payload(
+            "CC BY-SA 4.0", "https://creativecommons.org/licenses/by-sa/4.0/", "Jane Doe"
+        )
+        with mock.patch.object(sa, "_direct_fetch_once", side_effect=self._fake_fetch), mock.patch.object(
+            sa.scout, "get_json", return_value=payload
+        ):
+            record = sa.download_direct(self.SF_UPLOAD_URL, self.out)
+        entry = record["entry"]
+        self.assertEqual(entry["license_spdx"], "CC-BY-SA-4.0")
+        self.assertEqual(entry["license_url"], "https://creativecommons.org/licenses/by-sa/4.0/")
+        self.assertEqual(entry["creator"], "Jane Doe")
+        self.assertEqual(entry["publisher"], "Wikimedia Commons")
+        self.assertEqual(entry["license_source"], "wikimedia:extmetadata")
+
+    def test_commons_metadata_failure_does_not_block_explicit_download(self) -> None:
+        with mock.patch.object(sa, "_direct_fetch_once", side_effect=self._fake_fetch), mock.patch.object(
+            sa.scout, "get_json", side_effect=RuntimeError("HTTP 503 from commons.wikimedia.org")
+        ):
+            record = sa.download_direct(self.SF_UPLOAD_URL, self.out)
+        entry = record["entry"]
+        self.assertTrue(Path(record["path"]).exists())
+        self.assertEqual(entry["publisher"], "Wikimedia Commons")
+        self.assertEqual(entry["origin_page"], self.SF_PAGE_URL)
+        self.assertEqual(entry["license_source"], "none")
+        self.assertTrue(entry["license"].startswith(sa.NO_LICENSE))
+        self.assertIn("HTTP 503", entry["source_page_error"])
+
+    def test_source_page_flag_fetches_generic_page_and_sets_provenance(self) -> None:
+        html = (
+            "<!doctype html><html><head><title>Original article</title>"
+            '<link rel="license" href="https://creativecommons.org/licenses/by/4.0/"></head>'
+            "<body>Story text</body></html>"
+        )
+        with mock.patch.object(sa, "_direct_fetch_once", side_effect=self._fake_fetch), mock.patch.object(
+            sa.embed,
+            "fetch_html",
+            return_value=("https://source.example/article", html),
+        ) as fetch:
+            records = sa.download_any(
+                "https://cdn.example.org/clip.mp4",
+                self.out,
+                source_page="https://source.example/article",
+                allow_install=False,
+            )
+        entry = records[0]["entry"]
+        fetch.assert_called_once()
+        self.assertEqual(entry["origin_page"], "https://source.example/article")
+        self.assertEqual(entry["page_title"], "Original article")
+        self.assertEqual(entry["publisher"], "source.example")
+        self.assertEqual(entry["creator"], "source.example")
+        self.assertEqual(entry["license_spdx"], "CC-BY-4.0")
+        self.assertEqual(entry["license_url"], "https://creativecommons.org/licenses/by/4.0/")
+        self.assertEqual(entry["license_scope"], "page-level")
+        self.assertEqual(entry["license_source"], "link:rel=license")
+        self.assertIn("page-level", entry["license"])
+        manifest_path, credits_path = sa.write_manifest(self.out, [entry])
+        self.assertEqual(
+            json.loads(manifest_path.read_text(encoding="utf-8"))["assets"][0]["origin_page"],
+            "https://source.example/article",
+        )
+        credits = credits_path.read_text(encoding="utf-8")
+        self.assertIn("**Found on page:** https://source.example/article", credits)
+        self.assertIn("**Page title:** Original article", credits)
+        self.assertIn("**Licence URL:** https://creativecommons.org/licenses/by/4.0/", credits)
+
+    def test_source_page_flag_rejects_non_http_url(self) -> None:
+        with self.assertRaises(ValueError):
+            sa.download_any(
+                "https://cdn.example.org/clip.mp4", self.out, source_page="ftp://bad", allow_install=False
+            )
+
+    def test_source_page_signals_do_not_overwrite_ytdlp_primary(self) -> None:
+        page_signal = sa.licensing.parse_commons_extmetadata(
+            {
+                "LicenseShortName": {"value": "Public domain"},
+                "Copyrighted": {"value": "False"},
+                "Artist": {"value": "Library of Congress"},
+            },
+            page_url="https://commons.wikimedia.org/wiki/File:SF.ogv",
+            page_title="File:SF.ogv",
+        )["signal"]
+        context = {
+            "kind": "commons",
+            "page_url": "https://commons.wikimedia.org/wiki/File:SF.ogv",
+            "page_title": "File:SF.ogv",
+            "publisher": "Wikimedia Commons",
+            "creator": "Library of Congress",
+            "signals": [page_signal],
+            "primary": page_signal,
+            "license_url": None,
+            "error": None,
+        }
+        platform_signal = sa.licensing.from_ytdlp(
+            {"license": "Standard YouTube License", "extractor_key": "Youtube"}
+        )
+        entry = {
+            "file": "clip.mp4",
+            "source_url": "https://www.youtube.com/watch?v=x",
+            "title": "Clip",
+            "publisher": "Example channel",
+            "creator": "Example channel",
+            "license": "standard YouTube licence / not detected",
+            "license_url": None,
+            "method": "yt-dlp",
+        }
+        entry.update(sa.licensing.entry_fields(platform_signal))
+        fake_record = {"entry": entry, "path": str(self.out / "clip.mp4")}
+        with mock.patch.object(sa, "find_ytdlp", return_value="/fake/yt-dlp"), mock.patch.object(
+            sa, "download_via_ytdlp", return_value=fake_record
+        ), mock.patch.object(sa, "_enrich_page_license"), mock.patch.object(
+            sa, "_fetch_source_page_context", return_value=context
+        ):
+            records = sa.download_any(
+                "https://www.youtube.com/watch?v=x",
+                self.out,
+                source_page=context["page_url"],
+                allow_install=False,
+            )
+        merged = records[0]["entry"]
+        self.assertEqual(merged["license_label"], "standard YouTube licence / not detected")
+        self.assertEqual(merged["license_scope"], "platform-metadata")
+        self.assertEqual(merged["license_source"], "yt-dlp")
+        self.assertEqual(merged["license_rights_basis"], "uploader-platform")
+        sources = [(signal["source"], signal["scope"]) for signal in merged["license_signals"]]
+        self.assertIn(("yt-dlp", "platform-metadata"), sources)
+        self.assertIn(("wikimedia:extmetadata", "page-level"), sources)
+        secondary = next(
+            signal for signal in merged["license_signals"] if signal["source"] == "wikimedia:extmetadata"
+        )
+        self.assertEqual(secondary["confidence"], "high")
+        self.assertEqual(secondary["rights_basis"], "underlying-work")
+        self.assertIn("Also recorded (secondary):", merged["license"])
+        self.assertEqual(merged["origin_page"], "https://commons.wikimedia.org/wiki/File:SF.ogv")
+        self.assertEqual(merged["page_title"], "File:SF.ogv")
+
+    def test_source_page_signal_threads_through_native_partial_path(self) -> None:
+        page_signal = sa.licensing.signal_from_evidence(
+            url="https://creativecommons.org/licenses/by/4.0/",
+            scope="page-level",
+            confidence="medium",
+            source="link:rel=license",
+            reason="Explicit licence link on the source page; page-level only.",
+            rights_basis="page",
+        )
+        context = {
+            "kind": "page",
+            "page_url": "https://source.example/article",
+            "page_title": "Original article",
+            "publisher": None,
+            "creator": None,
+            "signals": [page_signal],
+            "primary": page_signal,
+            "license_url": "https://creativecommons.org/licenses/by/4.0/",
+            "error": None,
+        }
+        entry = {
+            "file": "clip.mp4",
+            "source_url": "https://cdn.example.org/clip.mp4",
+            "direct_url": "https://cdn.example.org/clip.mp4",
+            "title": "Clip",
+            "publisher": "source.example",
+            "creator": "source.example",
+            "license": sa.NO_LICENSE,
+            "license_url": None,
+            "method": "partial",
+        }
+        entry.update(sa.licensing.entry_fields(None))
+        fake_record = {"entry": entry, "path": str(self.out / "clip.mp4")}
+        with mock.patch.object(
+            sa, "_download_partial_native", return_value=fake_record
+        ) as partial_downloader, mock.patch.object(
+            sa, "_fetch_source_page_context", return_value=context
+        ):
+            records = sa.download_any(
+                "https://cdn.example.org/clip.mp4",
+                self.out,
+                section="0-2",
+                source_page="https://source.example/article",
+                allow_install=False,
+            )
+        kwargs = partial_downloader.call_args.kwargs
+        self.assertEqual(kwargs["origin_page"], "https://source.example/article")
+        self.assertEqual(kwargs["page_title"], "Original article")
+        merged = records[0]["entry"]
+        self.assertEqual(merged["license_spdx"], "CC-BY-4.0")
+        self.assertEqual(merged["license_scope"], "page-level")
+        self.assertEqual(merged["license_source"], "link:rel=license")
+        self.assertEqual(merged["origin_page"], "https://source.example/article")
+        self.assertEqual(merged["page_title"], "Original article")
+        self.assertEqual(merged["publisher"], "source.example")
+
+    def test_cmd_download_forwards_source_page_flag(self) -> None:
+        parser = sa.build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            args = parser.parse_args(
+                [
+                    "download",
+                    "https://cdn.example.org/clip.mp4",
+                    "--source-page",
+                    "https://source.example/article",
+                    "--out",
+                    tmp,
+                    "--no-install",
+                    "--json",
+                ]
+            )
+            self.assertEqual(args.source_page, "https://source.example/article")
+            fake_entry = {
+                "file": "clip.mp4",
+                "title": "Clip",
+                "publisher": "source.example",
+                "creator": "source.example",
+                "license": sa.NO_LICENSE,
+                "method": "direct",
+                "source_url": "https://cdn.example.org/clip.mp4",
+                "origin_page": "https://source.example/article",
+                "downloaded_at": "now",
+            }
+            fake_record = {"entry": fake_entry, "path": str(Path(tmp) / "clip.mp4")}
+            stdout = io.StringIO()
+            with mock.patch.object(sa, "download_any", return_value=[fake_record]) as downloader, \
+                    contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
+                code = sa.cmd_download(args)
+        self.assertEqual(code, 0)
+        self.assertEqual(downloader.call_args.kwargs["source_page"], "https://source.example/article")
 
 
 class StockFindTests(unittest.TestCase):

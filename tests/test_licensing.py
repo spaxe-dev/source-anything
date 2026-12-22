@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -287,6 +288,207 @@ class OpenSourceSignalTests(unittest.TestCase):
         self.assertIsNone(signal["spdx"])
         self.assertEqual(signal["scope"], "platform-metadata")
         self.assertEqual(signal["confidence"], "low")
+
+
+class CommonsMetadataTests(unittest.TestCase):
+    SF_UPLOAD_URL = (
+        "https://upload.wikimedia.org/wikipedia/commons/a/ab/"
+        "San_Francisco_Earthquake_aftermath%2C_1906.ogv"
+    )
+    SF_PAGE_URL = (
+        "https://commons.wikimedia.org/wiki/File:"
+        "San_Francisco_Earthquake_aftermath,_1906.ogv"
+    )
+
+    def _payload(self, license_short="Public domain", license_url="", artist="Library of Congress"):
+        meta = {
+            "LicenseShortName": {"value": license_short},
+            "UsageTerms": {"value": license_short},
+            "Copyrighted": {"value": "False" if "domain" in license_short.lower() else "True"},
+            "Artist": {"value": f'<span class="vcard"><a href="https://example.org">{artist}</a></span>'},
+            "Credit": {"value": "Library of Congress"},
+            "LicenseUrl": {"value": license_url},
+        }
+        return {
+            "query": {
+                "pages": [
+                    {
+                        "title": "File:San Francisco Earthquake aftermath, 1906.ogv",
+                        "imageinfo": [
+                            {
+                                "mime": "video/ogg",
+                                "url": self.SF_UPLOAD_URL,
+                                "descriptionurl": self.SF_PAGE_URL,
+                                "extmetadata": meta,
+                            }
+                        ],
+                    }
+                ]
+            }
+        }
+
+    def test_commons_file_page_derived_from_upload_url(self) -> None:
+        self.assertEqual(licensing.commons_file_page_from_upload_url(self.SF_UPLOAD_URL), self.SF_PAGE_URL)
+        self.assertEqual(
+            licensing.commons_file_page_from_upload_url(
+                "https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Name.webm/640px-Name.webm"
+            ),
+            "https://commons.wikimedia.org/wiki/File:Name.webm",
+        )
+        self.assertEqual(
+            licensing.commons_file_page_from_upload_url(
+                "https://upload.wikimedia.org/wikipedia/commons/a/ab/My%20File.webm?download=1"
+            ),
+            "https://commons.wikimedia.org/wiki/File:My_File.webm",
+        )
+        self.assertEqual(
+            licensing.normalize_commons_file_page(
+                "https://commons.wikimedia.org/w/index.php?title=File:Name.webm&action=info"
+            ),
+            "https://commons.wikimedia.org/wiki/File:Name.webm",
+        )
+        self.assertEqual(
+            licensing.commons_file_title_from_page_url(self.SF_PAGE_URL),
+            "File:San Francisco Earthquake aftermath, 1906.ogv",
+        )
+        self.assertIsNone(
+            licensing.commons_file_page_from_upload_url(
+                "https://upload.wikimedia.org/wikipedia/en/a/ab/Local_file.ogv"
+            )
+        )
+        self.assertIsNone(licensing.commons_file_page_from_upload_url("https://example.org/wiki/File:X.webm"))
+        self.assertIsNone(licensing.normalize_commons_file_page("https://commons.wikimedia.org/wiki/Category:Films"))
+
+    def test_commons_extmetadata_public_domain_is_high_confidence_page_evidence(self) -> None:
+        parsed = licensing.parse_commons_extmetadata(
+            {
+                "LicenseShortName": {"value": "Public domain"},
+                "UsageTerms": {"value": "Public domain"},
+                "Copyrighted": {"value": "False"},
+                "Artist": {"value": '<span class="vcard"><a href="https://www.loc.gov">Library of Congress</a></span>'},
+                "Credit": {"value": "Library of Congress"},
+                "LicenseUrl": {"value": ""},
+            },
+            page_url=self.SF_PAGE_URL,
+            page_title="File:San Francisco Earthquake aftermath, 1906.ogv",
+        )
+        self.assertEqual(parsed["license_short_name"], "Public domain")
+        self.assertEqual(parsed["usage_terms"], "Public domain")
+        self.assertEqual(parsed["copyrighted"], "False")
+        self.assertEqual(parsed["artist"], "Library of Congress")
+        self.assertEqual(parsed["credit"], "Library of Congress")
+        self.assertEqual(parsed["creator"], "Library of Congress")
+        self.assertIsNone(parsed["license_url"])
+        signal = parsed["signal"]
+        self.assertIsNotNone(signal)
+        self.assertIsNone(signal["spdx"])
+        self.assertIn("Public domain", signal["label"])
+        self.assertIn("Wikimedia Commons", signal["label"])
+        self.assertEqual(signal["scope"], "page-level")
+        self.assertEqual(signal["confidence"], "high")
+        self.assertEqual(signal["source"], "wikimedia:extmetadata")
+        self.assertEqual(signal["rights_basis"], "underlying-work")
+        self.assertIn("LicenseShortName", signal["reason"])
+        self.assertIn("Copyrighted", signal["reason"])
+        self.assertIn("not legal clearance", signal["reason"])
+        self.assertNotIn("cleared", signal["reason"].lower())
+
+    def test_commons_extmetadata_cc_url_normalizes_and_strips_html(self) -> None:
+        parsed = licensing.parse_commons_extmetadata(
+            {
+                "LicenseShortName": {"value": "CC BY-SA 4.0"},
+                "UsageTerms": {"value": "Creative Commons Attribution-ShareAlike 4.0 International"},
+                "Copyrighted": {"value": "True"},
+                "Artist": {"value": "<a href='https://example.org'>Jane <b>Doe</b></a>"},
+                "LicenseUrl": {"value": "//creativecommons.org/licenses/by-sa/4.0/"},
+            }
+        )
+        self.assertEqual(parsed["creator"], "Jane Doe")
+        self.assertEqual(parsed["license_url"], "https://creativecommons.org/licenses/by-sa/4.0/")
+        signal = parsed["signal"]
+        self.assertEqual(signal["spdx"], "CC-BY-SA-4.0")
+        self.assertEqual(signal["scope"], "page-level")
+        self.assertEqual(signal["confidence"], "high")
+        self.assertEqual(signal["source"], "wikimedia:extmetadata")
+        self.assertEqual(signal["rights_basis"], "underlying-work")
+        self.assertEqual(signal["url"], "https://creativecommons.org/licenses/by-sa/4.0/")
+        self.assertIn("UsageTerms", signal["reason"])
+        self.assertIn("not legal clearance", signal["reason"])
+
+    def test_commons_extmetadata_only_copyrighted_false_and_empty(self) -> None:
+        parsed = licensing.parse_commons_extmetadata({"Copyrighted": {"value": "False"}})
+        self.assertEqual(parsed["creator"], None)
+        self.assertEqual(parsed["signal"]["confidence"], "medium")
+        self.assertIn("Public domain", parsed["signal"]["label"])
+        empty = licensing.parse_commons_extmetadata({})
+        self.assertIsNone(empty["signal"])
+        self.assertEqual(empty["signals"], [])
+
+    def test_inspect_commons_page_shows_page_level_evidence_with_ytdlp_metadata(self) -> None:
+        yt_signal = licensing.from_ytdlp({"license": "Public domain", "extractor_key": "generic"})
+        probe = {
+            "title": "San Francisco Earthquake aftermath, 1906.ogv",
+            "uploader": "Wikimedia Commons",
+            "duration": 30,
+            "extractor": "generic",
+            "license": "Public domain",
+            "license_signal": yt_signal,
+            "license_signals": [yt_signal],
+            "description_signals": [],
+        }
+        html = "<html><head><title>File:San Francisco Earthquake aftermath, 1906.ogv</title></head><body></body></html>"
+        with mock.patch.object(sa, "find_ytdlp", return_value="/fake/yt-dlp"), mock.patch.object(
+            sa, "ytdlp_probe", return_value=probe
+        ), mock.patch.object(sa.embed, "fetch_html", return_value=(self.SF_PAGE_URL, html)), mock.patch.object(
+            sa.scout, "get_json", return_value=self._payload()
+        ):
+            reports = sa.inspect_urls([self.SF_PAGE_URL])
+        report = reports[0]
+        self.assertEqual(report["origin_page"], self.SF_PAGE_URL)
+        self.assertEqual(report["page_title"], "File:San Francisco Earthquake aftermath, 1906.ogv")
+        # yt-dlp platform metadata remains primary on a player page.
+        self.assertEqual(report["license"]["scope"], "platform-metadata")
+        self.assertEqual(report["license"]["source"], "yt-dlp")
+        page_signal = next(
+            signal for signal in report["license_signals"] if signal["source"] == "wikimedia:extmetadata"
+        )
+        self.assertEqual(page_signal["scope"], "page-level")
+        self.assertEqual(page_signal["confidence"], "high")
+        self.assertEqual(page_signal["rights_basis"], "underlying-work")
+        self.assertIn("Public domain", page_signal["label"])
+        self.assertIn("not legal clearance", page_signal["reason"])
+        markdown = sa.render_inspect_markdown(reports)
+        self.assertIn("Licence signal: Public domain (declared in platform metadata; verify)", markdown)
+        self.assertIn("Also recorded:", markdown)
+        self.assertIn("wikimedia:extmetadata", markdown)
+        self.assertIn("scope: page-level; confidence: high", markdown)
+        self.assertIn("not legal clearance", markdown)
+
+    def test_inspect_commons_page_primary_without_ytdlp_and_upload_url_derivation(self) -> None:
+        html = "<html><head><title>File:San Francisco Earthquake aftermath, 1906.ogv</title></head><body></body></html>"
+        with mock.patch.object(sa.embed, "fetch_html", return_value=(self.SF_PAGE_URL, html)), mock.patch.object(
+            sa.scout, "get_json", return_value=self._payload()
+        ):
+            reports = sa.inspect_urls([self.SF_PAGE_URL], probe_ytdlp=False)
+        report = reports[0]
+        self.assertEqual(report["license"]["source"], "wikimedia:extmetadata")
+        self.assertEqual(report["license"]["scope"], "page-level")
+        self.assertEqual(report["license"]["confidence"], "high")
+        markdown = sa.render_inspect_markdown(reports)
+        self.assertIn("scope: page-level; confidence: high", markdown)
+        self.assertIn("LicenseShortName", markdown)
+
+        with mock.patch.object(sa.scout, "get_json", return_value=self._payload()) as getter:
+            upload_reports = sa.inspect_urls([self.SF_UPLOAD_URL], probe_ytdlp=False)
+        upload = upload_reports[0]
+        self.assertEqual(upload["origin_page"], self.SF_PAGE_URL)
+        self.assertEqual(upload["license"]["source"], "wikimedia:extmetadata")
+        self.assertEqual(upload["license"]["scope"], "page-level")
+        self.assertEqual(upload["candidates"][0]["kind"], "direct")
+        self.assertIn("commons.wikimedia.org", getter.call_args.args[0])
+        params = urllib.parse.parse_qs(urllib.parse.urlsplit(getter.call_args.args[0]).query)
+        self.assertEqual(params["titles"], ["File:San Francisco Earthquake aftermath, 1906.ogv"])
+        self.assertEqual(params["prop"], ["imageinfo"])
 
 
 class HtmlLicenseTests(unittest.TestCase):
