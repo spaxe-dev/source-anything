@@ -798,6 +798,9 @@ class DeepEvidenceTests(unittest.TestCase):
         self.assertIn("deep_chapter_match", updated_codes)
         self.assertIn("deep_transcript_match", updated_codes)
         self.assertIn("deep_subject_mention", updated_codes)
+        chapter_signal = next(s for s in updated["signals"] if s["code"] == "deep_chapter_match")
+        transcript_signal = next(s for s in updated["signals"] if s["code"] == "deep_transcript_match")
+        self.assertLess(chapter_signal["weight"], transcript_signal["weight"])
         self.assertGreater(updated["confidence"], base["confidence"])
         self.assertGreater(updated["score"], base["score"])
         self.assertAlmostEqual(updated["deep_delta"], 1.15, places=2)
@@ -1768,6 +1771,297 @@ class NewsCalibrationTests(unittest.TestCase):
             self.assertEqual(signal["weight"], 0.0)
 
 
+class NewsAuthenticityAndContentTypeTests(unittest.TestCase):
+    def test_kerch_commentary_vs_france24_authentic_gate_angle_synonyms_and_override(self) -> None:
+        intent = verify.parse_intent("Kerch Bridge strike December 2026", "explosions")
+        france_candidate = make_candidate(
+            "Ukraine strikes Crimea bridge again", id="france24",
+            channel="FRANCE 24 English", verified=True, duration=120, width=1920, height=1080,
+            categories=["News & Politics"], tags=["ukraine", "crimea", "kerch bridge"],
+            description="Latest news from the ground.", thumbnail="https://img.example/france.jpg",
+        )
+        kyiv_candidate = make_candidate(
+            "Kerch bridge ATTACKED again! What happened?", id="kyiv",
+            channel="Kyiv Insights", verified=True, duration=600, width=1920, height=1080,
+            description="In this video I break down the latest attack.",
+            thumbnail="https://img.example/kyiv.jpg",
+        )
+        denys_candidate = make_candidate(
+            "Update from Ukraine | Kerch Bridge rail halted", id="denys",
+            channel="Denys Davydov", verified=True, duration=725, width=1920, height=1080,
+        )
+        frontline_candidate = make_candidate(
+            "Kerch Bridge rail halted after strike", id="frontline",
+            channel="Ukraine Frontline", verified=True, duration=1070, width=1920, height=1080,
+        )
+        random_verified = make_candidate(
+            "Kerch Bridge attack raw footage", id="random",
+            channel="Random Verified Creator", verified=True, duration=120, width=1920, height=1080,
+        )
+
+        france = verify.verify_candidate(france_candidate, intent)
+        france_quality = verify.quality_info(france_candidate, intent)
+        self.assertIn("angle_synonym", codes(france))
+        self.assertNotIn("angle_missing", codes(france))
+        self.assertIn("news_agency_channel", codes(france))
+        self.assertEqual(france_quality["content_type"], "news_agency")
+        self.assertTrue(france_quality["authentic_source"])
+        self.assertTrue(france_quality["authentic_required"])
+        self.assertEqual(france_quality["flags"], [])
+        self.assertTrue(france_quality["needs_visual_review"])
+        self.assertEqual(france_quality["thumbnail"], "https://img.example/france.jpg")
+        france_gate = sa._auto_download_gate(
+            {**france_candidate, "confidence": france["confidence"], "quality": france_quality},
+            min_confidence=0.6, min_height=1080,
+        )
+        self.assertTrue(france_gate["allowed"])
+        self.assertTrue(france_gate["authentic_source"])
+        self.assertEqual(france_gate["content_type"], "news_agency")
+
+        for candidate, expected_flag in (
+            (kyiv_candidate, "channel_commentary"),
+            (denys_candidate, "commentary_family"),
+            (frontline_candidate, "channel_commentary"),
+        ):
+            result = verify.verify_candidate(candidate, intent)
+            quality = verify.quality_info(candidate, intent)
+            self.assertIn(expected_flag, quality["flags"], quality["flags"])
+            self.assertEqual(quality["content_type"], "commentary_analysis")
+            self.assertFalse(quality["authentic_source"])
+            self.assertLess(result["confidence"], france["confidence"])
+            gate = sa._auto_download_gate(
+                {**candidate, "confidence": result["confidence"], "quality": quality},
+                min_confidence=0.6, min_height=1080,
+            )
+            self.assertFalse(gate["allowed"])
+            self.assertTrue(any("--download-commentary" in reason for reason in gate["reasons"]))
+            self.assertTrue(any("commentary" in reason for reason in gate["reasons"]))
+        self.assertIn("description", {f["where"] for f in verify.detect_low_value_flags(kyiv_candidate, intent)})
+        self.assertTrue(any("commentary" in f["label"] for f in verify.detect_low_value_flags(kyiv_candidate, intent)))
+
+        random_result = verify.verify_candidate(random_verified, intent)
+        random_quality = verify.quality_info(random_verified, intent)
+        self.assertEqual(random_quality["content_type"], "other")
+        self.assertFalse(random_quality["authentic_source"])
+        random_gate = sa._auto_download_gate(
+            {**random_verified, "confidence": random_result["confidence"], "quality": random_quality},
+            min_confidence=0.6, min_height=1080,
+        )
+        self.assertFalse(random_gate["allowed"])
+        self.assertTrue(any("--download-commentary" in reason for reason in random_gate["reasons"]))
+
+        # Explicit override permits commentary that the default gate skips.
+        kyiv_result = verify.verify_candidate(kyiv_candidate, intent)
+        kyiv_quality = verify.quality_info(kyiv_candidate, intent)
+        override_gate = sa._auto_download_gate(
+            {**kyiv_candidate, "confidence": kyiv_result["confidence"], "quality": kyiv_quality},
+            min_confidence=0.6, min_height=1080, download_commentary=True,
+        )
+        self.assertTrue(override_gate["allowed"], override_gate["reasons"])
+        self.assertTrue(override_gate["download_commentary"])
+
+        # Channel-name pattern families are detected as commentary flags.
+        for channel in ("Military Update", "Geopolitics Desk", "Ukraine Frontline", "OSINT Analysis"):
+            quality = verify.quality_info(make_candidate("Kerch Bridge latest", channel=channel), intent)
+            self.assertIn("channel_commentary", quality["flags"], channel)
+        # Trusted agencies/archives are never flagged as commentary families.
+        for channel in ("FRANCE 24 English", "Reuters", "AP Archive", "BBC News"):
+            quality = verify.quality_info(make_candidate("Kerch Bridge latest", channel=channel, verified=True), intent)
+            self.assertNotIn("channel_commentary", quality["flags"], channel)
+
+    def test_expanded_news_agency_and_archive_matching(self) -> None:
+        for name in (
+            "AP", "Associated Press", "AP News", "Reuters", "AFP", "Agence France-Presse",
+            "Getty", "PA", "PA Media", "BBC", "BBC News", "DW", "DW News",
+            "France 24", "France 24 English", "Guardian", "The Guardian", "Sky News",
+            "Al Jazeera", "Al Jazeera English", "WION",
+        ):
+            self.assertIsNotNone(verify._match_news_agency(name), name)
+        for name in (
+            "AP Archive", "Library of Congress", "LOC", "NASA", "NASA Johnson", "NARA",
+            "National Archives", "British Pathé", "Getty Images", "BBC Archive",
+            "Internet Archive", "Prelinger Archives",
+        ):
+            self.assertIsNotNone(verify._match_archive_institution(name), name)
+
+    def test_apollo_archive_prior_kids_classification_and_gate(self) -> None:
+        intent = verify.parse_intent("Apollo 11", "moon landing")
+        ap_candidate = make_candidate(
+            "WATCH: Footage from the 1969 Apollo 11 moon landing", id="ap",
+            channel="Associated Press", verified=True, duration=180, width=1920, height=1080,
+            categories=["News & Politics"], tags=["apollo 11", "nasa"],
+            description="Raw footage from Apollo 11.", thumbnail="https://img.example/ap.jpg",
+        )
+        ap_archive_candidate = make_candidate(
+            "Apollo 11 Moonwalk Montage", id="aparchive",
+            channel="AP Archive", verified=True, duration=120, width=1280, height=720,
+            categories=["News & Politics"], tags=["apollo 11"],
+        )
+        nasa_candidate = make_candidate(
+            "Apollo 11 Moonwalk Montage", id="nasa",
+            channel="NASA Johnson", verified=True, duration=120, width=1280, height=720,
+            categories=["Education"], tags=["nasa", "apollo 11"],
+        )
+        peekaboo_candidate = make_candidate(
+            "Historic Apollo 11 Moon Landing | Space War Between US and Russia | Neil Armstrong | Dr. Binocs Show",
+            id="peekaboo", channel="Peekaboo Kidz", verified=True, duration=352,
+            width=1920, height=1080, categories=["Education"],
+            tags=["kids", "animation", "cartoon", "peekaboo kidz", "dr binocs"],
+            description=(
+                "Apollo 11 was the American spaceflight that first landed humans on the Moon. "
+                "Learn more with Dr. Binocs. SUBSCRIBE to Peekaboo Kidz for fun learning videos!"
+            ),
+        )
+
+        ap = verify.verify_candidate(ap_candidate, intent)
+        ap_quality = verify.quality_info(ap_candidate, intent)
+        self.assertIn("news_agency_channel", codes(ap))
+        self.assertEqual(ap_quality["content_type"], "news_agency")
+        self.assertTrue(ap_quality["authentic_source"])
+        self.assertGreater(ap["confidence"], 0.9)
+
+        ap_archive = verify.verify_candidate(ap_archive_candidate, intent)
+        ap_archive_quality = verify.quality_info(ap_archive_candidate, intent)
+        self.assertIn("archive_institution_channel", codes(ap_archive))
+        self.assertEqual(ap_archive_quality["content_type"], "archive_institution")
+        self.assertTrue(ap_archive_quality["authentic_source"])
+
+        nasa = verify.verify_candidate(nasa_candidate, intent)
+        nasa_quality = verify.quality_info(nasa_candidate, intent)
+        self.assertIn("archive_institution_channel", codes(nasa))
+        self.assertEqual(nasa_quality["content_type"], "archive_institution")
+        self.assertTrue(nasa_quality["authentic_source"])
+        nasa_gate = sa._auto_download_gate(
+            {**nasa_candidate, "confidence": nasa["confidence"], "quality": nasa_quality},
+            min_confidence=0.6, min_height=720,
+        )
+        self.assertTrue(nasa_gate["allowed"], nasa_gate["reasons"])
+
+        peekaboo = verify.verify_candidate(peekaboo_candidate, intent)
+        peekaboo_quality = verify.quality_info(peekaboo_candidate, intent)
+        self.assertIn("kids_edutainment", peekaboo_quality["flags"])
+        self.assertEqual(peekaboo_quality["content_type"], "kids_edutainment")
+        self.assertFalse(peekaboo_quality["authentic_source"])
+        self.assertIn("kids_edutainment_source", codes(peekaboo))
+        self.assertIn("low_value_title", codes(peekaboo))
+        self.assertGreater(ap["confidence"], peekaboo["confidence"])
+        self.assertGreater(nasa["confidence"], peekaboo["confidence"])
+        peekaboo_gate = sa._auto_download_gate(
+            {**peekaboo_candidate, "confidence": peekaboo["confidence"], "quality": peekaboo_quality},
+            min_confidence=0.6, min_height=1080,
+        )
+        self.assertFalse(peekaboo_gate["allowed"])
+        self.assertTrue(any("kids_edutainment" in reason for reason in peekaboo_gate["reasons"]))
+
+        # Archive/institution prior also applies to historical/entity queries.
+        loc_intent = verify.parse_intent("San Francisco 1906 earthquake archive film")
+        loc_candidate = make_candidate(
+            "San Francisco earthquake and fire, April 18, 1906", id="loc",
+            channel="Library of Congress", verified=True, duration=60, width=640, height=480,
+        )
+        random_candidate = make_candidate(
+            "San Francisco earthquake and fire, April 18, 1906", id="rand",
+            channel="Random Uploads", verified=False, duration=60, width=640, height=480,
+        )
+        loc = verify.verify_candidate(loc_candidate, loc_intent)
+        random = verify.verify_candidate(random_candidate, loc_intent)
+        self.assertIn("archive_institution_channel", codes(loc))
+        self.assertGreater(loc["confidence"], random["confidence"] + 0.2)
+        self.assertEqual(verify.quality_info(loc_candidate, loc_intent)["content_type"], "archive_institution")
+
+        # Explicitly asking for kids content does not flag it.
+        kids_intent = verify.parse_intent("Apollo 11 for kids cartoon")
+        kids_quality = verify.quality_info(peekaboo_candidate, kids_intent)
+        self.assertNotIn("kids_edutainment", kids_quality["flags"])
+
+    def test_generic_chapters_ignored_filler_terms_and_deep_commentary_bounded(self) -> None:
+        for title in (
+            "Introduction", "Intro", "Welcome", "Welcome back", "Conclusion", "Outro", "Recap",
+            "Introduction to moon landing", "Conclusion: Apollo 11", "Recap of the mission",
+        ):
+            self.assertTrue(verify.is_generic_chapter_title(title), title)
+        self.assertFalse(verify.is_generic_chapter_title("Apollo 11 moon landing"))
+        self.assertFalse(verify.is_generic_chapter_title("Moonwalk descent"))
+
+        evidence = {
+            "chapters": [
+                {"title": "Introduction", "start": 0, "end": 10},
+                {"title": "Introduction to moon landing", "start": 10, "end": 20},
+                {"title": "Welcome", "start": 20, "end": 30},
+                {"title": "Recap", "start": 30, "end": 40},
+                {"title": "Apollo 11 moon landing", "start": 40, "end": 50},
+            ],
+            "transcript": {"language": "en", "kind": "manual", "cues": []},
+        }
+        matched = verify.match_evidence(evidence, ["moon landing"], subject_terms=["Apollo 11"])
+        chapter_texts = [m["text"] for m in matched["matches"] if m["source"] == "chapter"]
+        self.assertEqual(chapter_texts, ["Apollo 11 moon landing"])
+        self.assertEqual(matched["chapter_hits"], 1)
+        filler = verify.match_evidence(
+            {"chapters": [{"title": "Archive footage", "start": 0}], "transcript": None},
+            ["archive footage"],
+        )
+        self.assertEqual(filler["chapter_hits"], 0)
+
+        cues = [{"start": i, "end": i + 1, "text": "neutral narration"} for i in range(230)]
+        cues[0]["text"] = "Welcome back, in this video I break down the strike"
+        flags = verify._scan_deep_commentary({"chapters": [], "transcript": {"cues": cues}})
+        self.assertIn("deep_commentary", [flag["code"] for flag in flags])
+        late = [{"start": i, "end": i + 1, "text": "neutral narration"} for i in range(230)]
+        late[-1]["text"] = "In this video I break down the strike"
+        self.assertEqual(verify._scan_deep_commentary({"chapters": [], "transcript": {"cues": late}}), [])
+        self.assertEqual(
+            verify._scan_deep_commentary({"chapters": [{"title": "Welcome back"}], "transcript": None}),
+            [],
+        )
+        opinion_cues = [
+            {"start": 0, "end": 1, "text": "I think this matters."},
+            {"start": 1, "end": 2, "text": "In my opinion this is the key point."},
+        ]
+        self.assertIn(
+            "deep_commentary",
+            [flag["code"] for flag in verify._scan_deep_commentary({"chapters": [], "transcript": {"cues": opinion_cues}})],
+        )
+
+    def test_deep_commentary_signal_quality_and_agency_exemption(self) -> None:
+        intent = verify.parse_intent("Kerch Bridge strike December 2026")
+        lookup = {
+            "ok": True, "status": "ok", "available": True, "chapters_count": 1,
+            "transcript": {"language": "en", "kind": "manual", "cues": 10},
+            "matches": [], "matched_terms": [], "subject_mentioned": False,
+            "subject_matches": [], "year_confirmed": False,
+            "low_value_flags": [{
+                "code": "deep_commentary",
+                "label": "first-person commentary wording in chapters/subtitles, not raw footage",
+                "matched": "in this video",
+                "where": "transcript",
+            }],
+        }
+        commentary = make_candidate(
+            "Kerch Bridge attack", id="comm", channel="Some Analyst", verified=False,
+            duration=300, width=1920, height=1080,
+        )
+        base = verify.verify_candidate(commentary, intent)
+        updated = verify.apply_lookup(base, intent, lookup)
+        self.assertIn("deep_commentary", codes(updated))
+        self.assertLess(updated["score"], base["score"])
+        with_deep = {**commentary, "confidence": updated["confidence"], "signals": updated["signals"],
+                     "deep": verify.summarize_lookup(lookup)}
+        quality = verify.quality_info(with_deep, intent)
+        self.assertIn("deep_commentary", quality["flags"])
+        gate = sa._auto_download_gate({**with_deep, "quality": quality}, min_confidence=0.0, min_height=0)
+        self.assertFalse(gate["allowed"])
+        self.assertTrue(any("deep_commentary" in reason for reason in gate["reasons"]))
+
+        reuters = make_candidate(
+            "Kerch Bridge attack", id="reuters", channel="Reuters", verified=True,
+            duration=120, width=1920, height=1080,
+        )
+        trusted_base = verify.verify_candidate(reuters, intent)
+        trusted_updated = verify.apply_lookup(trusted_base, intent, lookup)
+        self.assertNotIn("deep_commentary", codes(trusted_updated))
+
+
 FAKE_PROBE_YTDLP = r'''#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
@@ -1790,7 +2084,10 @@ else:
     info = {
         "id": "abc123def45", "title": "Fake",
         "tbr": 4500, "description": "Big Buck Bunny humanoid robot demo.",
-    "width": 1920, "height": 1080, "thumbnail": "https://img.example/thumb.jpg",
+        "width": 1920, "height": 1080, "thumbnail": "https://img.example/thumb.jpg",
+        "channel": "FRANCE 24 English", "uploader_id": "UCfrance24",
+        "categories": ["News & Politics"], "tags": ["ukraine", "kerch bridge"],
+        "channel_is_verified": True,
     }
 print(json.dumps(info))
 '''
@@ -1826,6 +2123,11 @@ class ResolutionProbeTests(unittest.TestCase):
             self.assertEqual(result["bitrate_kbps"], 4500.0)
             self.assertEqual(result["thumbnail"], "https://img.example/thumb.jpg")
             self.assertEqual(result["description"], "Big Buck Bunny humanoid robot demo.")
+            self.assertEqual(result["channel"], "FRANCE 24 English")
+            self.assertEqual(result["uploader_id"], "UCfrance24")
+            self.assertEqual(result["categories"], ["News & Politics"])
+            self.assertEqual(result["tags"], ["ukraine", "kerch bridge"])
+            self.assertTrue(result["channel_is_verified"])
             self.assertFalse(result["cached"])
             self.assertEqual(len(calls), 1)
             command = calls[0]
@@ -1841,6 +2143,11 @@ class ResolutionProbeTests(unittest.TestCase):
             self.assertTrue(again["ok"])
             self.assertTrue(again["cached"])
             self.assertEqual(again["height"], 1080)
+            self.assertEqual(again["channel"], "FRANCE 24 English")
+            self.assertEqual(again["uploader_id"], "UCfrance24")
+            self.assertEqual(again["categories"], ["News & Politics"])
+            self.assertEqual(again["tags"], ["ukraine", "kerch bridge"])
+            self.assertTrue(again["channel_is_verified"])
 
     def test_probe_formats_fallback_and_failures_are_graceful(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2235,6 +2542,172 @@ class FindQualityGateTests(unittest.TestCase):
         self.assertIsNone(quality["resolution"]["label"])
         self.assertEqual(quality["resolution"]["source"], "unavailable")
         self.assertIn("metadata probe failed", quality["resolution"]["reason"])
+
+    def test_event_finalist_probe_metadata_drives_content_classification(self) -> None:
+        raw = [{
+            "id": "franc000001", "title": "Ukraine strikes Crimea bridge again",
+            "channel": "Unknown Channel", "verified": False, "duration": 120, "views": 100,
+            "url": "https://www.youtube.com/watch?v=franc000001",
+        }]
+
+        def fake_probe(target, ytdlp=None, **kwargs):
+            return {
+                "ok": True, "width": 1920, "height": 1080,
+                "thumbnail": "https://img.example/france.jpg", "bitrate_kbps": 2500.0,
+                "description": "Latest news on the Kerch Bridge strike.",
+                "channel": "FRANCE 24 English", "uploader_id": "UCfrance24",
+                "categories": ["News & Politics"], "tags": ["ukraine", "crimea", "kerch bridge"],
+                "channel_is_verified": True,
+                "resolution_source": "yt-dlp metadata probe", "cached": False, "error": None,
+            }
+
+        with mock.patch.object(sa, "find_ytdlp", return_value="/fake/yt-dlp"), mock.patch.object(
+            sa, "yt_search", return_value=[dict(raw[0])]
+        ), mock.patch.object(verify, "probe_video_resolution", side_effect=fake_probe):
+            payload = sa.run_find(
+                "Kerch Bridge strike December 2026", angles_arg="explosions", per_angle=1,
+                sources=["youtube"], allow_install=False,
+            )
+        candidate = payload["angles"][0]["candidates"][0]
+        self.assertEqual(candidate["channel"], "FRANCE 24 English")
+        self.assertTrue(candidate["verified"])
+        self.assertTrue(candidate["channel_is_verified"])
+        self.assertEqual(candidate["uploader_id"], "UCfrance24")
+        self.assertEqual(candidate["categories"], ["News & Politics"])
+        self.assertEqual(candidate["tags"], ["ukraine", "crimea", "kerch bridge"])
+        self.assertEqual(candidate["quality"]["content_type"], "news_agency")
+        self.assertTrue(candidate["quality"]["authentic_source"])
+        self.assertTrue(candidate["quality"]["authentic_required"])
+        self.assertTrue(candidate["quality"]["needs_visual_review"])
+        self.assertEqual(candidate["quality"]["thumbnail"], "https://img.example/france.jpg")
+        self.assertTrue(candidate["needs_visual_review"])
+        self.assertIn("angle_synonym", codes(candidate))
+        self.assertTrue(candidate["auto_download"]["eligible"], candidate["auto_download"]["reasons"])
+        self.assertEqual(candidate["auto_download"]["content_type"], "news_agency")
+        self.assertEqual(candidate["auto_download"]["thumbnail"], "https://img.example/france.jpg")
+        self.assertTrue(candidate["auto_download"]["needs_visual_review"])
+
+    def test_event_auto_download_skips_commentary_falls_through_and_marks_visual_review(self) -> None:
+        raw = [
+            {
+                "id": "kyiv0000001", "title": "Kerch Bridge strike news report",
+                "channel": "Kyiv Insights", "verified": True, "duration": 600, "views": 500000,
+                "width": 1920, "height": 1080, "thumbnail": "https://img.example/kyiv.jpg",
+                "url": "https://www.youtube.com/watch?v=kyiv0000001",
+            },
+            {
+                "id": "franc000001", "title": "Ukraine strikes Crimea bridge again",
+                "channel": "FRANCE 24 English", "verified": True, "duration": 1700, "views": 100000,
+                "width": 1920, "height": 1080, "thumbnail": "https://img.example/france.jpg",
+                "url": "https://www.youtube.com/watch?v=franc000001",
+            },
+        ]
+        out_dir = self.root / "out"
+        downloaded: list[str] = []
+
+        def fake_download(url, target_dir, **kwargs):
+            candidate = next(item for item in raw if item["url"] == url)
+            downloaded.append(url)
+            return self._fake_record(Path(target_dir), candidate)
+
+        with mock.patch.object(sa, "find_ytdlp", return_value="/fake/yt-dlp"), mock.patch.object(
+            sa, "yt_search", return_value=[dict(item) for item in raw]
+        ), mock.patch.object(sa, "download_via_ytdlp", side_effect=fake_download):
+            payload = sa.run_find(
+                "Kerch Bridge strike December 2026", angles_arg="news report", per_angle=5,
+                sources=["youtube"], allow_install=False, download_n=1, out_dir=str(out_dir),
+            )
+        candidates = payload["angles"][0]["candidates"]
+        # The blocked commentary candidate ranks first; the loop must skip it and download the agency.
+        self.assertEqual(candidates[0]["id"], "kyiv0000001")
+        self.assertFalse(candidates[0]["auto_download"]["eligible"])
+        self.assertEqual(candidates[0]["quality"]["content_type"], "commentary_analysis")
+        self.assertTrue(any(
+            "--download-commentary" in reason for reason in candidates[0]["auto_download"]["reasons"]
+        ))
+        self.assertEqual(downloaded, ["https://www.youtube.com/watch?v=franc000001"])
+        self.assertEqual(len(payload["downloads"]), 1)
+        entry = payload["downloads"][0]["entry"]
+        self.assertEqual(entry["source_url"], "https://www.youtube.com/watch?v=franc000001")
+        self.assertTrue(entry["needs_visual_review"])
+        self.assertEqual(entry["thumbnail"], "https://img.example/france.jpg")
+        self.assertEqual(entry["content_type"], "news_agency")
+        self.assertTrue(entry["authentic_source"])
+        record = payload["downloads"][0]
+        self.assertTrue(record.get("needs_visual_review"))
+        self.assertEqual(record.get("thumbnail"), "https://img.example/france.jpg")
+        skips = payload["download_skips"]
+        self.assertEqual(len(skips), 1)
+        self.assertEqual(skips[0]["url"], "https://www.youtube.com/watch?v=kyiv0000001")
+        self.assertTrue(skips[0]["needs_visual_review"])
+        self.assertEqual(skips[0]["thumbnail"], "https://img.example/kyiv.jpg")
+        self.assertTrue(any("commentary" in reason for reason in skips[0]["reasons"]))
+        manifest = json.loads(Path(payload["manifest"]).read_text(encoding="utf-8"))
+        asset = manifest["assets"][0]
+        self.assertTrue(asset["needs_visual_review"])
+        self.assertEqual(asset["thumbnail"], "https://img.example/france.jpg")
+        self.assertEqual(asset["content_type"], "news_agency")
+        text = sa.render_find_markdown(payload)
+        self.assertIn("Ukraine strikes Crimea bridge again", text)
+        self.assertIn("Auto-download skips (1)", text)
+
+    def test_download_commentary_override_flag_and_cli_wiring(self) -> None:
+        raw = [{
+            "id": "kyiv0000001", "title": "Kerch bridge ATTACKED again! What happened?",
+            "channel": "Kyiv Insights", "verified": True, "duration": 600, "views": 500000,
+            "width": 1920, "height": 1080, "thumbnail": "https://img.example/kyiv.jpg",
+            "url": "https://www.youtube.com/watch?v=kyiv0000001",
+            "description": "In this video I break down the latest attack.",
+        }]
+        out_dir = self.root / "override-out"
+        downloaded: list[str] = []
+
+        def fake_download(url, target_dir, **kwargs):
+            downloaded.append(url)
+            return self._fake_record(Path(target_dir), raw[0])
+
+        with mock.patch.object(sa, "find_ytdlp", return_value="/fake/yt-dlp"), mock.patch.object(
+            sa, "yt_search", return_value=[dict(raw[0])]
+        ), mock.patch.object(sa, "download_via_ytdlp", side_effect=fake_download):
+            blocked = sa.run_find(
+                "Kerch Bridge strike December 2026", angles_arg="explosions", per_angle=1,
+                sources=["youtube"], allow_install=False, download_n=1, out_dir=str(out_dir),
+            )
+        self.assertEqual(blocked["downloads"], [])
+        self.assertEqual(len(blocked["download_skips"]), 1)
+        self.assertFalse(blocked["verification"]["download_commentary"])
+        self.assertFalse(blocked["angles"][0]["candidates"][0]["auto_download"]["eligible"])
+
+        with mock.patch.object(sa, "find_ytdlp", return_value="/fake/yt-dlp"), mock.patch.object(
+            sa, "yt_search", return_value=[dict(raw[0])]
+        ), mock.patch.object(sa, "download_via_ytdlp", side_effect=fake_download):
+            allowed = sa.run_find(
+                "Kerch Bridge strike December 2026", angles_arg="explosions", per_angle=1,
+                sources=["youtube"], allow_install=False, download_n=1,
+                out_dir=str(self.root / "override-out2"), download_commentary=True,
+            )
+        self.assertEqual(downloaded, ["https://www.youtube.com/watch?v=kyiv0000001"])
+        self.assertEqual(len(allowed["downloads"]), 1)
+        self.assertTrue(allowed["verification"]["download_commentary"])
+        candidate = allowed["angles"][0]["candidates"][0]
+        self.assertTrue(candidate["auto_download"]["eligible"], candidate["auto_download"]["reasons"])
+        self.assertTrue(candidate["auto_download"]["download_commentary"])
+        self.assertTrue(allowed["downloads"][0]["entry"]["needs_visual_review"])
+
+        parser = sa.build_parser()
+        defaults = parser.parse_args(["find", "Kerch Bridge"])
+        self.assertFalse(defaults.download_commentary)
+        args = parser.parse_args(["find", "Kerch Bridge", "--download-commentary"])
+        self.assertTrue(args.download_commentary)
+        stdout = io.StringIO()
+        fake_payload = {
+            "subject": "Kerch Bridge", "pack": None, "youtube_searched": False,
+            "open_searched": False, "angles": [], "open": None, "errors": [],
+            "downloads": [], "download_errors": [],
+        }
+        with mock.patch.object(sa, "run_find", return_value=fake_payload) as runner, contextlib.redirect_stdout(stdout):
+            self.assertEqual(sa.cmd_find(args), 0)
+        self.assertTrue(runner.call_args.kwargs["download_commentary"])
 
 
 if __name__ == "__main__":
