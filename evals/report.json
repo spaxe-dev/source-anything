@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "mode": "offline",
-  "generated_at": "2026-12-22T14:54:06Z",
-  "commit": "9c0b881",
+  "generated_at": "2026-12-22T16:04:09Z",
+  "commit": "dddac46",
   "dirty": false,
   "python": "3.14.10",
   "platform": "Linux 7.3.8-arch1-1 (x86_64)",
@@ -14,10 +14,10 @@
   "fixtures": {
     "path": "evals/fixtures/offline_results.json",
     "sha256": "56cb7c62fdbaa3c3cc175c04dca84904280e32c05d685855884db6354a0a0022",
-    "note": "Hand-authored mock/simulated candidate results for offline scorer regression. These are NOT live measurements and do NOT represent real retrieval quality; all URLs use example.invalid and no media is included."
+    "note": "Hand-authored mock/simulated candidate results for offline scorer regression. These are NOT live measurements and do NOT represent real retrieval quality; all URLs use example.invalid and no media is included. Local-loopback CLI checks replaced the supplied observations for the behaviour cases."
   },
-  "fixture_note": "Hand-authored mock/simulated candidate results for offline scorer regression. These are NOT live measurements and do NOT represent real retrieval quality; all URLs use example.invalid and no media is included.",
-  "fixture_checks_ran": false,
+  "fixture_note": "Hand-authored mock/simulated candidate results for offline scorer regression. These are NOT live measurements and do NOT represent real retrieval quality; all URLs use example.invalid and no media is included. Local-loopback CLI checks replaced the supplied observations for the behaviour cases.",
+  "fixture_checks_ran": true,
   "scorer": "heuristic-keyword-v1",
   "ytdlp": null,
   "config": {
@@ -28,7 +28,7 @@
     "open_limit": 3,
     "live_sources": "youtube,wikimedia,archive",
     "rate_limit": 1.5,
-    "check_fixtures": false
+    "check_fixtures": true
   },
   "summary": {
     "cases_total": 87,
@@ -62,7 +62,13 @@
     "behavior_pass_rate": 0.9655,
     "cases_with_source_errors": 1,
     "source_error_count": 1,
-    "latency": null,
+    "latency": {
+      "count": 8,
+      "mean_ms": 283.2,
+      "median_ms": 234.5,
+      "p95_ms": 480.6,
+      "max_ms": 480.6
+    },
     "by_category": {
       "american-football": {
         "cases": 4,
@@ -5816,7 +5822,7 @@
       "expected_behavior": "embedded_static",
       "status": "ok",
       "exit_code": 0,
-      "latency_ms": null,
+      "latency_ms": 480.6,
       "error_count": 0,
       "errors": [],
       "top3_usable": null,
@@ -5829,14 +5835,17 @@
       "quality_ok": null,
       "auto_download_gate_ok": null,
       "observed": {
+        "title": "Static Video Demo",
+        "license_url": "https://creativecommons.org/licenses/by/4.0/",
         "media_kinds": [
           "direct"
         ],
         "candidate_paths": [
           "/clip.mp4"
         ],
-        "license_url": "https://creativecommons.org/licenses/by/4.0/",
-        "title": "Static Video Demo",
+        "candidate_hosts": [
+          "127.0.0.1"
+        ],
         "downloaded": true,
         "download_method": "embedded-direct",
         "manifest_written": true,
@@ -5849,7 +5858,7 @@
       "expected_behavior": "embedded_js",
       "status": "ok",
       "exit_code": 0,
-      "latency_ms": null,
+      "latency_ms": 189.7,
       "error_count": 0,
       "errors": [],
       "top3_usable": null,
@@ -5862,13 +5871,14 @@
       "quality_ok": null,
       "auto_download_gate_ok": null,
       "observed": {
+        "title": "JS Player Demo",
+        "license_url": null,
         "media_kinds": [
           "direct"
         ],
         "candidate_paths": [
           "/clip.mp4"
-        ],
-        "title": "JS Player Demo"
+        ]
       }
     },
     {
@@ -5877,7 +5887,7 @@
       "expected_behavior": "embedded_iframe",
       "status": "ok",
       "exit_code": 0,
-      "latency_ms": null,
+      "latency_ms": 181.6,
       "error_count": 0,
       "errors": [],
       "top3_usable": null,
@@ -5890,6 +5900,8 @@
       "quality_ok": null,
       "auto_download_gate_ok": null,
       "observed": {
+        "title": "Iframe Player Demo",
+        "license_url": null,
         "media_kinds": [
           "iframe"
         ],
@@ -5898,8 +5910,7 @@
         ],
         "candidate_hosts": [
           "www.youtube.com"
-        ],
-        "title": "Iframe Player Demo"
+        ]
       }
     },
     {
@@ -5908,7 +5919,7 @@
       "expected_behavior": "embedded_empty",
       "status": "ok",
       "exit_code": 0,
-      "latency_ms": null,
+      "latency_ms": 187.4,
       "error_count": 0,
       "errors": [],
       "top3_usable": null,
@@ -5921,9 +5932,10 @@
       "quality_ok": null,
       "auto_download_gate_ok": null,
       "observed": {
+        "title": "Empty Page",
         "empty_candidates": true,
         "note_present": true,
-        "title": "Empty Page"
+        "candidate_paths": []
       }
     },
     {
@@ -5932,7 +5944,7 @@
       "expected_behavior": "direct_download",
       "status": "ok",
       "exit_code": 0,
-      "latency_ms": null,
+      "latency_ms": 279.3,
       "error_count": 0,
       "errors": [],
       "top3_usable": null,
@@ -5960,7 +5972,7 @@
       "expected_behavior": "section_download",
       "status": "ok",
       "exit_code": 0,
-      "latency_ms": null,
+      "latency_ms": 303.3,
       "error_count": 0,
       "errors": [],
       "top3_usable": null,
@@ -5987,8 +5999,8 @@
       "category": "downloads",
       "expected_behavior": "section_missing_tools",
       "status": "ok",
-      "exit_code": 0,
-      "latency_ms": null,
+      "exit_code": 1,
+      "latency_ms": 188.7,
       "error_count": 0,
       "errors": [],
       "top3_usable": null,
@@ -6878,7 +6890,7 @@
       "expected_behavior": "embedded_static",
       "status": "ok",
       "exit_code": 0,
-      "latency_ms": null,
+      "latency_ms": 455.0,
       "error_count": 0,
       "errors": [],
       "top3_usable": null,
