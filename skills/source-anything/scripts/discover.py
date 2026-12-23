@@ -50,7 +50,10 @@ MAX_SEED_URLS = 200
 MAX_CANDIDATES = 120
 MAX_CANDIDATES_PER_PAGE = 40
 MAX_DIRECT_VALIDATIONS = 30
+MAX_PLAYER_VALIDATIONS = 20
+PLAYER_VALIDATION_MAX_BYTES = 262_144
 VALIDATION_MAX_TIMEOUT = 8.0
+PLAYER_KINDS = ("iframe", "embed", "player_page")
 MAX_LINKS_PER_PAGE = 250
 MAX_FEED_ENDPOINTS = 8
 MAX_SITEMAP_ENDPOINTS = 5
@@ -566,9 +569,27 @@ def _media_group_rank(item: dict) -> int:
     return 4
 
 
+def _video_validation_tier(item: dict) -> int:
+    """Within the video/player group: validated media first, blocked players last."""
+    kind = str(item.get("kind") or "").lower()
+    if kind in ("direct", "stream"):
+        validation = item.get("validation") if isinstance(item.get("validation"), dict) else {}
+        return 0 if validation.get("ok") else 1
+    if kind in ("iframe", "embed", "player_page"):
+        validation = item.get("validation") if isinstance(item.get("validation"), dict) else {}
+        status = str(validation.get("status") or item.get("availability") or "").lower()
+        if status in ("available", "valid"):
+            return 2
+        if status in ("blocked", "login_gated", "invalid", "not_found", "error"):
+            return 4
+        return 3  # unvalidated iframe/player
+    return 1
+
+
 def _discover_rank_key(item: dict) -> tuple:
     return (
         _media_group_rank(item),
+        _video_validation_tier(item),
         -float(item.get("score") or 0.0),
         0 if item.get("kind") in ("direct", "stream") else 1,
         str(item.get("url") or ""),
@@ -713,6 +734,88 @@ def provider_config(environ: Optional[dict] = None) -> Optional[dict]:
     """Detect the configured search provider, also reading a project .env."""
     env = load_provider_env(environ) if environ is None else dict(environ)
     return research.detect_provider(env)
+
+
+SEARCH_PROVIDER_ENV = {
+    "searxng": ["SOURCE_ANYTHING_SEARXNG_URL"],
+    "brave": ["SOURCE_ANYTHING_BRAVE_API_KEY (or BRAVE_API_KEY)"],
+    "tavily": ["SOURCE_ANYTHING_TAVILY_API_KEY (or TAVILY_API_KEY)"],
+    "google_cse": [
+        "SOURCE_ANYTHING_GOOGLE_CSE_KEY (or GOOGLE_CSE_KEY / GOOGLE_API_KEY)",
+        "SOURCE_ANYTHING_GOOGLE_CSE_CX (or GOOGLE_CSE_CX)",
+    ],
+    "bing": ["SOURCE_ANYTHING_BING_API_KEY (or BING_SEARCH_V7_SUBSCRIPTION_KEY / BING_API_KEY)"],
+    "mojeek": ["SOURCE_ANYTHING_MOJEEK_API_KEY (or MOJEEK_API_KEY)"],
+    "marginalia": [
+        "SOURCE_ANYTHING_MARGINALIA_URL or SOURCE_ANYTHING_MARGINALIA_API_KEY (or MARGINALIA_API_KEY)",
+    ],
+    "commoncrawl": ["SOURCE_ANYTHING_COMMONCRAWL_INDEX (or COMMONCRAWL_INDEX)"],
+    "gdelt": ["SOURCE_ANYTHING_GDELT=1 (keyless opt-in) or SOURCE_ANYTHING_SEARCH_PROVIDER=gdelt"],
+    "aggressive": [
+        "--aggressive CLI flag or SOURCE_ANYTHING_SEARCH_PROVIDER=aggressive",
+        "optional endpoint: SOURCE_ANYTHING_AGGRESSIVE_SEARCH_URL",
+    ],
+}
+
+
+def _search_env_value(env: dict, *names: str) -> str:
+    for name in names:
+        value = str(env.get(name) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def search_provider_status(env: Optional[dict] = None) -> dict:
+    """Describe configured/unconfigured optional search providers (never prints secret values)."""
+    env_map = load_provider_env() if env is None else dict(env)
+    choice = str(env_map.get("SOURCE_ANYTHING_SEARCH_PROVIDER") or "").strip().lower() or "auto"
+    config = research.detect_provider(env_map)
+    active = str(config.get("name")) if isinstance(config, dict) and not config.get("error") else None
+    error = str(config.get("error")) if isinstance(config, dict) and config.get("error") else None
+    searx = _search_env_value(env_map, "SOURCE_ANYTHING_SEARXNG_URL")
+    brave = _search_env_value(env_map, "SOURCE_ANYTHING_BRAVE_API_KEY", "BRAVE_API_KEY")
+    tavily = _search_env_value(env_map, "SOURCE_ANYTHING_TAVILY_API_KEY", "TAVILY_API_KEY")
+    google_key = _search_env_value(env_map, "SOURCE_ANYTHING_GOOGLE_CSE_KEY", "GOOGLE_CSE_KEY", "GOOGLE_API_KEY")
+    google_cx = _search_env_value(env_map, "SOURCE_ANYTHING_GOOGLE_CSE_CX", "GOOGLE_CSE_CX")
+    bing = _search_env_value(env_map, "SOURCE_ANYTHING_BING_API_KEY", "BING_SEARCH_V7_SUBSCRIPTION_KEY", "BING_API_KEY")
+    mojeek = _search_env_value(env_map, "SOURCE_ANYTHING_MOJEEK_API_KEY", "MOJEEK_API_KEY")
+    marginalia = _search_env_value(env_map, "SOURCE_ANYTHING_MARGINALIA_URL", "SOURCE_ANYTHING_MARGINALIA_API_KEY", "MARGINALIA_API_KEY")
+    commoncrawl = _search_env_value(env_map, "SOURCE_ANYTHING_COMMONCRAWL_INDEX", "COMMONCRAWL_INDEX")
+    gdelt_raw = _search_env_value(env_map, "SOURCE_ANYTHING_GDELT").lower()
+    gdelt = gdelt_raw in ("1", "true", "yes", "on") or choice == "gdelt"
+    providers = {
+        "searxng": {"configured": bool(searx), "env": SEARCH_PROVIDER_ENV["searxng"]},
+        "brave": {"configured": bool(brave), "env": SEARCH_PROVIDER_ENV["brave"]},
+        "tavily": {"configured": bool(tavily), "env": SEARCH_PROVIDER_ENV["tavily"]},
+        "google_cse": {"configured": bool(google_key and google_cx), "env": SEARCH_PROVIDER_ENV["google_cse"]},
+        "bing": {"configured": bool(bing), "env": SEARCH_PROVIDER_ENV["bing"]},
+        "mojeek": {"configured": bool(mojeek), "env": SEARCH_PROVIDER_ENV["mojeek"]},
+        "marginalia": {"configured": bool(marginalia), "env": SEARCH_PROVIDER_ENV["marginalia"]},
+        "commoncrawl": {"configured": bool(commoncrawl), "env": SEARCH_PROVIDER_ENV["commoncrawl"]},
+        "gdelt": {
+            "configured": bool(gdelt), "env": SEARCH_PROVIDER_ENV["gdelt"],
+            "note": "keyless but opt-in; not auto-enabled without SOURCE_ANYTHING_GDELT=1 or explicit provider selection",
+        },
+        "aggressive": {
+            "configured": choice == "aggressive", "env": SEARCH_PROVIDER_ENV["aggressive"],
+            "note": "never auto-enabled; use --aggressive or explicit SOURCE_ANYTHING_SEARCH_PROVIDER=aggressive",
+        },
+    }
+    return {
+        "selection": choice,
+        "active": active,
+        "configured": [name for name, item in providers.items() if item.get("configured")],
+        "unconfigured": [name for name, item in providers.items() if not item.get("configured")],
+        "providers": providers,
+        "error": error,
+        "note": (
+            "No optional search provider configured; discover still works with --url/--url-file seed URLs, "
+            "or explicit --aggressive."
+            if not providers["searxng"]["configured"] and not active and not error
+            else "Provider values are read from the environment and project .env; secrets are never printed."
+        ),
+    }
 
 
 def _walk_json_urls(node: Any, out: List[str]) -> None:
@@ -2126,6 +2229,209 @@ def _probe_media_candidate(
     }
 
 
+def _player_validation_result(
+    status_label: str,
+    *,
+    ok: bool,
+    method: str,
+    http_status: Optional[int],
+    content_type: Optional[str],
+    final_url: Optional[str],
+    reason: str,
+    challenge: bool = False,
+) -> dict:
+    return {
+        "ok": bool(ok),
+        "status": status_label,
+        "method": method,
+        "http_status": http_status,
+        "content_type": content_type,
+        "final_url": final_url,
+        "reason": reason,
+        "challenge": bool(challenge),
+    }
+
+
+def _probe_player_candidate(fetcher: "WebFetcher", url: str) -> tuple[dict, Optional[str], Optional[str]]:
+    """Bounded GET probe for iframe/player candidates.
+
+    Returns ``(validation, availability, html_text)`` where availability is
+    ``available``/``blocked``/``login_gated``/``not_found``/``error``.
+    Challenge/login/403 pages are recorded and kept as leads, never bypassed.
+    """
+    probe_timeout = min(fetcher.timeout, VALIDATION_MAX_TIMEOUT)
+    try:
+        response = fetcher._call(
+            url,
+            accept=HTML_ACCEPT,
+            timeout=probe_timeout,
+            max_bytes=PLAYER_VALIDATION_MAX_BYTES,
+            method="GET",
+            range_bytes=False,
+        )
+    except research.FetchError as exc:
+        status = getattr(exc, "status", None)
+        if not isinstance(status, int):
+            match = re.search(r"\b(202|401|403|404|407|410|429|451)\b", str(exc))
+            status = int(match.group(1)) if match else None
+        detail = research._one_line(str(exc), 240)
+        if status == 401 or "login" in detail.lower():
+            return _player_validation_result(
+                "login_gated", ok=False, method="GET", http_status=status, content_type=None,
+                final_url=None, reason=f"login-gated ({detail}); kept as lead, not bypassed",
+            ), "login_gated", None
+        if status in (403, 407, 429, 451) or status == 202:
+            return _player_validation_result(
+                "blocked", ok=False, method="GET", http_status=status, content_type=None,
+                final_url=None, reason=f"blocked/challenged ({detail}); kept as lead, not bypassed",
+                challenge=True,
+            ), "blocked", None
+        if status in (404, 410):
+            return _player_validation_result(
+                "not_found", ok=False, method="GET", http_status=status, content_type=None,
+                final_url=None, reason=f"endpoint returned HTTP {status} ({detail}); kept as lead",
+            ), "not_found", None
+        return _player_validation_result(
+            "error", ok=False, method="GET", http_status=status, content_type=None,
+            final_url=None, reason=f"probe failed ({detail}); kept as lead",
+        ), "error", None
+    status = int(response.get("status") or 200) if isinstance(response.get("status"), (int, float)) else 200
+    final_url = str(response.get("final_url") or url)
+    ctype = str(response.get("content_type") or "").strip()
+    text = str(response.get("text") or "")
+    challenge = status == 202 or bool(research._looks_like_challenge(final_url, text))
+    login_redirect = bool(research._looks_like_login_url(final_url))
+    if status == 401:
+        return _player_validation_result(
+            "login_gated", ok=False, method="GET", http_status=status, content_type=ctype or None,
+            final_url=final_url, reason="HTTP 401 login-gated; kept as lead, not bypassed",
+        ), "login_gated", None
+    if challenge:
+        return _player_validation_result(
+            "blocked", ok=False, method="GET", http_status=status, content_type=ctype or None,
+            final_url=final_url,
+            reason=f"HTTP {status} challenge/anti-bot page; kept as lead, not bypassed",
+            challenge=True,
+        ), "blocked", None
+    if status in (403, 407, 429, 451):
+        return _player_validation_result(
+            "blocked", ok=False, method="GET", http_status=status, content_type=ctype or None,
+            final_url=final_url, reason=f"HTTP {status} access blocked/rate-limited; kept as lead, not bypassed",
+            challenge=True,
+        ), "blocked", None
+    if login_redirect:
+        return _player_validation_result(
+            "login_gated", ok=False, method="GET", http_status=status, content_type=ctype or None,
+            final_url=final_url, reason=f"redirected to login page ({final_url}); kept as lead, not bypassed",
+        ), "login_gated", None
+    if status in (404, 410):
+        return _player_validation_result(
+            "not_found", ok=False, method="GET", http_status=status, content_type=ctype or None,
+            final_url=final_url, reason=f"HTTP {status} endpoint not found; kept as lead",
+        ), "not_found", None
+    if not (200 <= status < 300):
+        return _player_validation_result(
+            "error", ok=False, method="GET", http_status=status, content_type=ctype or None,
+            final_url=final_url, reason=f"invalid HTTP status {status}; kept as lead",
+        ), "error", None
+    is_html = bool(research._is_html_type(ctype) or (not ctype and text.lstrip().startswith("<")))
+    return _player_validation_result(
+        "available", ok=True, method="GET", http_status=status, content_type=ctype or None,
+        final_url=final_url,
+        reason="player/iframe endpoint reachable" + (" (HTML)" if is_html else ""),
+    ), "available", text if is_html else None
+
+
+def _validate_player_candidates(
+    fetcher: "WebFetcher",
+    items: Sequence[dict],
+    *,
+    query: str,
+    stats: dict,
+) -> List[dict]:
+    """Validate iframe/player candidates, keep blocked ones as leads, extract nested media.
+
+    Returns nested candidates extracted from reachable self-hosted /embed/ HTML
+    pages (bounded, one level; added to the crawl by the caller).
+    """
+    nested_candidates: List[dict] = []
+    validation_limit = MAX_PLAYER_VALIDATIONS
+    for item in items:
+        kind = str(item.get("kind") or "").lower()
+        if kind not in PLAYER_KINDS:
+            continue
+        url = str(item.get("url") or "")
+        if not _is_http_url(url):
+            continue
+        if int(stats.get("validated_player_candidates") or 0) >= validation_limit:
+            item["availability"] = "unvalidated"
+            item["validation"] = _player_validation_result(
+                "not_checked", ok=False, method="probe", http_status=None, content_type=None,
+                final_url=None, reason=f"player validation limit {validation_limit} reached",
+            )
+            stats["player_validation_not_checked"] = int(stats.get("player_validation_not_checked") or 0) + 1
+            continue
+        original_downloadable = bool(item.get("downloadable", True))
+        stats["validated_player_candidates"] = int(stats.get("validated_player_candidates") or 0) + 1
+        validation, availability, html_text = _probe_player_candidate(fetcher, url)
+        item["validation"] = validation
+        item["availability"] = availability
+        if validation.get("ok"):
+            if not original_downloadable:
+                item["downloadable"] = False
+            if availability == "available":
+                stats["validated_player_candidates"] = int(stats.get("validated_player_candidates") or 0)
+            path = urllib.parse.urlsplit(url).path.lower()
+            parent_host = _host(str(item.get("page_url") or item.get("found_on") or ""))
+            self_hosted_embed = (
+                "/embed" in path and (not parent_host or parent_host == _host(url))
+            )
+            if self_hosted_embed and html_text:
+                stats["embed_pages_inspected"] = int(stats.get("embed_pages_inspected") or 0) + 1
+                try:
+                    extracted = embed.extract_embedded(html_text, validation.get("final_url") or url)
+                except Exception:  # noqa: BLE001
+                    extracted = {}
+                parent_provider = {
+                    "query": item.get("provider_query"),
+                    "rank": item.get("provider_rank"),
+                    "engine": item.get("provider_engine"),
+                } if item.get("provider_query") else None
+                nested = _sorted_media_from_embedded(
+                    {"candidates": extracted.get("candidates") or []},
+                    page_url=validation.get("final_url") or url,
+                    page_title=str(extracted.get("title") or item.get("title") or ""),
+                    page_texts=[item.get("title"), item.get("page_title")],
+                    query=query,
+                    provider_info=parent_provider,
+                    rendered=False,
+                )
+                added_nested = 0
+                for candidate in nested:
+                    if not isinstance(candidate, dict) or not candidate.get("downloadable"):
+                        continue
+                    if _canonical(candidate.get("url")) == _canonical(url):
+                        continue
+                    candidate["discovered_via"] = "embed_page"
+                    candidate["resolved_from_embed_page"] = url
+                    candidate["evidence"] = _one_line(
+                        "nested media on self-hosted embed page " + url + ": " + str(candidate.get("evidence") or ""),
+                        240,
+                    )
+                    nested_candidates.append(candidate)
+                    added_nested += 1
+                stats["embed_page_candidates"] = int(stats.get("embed_page_candidates") or 0) + added_nested
+        else:
+            stats["player_validation_blocked"] = int(stats.get("player_validation_blocked") or 0) + 1
+            item["downloadable"] = False
+            extra_note = f"availability {availability}: {validation.get('reason')}"
+            existing_note = str(item.get("note") or "").strip()
+            item["note"] = _one_line(
+                (existing_note + "; " if existing_note else "") + extra_note, 320
+            )
+    return nested_candidates
+
+
 def _validate_direct_candidates(
     fetcher: "WebFetcher",
     ordered: Sequence[dict],
@@ -2347,6 +2653,11 @@ def discover_web(
         "validated_direct_candidates": 0,
         "validation_invalid": 0,
         "validation_not_checked": 0,
+        "validated_player_candidates": 0,
+        "player_validation_blocked": 0,
+        "player_validation_not_checked": 0,
+        "embed_pages_inspected": 0,
+        "embed_page_candidates": 0,
         "pages_irrelevant": 0,
         "filtered_by_kind": 0,
         "oembed_endpoints_fetched": 0,
@@ -2848,33 +3159,33 @@ def discover_web(
                 links_queued_here += 1
                 stats["links_queued"] += 1
 
-        # Feed and sitemap links from the page.
-        if item_depth < depth:
-            for feed_url in (parsed_html.get("feeds") or [])[:MAX_FEEDS_PER_PAGE]:
-                canon_feed = _canonical(feed_url, final_url)
-                if not canon_feed or _is_login_like_url(canon_feed):
-                    continue
-                if "comments/feed" in canon_feed.lower() or "comment-feed" in canon_feed.lower():
-                    continue
-                same_site = research.site_key(_host(canon_feed)) == research.site_key(_host(final_url))
-                if not follow_cross_site and not same_site:
-                    continue
-                if push(canon_feed, item_depth, final_url, "feed_link", 1.2, {"kind": "feed", "title": _fallback_title(canon_feed)}):
-                    links_queued_here += 1
-                    stats["links_queued"] += 1
-            for sitemap_url in (parsed_html.get("sitemaps") or [])[:MAX_SITEMAPS_PER_PAGE]:
-                canon_sitemap = _canonical(sitemap_url, final_url)
-                if not canon_sitemap or _is_login_like_url(canon_sitemap):
-                    continue
-                same_site = research.site_key(_host(canon_sitemap)) == research.site_key(_host(final_url))
-                if not follow_cross_site and not same_site:
-                    continue
-                if embedded_media_count == 0 and push(
-                    canon_sitemap, item_depth, final_url, "sitemap_link", 0.7,
-                    {"kind": "sitemap", "title": _fallback_title(canon_sitemap)},
-                ):
-                    links_queued_here += 1
-                    stats["links_queued"] += 1
+        # Feed and sitemap links declared by the page are fetched independent of
+        # link-follow depth (they use their own endpoint budgets, not --max-pages).
+        for feed_url in (parsed_html.get("feeds") or [])[:MAX_FEEDS_PER_PAGE]:
+            canon_feed = _canonical(feed_url, final_url)
+            if not canon_feed or _is_login_like_url(canon_feed):
+                continue
+            if "comments/feed" in canon_feed.lower() or "comment-feed" in canon_feed.lower():
+                continue
+            same_site = research.site_key(_host(canon_feed)) == research.site_key(_host(final_url))
+            if not follow_cross_site and not same_site:
+                continue
+            if push(canon_feed, item_depth, final_url, "feed_link", 1.2, {"kind": "feed", "title": _fallback_title(canon_feed)}):
+                links_queued_here += 1
+                stats["links_queued"] += 1
+        for sitemap_url in (parsed_html.get("sitemaps") or [])[:MAX_SITEMAPS_PER_PAGE]:
+            canon_sitemap = _canonical(sitemap_url, final_url)
+            if not canon_sitemap or _is_login_like_url(canon_sitemap):
+                continue
+            same_site = research.site_key(_host(canon_sitemap)) == research.site_key(_host(final_url))
+            if not follow_cross_site and not same_site:
+                continue
+            if embedded_media_count == 0 and push(
+                canon_sitemap, item_depth, final_url, "sitemap_link", 0.7,
+                {"kind": "sitemap", "title": _fallback_title(canon_sitemap)},
+            ):
+                links_queued_here += 1
+                stats["links_queued"] += 1
 
         page_record = dict(base_page)
         page_record.update(
@@ -2921,6 +3232,9 @@ def discover_web(
                 }
             )
 
+    nested_embed_candidates = _validate_player_candidates(client, candidates, query=query, stats=stats)
+    for nested in nested_embed_candidates:
+        add_candidate(nested)
     pre_ranked = sorted(candidates, key=_discover_rank_key)
     validated_items, validation_stats = _validate_direct_candidates(client, pre_ranked, skipped)
     stats["validated_direct_candidates"] = validation_stats.get("validated", 0)

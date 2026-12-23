@@ -51,6 +51,7 @@ ANALYSIS_BAR_THRESHOLD_PCT = 8.0
 FRAME_SIGNATURE_GRID = 8
 FRAME_NEAR_DUPLICATE_DIFF = 10.0
 FRAME_SAME_SHOT_WARN_DIFF = 18.0
+FRAME_SAME_SHOT_LOW_INFO_MAX_GAP = 10.0
 FRAME_LOW_DETAIL_THRESHOLD = 3.0
 FRAME_LOW_ENTROPY_THRESHOLD = 2.6
 FRAME_BLANK_BRIGHTNESS = 12.0
@@ -955,6 +956,64 @@ def build_visual_evidence(
         except Exception as exc:  # noqa: BLE001 - metrics are supplemental
             metrics = {"available": False, "reason": _one_line(exc, 180)}
         frame["metrics"] = _frame_metrics_summary(metrics)
+
+    # Multi-candidate preview segments: keep the best detail/entropy candidate
+    # from each segment (one frame per segment on the final sheet).
+    segment_frame_selection: List[Dict[str, Any]] = []
+    if any(bool(spec.get("best_per_source")) for spec in specs) and extracted:
+        by_source: Dict[int, List[Dict[str, Any]]] = {}
+        for frame in extracted:
+            by_source.setdefault(int(frame.get("source_index") or 0), []).append(frame)
+        chosen_by_source: Dict[int, Dict[str, Any]] = {}
+        for source_index, frames in by_source.items():
+            spec = specs[source_index] if 0 <= source_index < len(specs) else {}
+            if not spec.get("best_per_source") or len(frames) <= 1:
+                continue
+
+            def _quality(frame: Dict[str, Any]) -> tuple:
+                metrics = frame.get("metrics") or {}
+                detail = float(metrics.get("detail") or 0.0)
+                entropy = float(metrics.get("entropy") or 0.0)
+                informative = 0 if (metrics.get("severe_blank") or metrics.get("low_detail")) else 1
+                return (informative, detail + entropy, detail, entropy)
+
+            best = max(frames, key=_quality)
+            chosen_by_source[source_index] = best
+            best_metrics = best.get("metrics") or {}
+            segment_frame_selection.append(
+                {
+                    "source_index": source_index,
+                    "source_label": best.get("source_label"),
+                    "candidate_frames": len(frames),
+                    "selected_timecode": best.get("timecode"),
+                    "selected_detail": best_metrics.get("detail"),
+                    "selected_entropy": best_metrics.get("entropy"),
+                }
+            )
+            for frame in frames:
+                if frame is best:
+                    continue
+                try:
+                    Path(frame["path"]).unlink()
+                except OSError:
+                    pass
+        if chosen_by_source:
+            extracted = [
+                frame for frame in extracted
+                if frame.get("source_index") not in chosen_by_source
+                or chosen_by_source[int(frame.get("source_index") or 0)] is frame
+            ]
+            for new_index, frame in enumerate(extracted, 1):
+                old_path = Path(frame["path"])
+                new_path = output_path / f"frame-{new_index:02d}.jpg"
+                if old_path != new_path:
+                    try:
+                        old_path.replace(new_path)
+                    except OSError:
+                        pass
+                    frame["path"] = new_path
+                frame["index"] = new_index
+
     dropped_frames: List[Dict[str, Any]] = []
     if len(extracted) > 1:
         kept: List[Dict[str, Any]] = []
@@ -1061,6 +1120,19 @@ def build_visual_evidence(
             if not isinstance(right_signature, list) or len(right_signature) != len(left_signature):
                 continue
             distance = _signature_distance(left_signature, right_signature)
+            left_m = left.get("metrics") or {}
+            right_m = right.get("metrics") or {}
+            low_info = bool(
+                (left_m.get("low_detail") or left_m.get("severe_blank"))
+                and (right_m.get("low_detail") or right_m.get("severe_blank"))
+            )
+            if low_info:
+                try:
+                    gap = abs(float(left.get("timestamp")) - float(right.get("timestamp")))
+                except (TypeError, ValueError):
+                    gap = 0.0
+                if gap > FRAME_SAME_SHOT_LOW_INFO_MAX_GAP:
+                    continue
             if distance <= FRAME_SAME_SHOT_WARN_DIFF:
                 same_shot_pairs.append(
                     {
@@ -1174,6 +1246,7 @@ def build_visual_evidence(
         ],
         "dropped_frames": dropped_frames,
         "same_shot_pairs": same_shot_pairs,
+        "segment_frame_selection": segment_frame_selection,
         "media": media,
         "mechanical": mechanical,
         "warnings": unique_warnings,

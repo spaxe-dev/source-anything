@@ -1668,6 +1668,72 @@ class StockFindTests(unittest.TestCase):
                 os.chdir(cwd)
 
 
+    def test_doctor_check_search_reports_providers_env_names_and_no_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, ".env").write_text(
+                "SOURCE_ANYTHING_GOOGLE_CSE_KEY=super-secret-google\n"
+                "SOURCE_ANYTHING_GOOGLE_CSE_CX=cx-test\n",
+                encoding="utf-8",
+            )
+            cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                stdout = io.StringIO()
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "SOURCE_ANYTHING_CACHE": str(Path(tmp) / "cache"),
+                        "SOURCE_ANYTHING_GDELT": "1",
+                    },
+                    clear=True,
+                ), mock.patch.object(sa, "find_ytdlp", return_value=None), mock.patch.object(
+                    sa, "find_ffmpeg", return_value=None
+                ), contextlib.redirect_stdout(stdout):
+                    code = sa.main(["doctor", "--check-search", "--json"])
+                self.assertEqual(code, 0)
+                raw = stdout.getvalue()
+                self.assertNotIn("super-secret", raw)
+                payload = json.loads(raw)
+                search = payload["search"]
+                self.assertEqual(search["active"], "google_cse")
+                self.assertIn("google_cse", search["configured"])
+                self.assertIn("gdelt", search["configured"])
+                self.assertIn("brave", search["unconfigured"])
+                self.assertIn("SOURCE_ANYTHING_GOOGLE_CSE_CX", search["providers"]["google_cse"]["env"][1])
+                self.assertIn("SOURCE_ANYTHING_GDELT", search["providers"]["gdelt"]["env"][0])
+                self.assertFalse(search["providers"]["aggressive"]["configured"])
+                self.assertEqual(search["env_file"]["path"], str(Path(tmp, ".env")))
+            finally:
+                os.chdir(cwd)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                stdout = io.StringIO()
+                with mock.patch.dict(
+                    os.environ, {"SOURCE_ANYTHING_CACHE": str(Path(tmp) / "cache")}, clear=True
+                ), mock.patch.object(sa, "find_ytdlp", return_value=None), mock.patch.object(
+                    sa, "find_ffmpeg", return_value=None
+                ), contextlib.redirect_stdout(stdout):
+                    code = sa.main(["doctor", "--check-search"])
+                self.assertEqual(code, 0)
+                text = stdout.getvalue()
+                self.assertIn("### Search providers (open web)", text)
+                self.assertIn("active: none", text)
+                self.assertIn("google_cse: unconfigured", text)
+                self.assertIn("SOURCE_ANYTHING_GOOGLE_CSE_KEY", text)
+                self.assertIn("commoncrawl: unconfigured", text)
+                self.assertIn("SOURCE_ANYTHING_COMMONCRAWL_INDEX", text)
+                self.assertIn("gdelt: unconfigured", text)
+                self.assertIn("SOURCE_ANYTHING_GDELT=1", text)
+                self.assertIn("aggressive: unconfigured", text)
+                self.assertIn("--aggressive", text)
+                self.assertIn("doctor --check-search", "sa.py doctor --check-search")
+            finally:
+                os.chdir(cwd)
+
+
 class OpenArchiveGateTests(unittest.TestCase):
     @staticmethod
     def _result(source, title, page_url, media_url, license_text, width=None, height=None, license_url=None, duration=100, **extra):

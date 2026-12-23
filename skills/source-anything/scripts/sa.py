@@ -590,12 +590,174 @@ def _open_result_size_estimate(result: dict) -> dict:
 
 
 def _research_size_estimate(candidate: dict) -> dict:
-    return estimate_size_bytes(
+    size = estimate_size_bytes(
         duration=candidate.get("duration"),
         width=candidate.get("width"),
         height=candidate.get("height"),
         size_bytes=candidate.get("size_bytes") or candidate.get("size") or candidate.get("content_length"),
     )
+    if size.get("bytes") and candidate.get("size_source"):
+        size["source"] = str(candidate.get("size_source"))
+    return size
+
+
+RESEARCH_SIZE_PROBE_TIMEOUT = 8.0
+RESEARCH_PAGE_RESOLVE_TIMEOUT = 12
+_RESEARCH_AUDIO_EXTS = (".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".opus")
+_RESEARCH_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".avif")
+
+
+def _parse_content_range_total(value: Any) -> Optional[int]:
+    match = re.match(r"\s*bytes\s+\d+-\d+/(\d+)\s*$", str(value or ""), re.I)
+    if not match:
+        return None
+    try:
+        total = int(match.group(1))
+    except ValueError:
+        return None
+    return total if total > 0 else None
+
+
+def _probe_remote_size(url: str, timeout: float = RESEARCH_SIZE_PROBE_TIMEOUT) -> dict:
+    """Bounded HEAD (then Range GET) Content-Length probe for planning budgets."""
+    result: dict = {"bytes": None, "source": None, "content_type": None, "final_url": None, "error": None}
+    if not _is_http_url(url):
+        result["error"] = "not an http(s) URL"
+        return result
+    headers_base = {"User-Agent": research._user_agent(), "Accept": "*/*"}
+    last_error: Optional[str] = None
+    for method in ("HEAD", "RANGE"):
+        headers = dict(headers_base)
+        if method == "RANGE":
+            headers["Range"] = "bytes=0-0"
+        request = urllib.request.Request(url, headers=headers, method="HEAD" if method == "HEAD" else "GET")
+        try:
+            with urllib.request.urlopen(request, timeout=float(timeout)) as response:
+                result["final_url"] = response.geturl()
+                ctype = response.headers.get("Content-Type")
+                if ctype:
+                    result["content_type"] = ctype
+                content_range = response.headers.get("Content-Range")
+                content_length = response.headers.get("Content-Length")
+                total = _parse_content_range_total(content_range) if method == "RANGE" else None
+                if total is not None:
+                    result["bytes"] = total
+                    result["source"] = "HTTP Content-Range total"
+                    return result
+                if method == "HEAD" and content_length:
+                    try:
+                        length = int(str(content_length).strip())
+                    except ValueError:
+                        length = 0
+                    if length > 0:
+                        result["bytes"] = length
+                        result["source"] = "HTTP Content-Length header"
+                        return result
+                if method == "HEAD" and not content_length:
+                    last_error = "HEAD response has no Content-Length"
+                    continue
+                if method == "RANGE" and not total:
+                    last_error = "Range response has no Content-Range total"
+                    break
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            try:
+                exc.close()
+            except Exception:  # noqa: BLE001
+                pass
+            last_error = f"HTTP {status}"
+            if method == "HEAD" and status in (400, 403, 405, 406, 501):
+                continue
+            break
+        except Exception as exc:  # noqa: BLE001
+            last_error = _summarize_exception(exc, 180)
+            break
+    result["error"] = last_error
+    return result
+
+
+def _research_candidate_priority(candidate: dict) -> tuple:
+    """Prioritise direct video/audio media over embeds, images, pages and galleries."""
+    kind = str(candidate.get("kind") or "").lower()
+    media_kind = str(candidate.get("media_kind") or "").lower()
+    category = str(candidate.get("category") or "").lower()
+    gallery = category in ("gallery", "galleries", "assets", "image", "images")
+    if kind in ("media", "stream"):
+        if media_kind == "image":
+            return (3 if gallery else 2, 0)
+        return (0, 0)
+    if kind == "embed":
+        return (1, 0)
+    if kind == "page":
+        return (4 if gallery else 3, 0)
+    return (5, 0)
+
+
+def _resolve_research_page_candidate(candidate: dict) -> dict:
+    """Resolve one page candidate to direct/stream media via bounded static HTML extraction."""
+    url = str(candidate.get("url") or "")
+    if not _is_http_url(url):
+        return {"resolved": None, "reason": "page URL is not http(s)"}
+    try:
+        final_url, html_text = embed.fetch_html(
+            url, timeout=RESEARCH_PAGE_RESOLVE_TIMEOUT, max_bytes=2_000_000
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"resolved": None, "reason": f"page fetch failed: {_summarize_exception(exc, 160)}"}
+    try:
+        extracted = embed.extract_embedded(html_text, final_url) or {}
+    except Exception as exc:  # noqa: BLE001
+        return {"resolved": None, "reason": f"embedded extraction failed: {_summarize_exception(exc, 160)}"}
+    chosen: Optional[tuple[str, dict]] = None
+    for embedded in extracted.get("candidates") or []:
+        if not isinstance(embedded, dict):
+            continue
+        ekind = str(embedded.get("kind") or "").lower()
+        if ekind not in ("direct", "stream"):
+            continue
+        eurl = research.canonical_url(str(embedded.get("url") or ""))
+        if not eurl or _is_login_or_challenge_url(eurl):
+            continue
+        chosen = (ekind, embedded)
+        break
+    if not chosen:
+        return {
+            "resolved": None,
+            "reason": "no direct/stream embedded media found in page HTML",
+        }
+    ekind, embedded = chosen
+    eurl = research.canonical_url(str(embedded.get("url") or "")) or str(embedded.get("url") or "")
+    path = urllib.parse.urlsplit(eurl).path.lower()
+    ext = Path(path).suffix.lower()
+    is_stream = ekind == "stream" or ext in embed.STREAM_EXTS
+    media_kind = (
+        "audio" if ext in _RESEARCH_AUDIO_EXTS
+        else "image" if ext in _RESEARCH_IMAGE_EXTS
+        else "video"
+    )
+    derived = dict(candidate)
+    derived.update(
+        {
+            "url": eurl,
+            "kind": "stream" if is_stream else "media",
+            "extension": ext or None,
+            "media_kind": media_kind,
+            "download_mode": "auto",
+            "downloadable": True,
+            "resolved_from_page": url,
+            "embedded_source": str(embedded.get("source") or "embedded"),
+            "auto_download": True,
+            "role": "download_candidate",
+            "auto_download_reason": None,
+        }
+    )
+    if extracted.get("title") and not derived.get("title"):
+        derived["title"] = _one_line(extracted.get("title"), 180)
+    reason = str(derived.get("reason") or "").strip()
+    extra = f"resolved embedded media from page {url} ({embedded.get('source') or 'embedded'})"
+    derived["reason"] = _one_line((reason + "; " if reason else "") + extra, 360)
+    derived["page_title"] = _one_line(extracted.get("title") or candidate.get("page_title") or "", 180) or candidate.get("page_title")
+    return {"resolved": derived, "reason": None}
 
 
 def _resolution_gate_reason(label: str, min_height: int, *, archive_hint: bool = True) -> str:
@@ -6287,11 +6449,14 @@ def run_find(
         )
     if research_enabled and download_research_n > 0:
         research_section = payload.get("research") or {}
-        research_candidates = [
-            cand
-            for cand in (research_section.get("candidates") or [])
-            if _research_auto_download_candidate(cand)
-        ]
+        research_candidates = sorted(
+            [
+                cand
+                for cand in (research_section.get("candidates") or [])
+                if _research_auto_download_candidate(cand)
+            ],
+            key=_research_candidate_priority,
+        )
         if not research_candidates:
             download_errors.append(
                 {
@@ -6313,12 +6478,76 @@ def run_find(
                     for key in (page.get("url"), page.get("final_url")):
                         if key:
                             page_titles[_url_lookup_key(key)] = inspected_title
+        known_media_keys = {
+            research._dedupe_key(research.canonical_url(str(c.get("url") or "")) or "")
+            for c in research_candidates
+            if str(c.get("kind") or "").lower() in ("media", "stream")
+        }
+        selected_keys: set[str] = set()
+        size_cache: dict[str, dict] = {}
+        resolution_cache: dict[str, dict] = {}
         obtained = 0
-        for candidate in research_candidates:
+        for original_candidate in research_candidates:
             if obtained >= download_research_n:
                 break
+            candidate = original_candidate
+            candidate_kind = str(candidate.get("kind") or "").lower()
+            if candidate_kind == "page":
+                page_url = str(candidate.get("url") or "")
+                cache_key = research._dedupe_key(research.canonical_url(page_url) or page_url)
+                if cache_key not in resolution_cache:
+                    resolution_cache[cache_key] = _resolve_research_page_candidate(candidate)
+                resolution = resolution_cache[cache_key]
+                resolved = resolution.get("resolved") if isinstance(resolution, dict) else None
+                if resolved:
+                    resolved_url = str(resolved.get("url") or "")
+                    resolved_key = research._dedupe_key(research.canonical_url(resolved_url) or resolved_url)
+                    if resolved_key in known_media_keys or resolved_key in selected_keys:
+                        page_title = _one_line(candidate.get("title") or page_url, 120)
+                        _record_note(
+                            "research", "research", page_url, page_title,
+                            f"page candidate resolved to already-listed media ({resolved_url}); skipped duplicate",
+                        )
+                        continue
+                    candidate = resolved
+                else:
+                    reason = str((resolution or {}).get("reason") or "no embedded media")
+                    page_title = _one_line(candidate.get("title") or page_url, 120)
+                    _record_note(
+                        "research", "research", page_url, page_title,
+                        f"page/gallery candidate skipped for auto-download: {reason}",
+                    )
+                    download_skips.append(
+                        {
+                            "source": "research",
+                            "angle": "research",
+                            "url": page_url,
+                            "title": page_title,
+                            "kind": "page",
+                            "category": candidate.get("category"),
+                            "confidence": candidate.get("confidence"),
+                            "reason": "unresolved_page",
+                            "reasons": [f"page candidate resolved no embedded media: {reason}"],
+                        }
+                    )
+                    continue
+            candidate_url = str(candidate.get("url") or "")
+            candidate_key = research._dedupe_key(research.canonical_url(candidate_url) or candidate_url)
+            if candidate_key in selected_keys:
+                continue
+            if str(candidate.get("kind") or "").lower() == "media":
+                if not any(candidate.get(k) for k in ("size_bytes", "size", "content_length", "filesize_bytes")):
+                    if candidate_key not in size_cache:
+                        size_cache[candidate_key] = _probe_remote_size(candidate_url)
+                    probe = size_cache[candidate_key]
+                    size_bytes = probe.get("bytes") if isinstance(probe, dict) else None
+                    if isinstance(size_bytes, int) and size_bytes > 0:
+                        candidate["size_bytes"] = size_bytes
+                        candidate["size_source"] = str(probe.get("source") or "HTTP header")
+                    elif isinstance(probe, dict) and probe.get("error"):
+                        candidate.setdefault("size_probe_error", probe.get("error"))
             mode = candidate.get("download_mode") or "auto"
-            found_on_value = candidate.get("found_on")
+            found_on_value = candidate.get("resolved_from_page") or candidate.get("found_on")
             origin_page = found_on_value if _is_http_url(str(found_on_value or "")) else None
             origin_title = (
                 page_titles.get(_url_lookup_key(origin_page))
@@ -6352,12 +6581,14 @@ def run_find(
             )
             if budget_skip:
                 skip_message = budget_skip["message"]
-                candidate["download_skipped"] = {
+                original_candidate["download_skipped"] = {
                     "reason": "total_budget",
                     "limit": total_mb,
                     "projected_bytes": projected,
                     "message": skip_message,
                 }
+                if candidate is not original_candidate:
+                    candidate["download_skipped"] = original_candidate["download_skipped"]
                 download_skips.append(
                     {
                         "source": "research",
@@ -6374,6 +6605,14 @@ def run_find(
                 )
                 continue
             if dry_run:
+                plan_extra = {
+                    "kind": candidate.get("kind"),
+                    "confidence": candidate.get("confidence"),
+                    "duration": candidate.get("duration"),
+                }
+                if candidate.get("resolved_from_page"):
+                    plan_extra["resolved_from_page"] = candidate.get("resolved_from_page")
+                    plan_extra["original_kind"] = "page"
                 _plan_entry(
                     source="research",
                     angle="research",
@@ -6381,12 +6620,9 @@ def run_find(
                     title=readable_title,
                     projected_bytes=projected,
                     estimated_source=estimated_source,
-                    extra={
-                        "kind": candidate.get("kind"),
-                        "confidence": candidate.get("confidence"),
-                        "duration": candidate.get("duration"),
-                    },
+                    extra=plan_extra,
                 )
+                selected_keys.add(candidate_key)
                 obtained += 1
                 continue
             _set_active("research", "research", candidate.get("url"), readable_title)
@@ -6426,6 +6662,7 @@ def run_find(
                 _set_active()
                 write_find_state("running")
                 continue
+            selected_keys.add(candidate_key)
             for record in records:
                 entry = record["entry"]
                 entry["angle"] = "research"
@@ -6447,6 +6684,8 @@ def run_find(
                     "discovered_title": candidate.get("title"),
                     "official": candidate.get("official"),
                 }
+                if candidate.get("resolved_from_page"):
+                    entry["research"]["resolved_from_page"] = candidate.get("resolved_from_page")
                 _attach_visual_evidence(record, target_dir, enabled=contact_sheet)
                 persist_entry(entry)
                 actual_bytes = entry.get("bytes")
@@ -7597,6 +7836,155 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _discover_handoff_candidates(payload: dict, max_n: int) -> list[dict]:
+    """Pick top-ranked, availability-checked video candidates for one-command handoff."""
+    if max_n <= 0:
+        return []
+    eligible: list[tuple[int, int, dict]] = []
+    for index, candidate in enumerate(payload.get("candidates") or []):
+        if not isinstance(candidate, dict) or not candidate.get("downloadable", True):
+            continue
+        if str(candidate.get("media_kind") or "").lower() != "video":
+            continue
+        kind = str(candidate.get("kind") or "").lower()
+        validation = candidate.get("validation") if isinstance(candidate.get("validation"), dict) else {}
+        availability = str(candidate.get("availability") or validation.get("status") or "").lower()
+        if availability in ("blocked", "login_gated", "invalid", "not_found", "error"):
+            continue
+        if validation and validation.get("ok") is False:
+            continue
+        if kind in ("direct", "stream"):
+            tier = 0 if validation.get("ok") else 1
+        elif kind in ("iframe", "embed"):
+            tier = 2
+        else:
+            continue
+        eligible.append((tier, index, candidate))
+    eligible.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in eligible[:max_n]]
+
+
+def _run_discover_handoff(
+    payload: dict,
+    *,
+    preview_n: int,
+    download_n: int,
+    out_dir: Optional[str],
+    query: str,
+) -> dict:
+    """Preview/download top discovered video candidates in one command."""
+    max_n = max(preview_n, download_n)
+    selected = _discover_handoff_candidates(payload, max_n)
+    base_dir = Path(out_dir).expanduser().resolve() if out_dir else (Path.cwd() / "discover-out").resolve()
+    handoff: dict = {
+        "out_dir": str(base_dir),
+        "selected": [
+            {
+                "url": c.get("url"),
+                "title": c.get("title"),
+                "kind": c.get("kind"),
+                "media_kind": c.get("media_kind"),
+                "availability": c.get("availability"),
+                "validation": c.get("validation"),
+            }
+            for c in selected
+        ],
+        "preview_dir": None,
+        "previews": [],
+        "download_dir": None,
+        "downloads": [],
+        "errors": [],
+    }
+    if preview_n > 0:
+        preview_dir = base_dir / "previews"
+        preview_dir.mkdir(parents=True, exist_ok=True)
+        handoff["preview_dir"] = str(preview_dir)
+        ffmpeg = find_ffmpeg()
+        ffprobe = find_ffprobe()
+        for candidate in selected[:preview_n]:
+            url = str(candidate.get("url") or "")
+            eprint(f"[sa] discover handoff: previewing {url} ...")
+            result = _preview_target(
+                url,
+                preview_dir,
+                samples=visual.DEFAULT_SAMPLES,
+                columns=visual.DEFAULT_COLUMNS,
+                frame_width=visual.DEFAULT_FRAME_WIDTH,
+                start=None,
+                end=None,
+                thumbnail_only=False,
+                allow_install=True,
+                ytdlp=None,
+                ffmpeg=ffmpeg,
+                ffprobe=ffprobe,
+                timeout=90,
+            )
+            result["candidate"] = {
+                "url": url,
+                "title": candidate.get("title"),
+                "kind": candidate.get("kind"),
+            }
+            handoff["previews"].append(result)
+            if result.get("error"):
+                handoff["errors"].append(
+                    {"stage": "preview", "url": url, "message": str(result.get("error"))}
+                )
+    if download_n > 0:
+        download_dir = base_dir / "downloads"
+        download_dir.mkdir(parents=True, exist_ok=True)
+        handoff["download_dir"] = str(download_dir)
+        project_name = _one_line(query, 120) or "discover"
+        for candidate in selected[:download_n]:
+            url = str(candidate.get("url") or "")
+            eprint(f"[sa] discover handoff: downloading {url} ...")
+            origin_page = candidate.get("page_url") if _is_http_url(str(candidate.get("page_url") or "")) else None
+            try:
+                records = download_any(
+                    url,
+                    download_dir,
+                    embedded=False,
+                    max_height=DEFAULT_MAX_HEIGHT,
+                    max_mb=DEFAULT_MAX_MB,
+                    max_duration=0,
+                    limit=1,
+                    allow_install=True,
+                    timeout=900,
+                    title=candidate.get("title"),
+                    origin_page=origin_page,
+                    page_title=candidate.get("page_title"),
+                    angle="discover",
+                )
+            except Exception as exc:  # noqa: BLE001
+                handoff["errors"].append(
+                    {"stage": "download", "url": url, "message": _summarize_exception(exc, 380)}
+                )
+                continue
+            for record in records:
+                entry = record.get("entry") if isinstance(record.get("entry"), dict) else {}
+                entry.setdefault("angle", "discover")
+                entry.setdefault("shot", None)
+                _attach_visual_evidence(record, download_dir, enabled=True)
+                try:
+                    manifest_path, credits_path = write_manifest(
+                        download_dir, [entry], project=project_name
+                    )
+                    handoff["manifest"] = str(manifest_path)
+                    handoff["credits"] = str(credits_path)
+                except Exception as exc:  # noqa: BLE001
+                    handoff["errors"].append(
+                        {"stage": "manifest", "url": url, "message": _summarize_exception(exc, 300)}
+                    )
+                handoff["downloads"].append(
+                    {
+                        "url": url,
+                        "candidate_title": candidate.get("title"),
+                        "path": record.get("path"),
+                        "entry": entry,
+                    }
+                )
+    return handoff
+
+
 def cmd_discover(args: argparse.Namespace) -> int:
     query = " ".join(getattr(args, "query", []) or []).strip()
     seed_entries: list[dict] = []
@@ -7646,16 +8034,27 @@ def cmd_discover(args: argparse.Namespace) -> int:
     if delay < 0:
         eprint("[sa] --delay must be zero or positive")
         return 2
+    preview_n = int(getattr(args, "preview", 0) or 0)
+    handoff_download_n = int(getattr(args, "download", 0) or 0)
+    if not 0 <= preview_n <= 10 or not 0 <= handoff_download_n <= 10:
+        eprint("[sa] --preview and --download must be between 0 and 10")
+        return 2
     use_provider = not bool(getattr(args, "no_provider", False))
     aggressive = bool(getattr(args, "aggressive", False))
     config = discover.provider_config() if use_provider else None
     if use_provider and query and not seed_entries and not config and not aggressive:
+        provider_lines = "\n".join(
+            f"  - {name}: {', '.join(env_names)}"
+            for name, env_names in discover.SEARCH_PROVIDER_ENV.items()
+            if name != "aggressive"
+        )
+        aggressive_hint = ", ".join(discover.SEARCH_PROVIDER_ENV["aggressive"])
         eprint(
             "[sa] No search provider configured and no seed URLs supplied. Use your agent's own web search "
-            "and pass result URLs with --url or --url-file, or configure SearXNG (SOURCE_ANYTHING_SEARXNG_URL), "
-            "Brave (SOURCE_ANYTHING_BRAVE_API_KEY), Tavily (SOURCE_ANYTHING_TAVILY_API_KEY), Google CSE, Bing, "
-            "Mojeek, Marginalia, Common Crawl or GDELT in the environment or project .env; or pass --aggressive "
-            "for the opt-in HTML search fallback."
+            "and pass result URLs with --url or --url-file, or set one of these in the environment or project .env:\n"
+            + provider_lines
+            + f"\n  - aggressive HTML fallback: {aggressive_hint} (never auto-enabled; terms risk is the user's)"
+            + "\nOr run `sa.py doctor --check-search` to see configured/unconfigured providers."
         )
         return 2
     if not use_provider and not seed_entries:
@@ -7686,6 +8085,14 @@ def cmd_discover(args: argparse.Namespace) -> int:
     )
     if input_errors:
         payload.setdefault("errors", []).extend(input_errors)
+    if preview_n > 0 or handoff_download_n > 0:
+        payload["handoff"] = _run_discover_handoff(
+            payload,
+            preview_n=preview_n,
+            download_n=handoff_download_n,
+            out_dir=getattr(args, "out", None),
+            query=query,
+        )
     if args.json:
         print_json(payload)
     else:
@@ -7693,6 +8100,23 @@ def cmd_discover(args: argparse.Namespace) -> int:
     if not payload.get("pages") and not payload.get("candidates") and (payload.get("errors") or not payload.get("seeds")):
         return 1
     return 0
+
+
+PREVIEW_SEGMENT_CANDIDATE_FRAMES = 3
+
+
+def _shifted_preview_window(start: float, clip_len: float, span_start: float, span_end: float) -> float:
+    """Shift a failed segment's window within the requested range for one retry."""
+    latest = max(span_start, span_end - clip_len)
+    shift = max(0.2, min(0.75, clip_len * 0.5))
+    candidate = start + shift
+    if candidate > latest:
+        candidate = start - shift
+    candidate = max(span_start, min(latest, candidate))
+    if abs(candidate - start) < 0.01:
+        candidate = start - shift if start + shift > latest else start + shift
+        candidate = max(span_start, min(latest, candidate))
+    return candidate
 
 
 def _download_preview_clip_segments(
@@ -7707,7 +8131,12 @@ def _download_preview_clip_segments(
     ffmpeg: Optional[str],
     timeout: int = 75,
 ) -> tuple[list[dict], list[str]]:
-    """Download a few bounded low-resolution preview segments for real frame sampling."""
+    """Download bounded low-resolution preview segments for real frame sampling.
+
+    Each segment requests several candidate frames (``PREVIEW_SEGMENT_CANDIDATE_FRAMES``)
+    so the visual evidence layer can keep the best detail/entropy frame per
+    segment. A failed segment is retried once at a shifted offset.
+    """
     errors: list[str] = []
     if not duration or float(duration) <= 0:
         return [], ["video duration is unknown; cannot sample preview segments"]
@@ -7719,8 +8148,8 @@ def _download_preview_clip_segments(
             f"(video duration {float(duration):g}s)"
         ]
     span = span_end - span_start
-    # One frame per spread-out segment: up to 6 short windows from 10% to 90%
-    # instead of two frames from the same 2.5 s shot (which look near-identical).
+    # Up to 6 short windows spread 10%-90%; each window contributes one baked
+    # frame after candidate selection, so failures do not duplicate a shot.
     windows = min(max(1, min(samples, 6)), max(1, int(span // 0.35) or 1))
     clip_len = min(1.6, max(0.45, span / max(windows * 1.6, 1.0)))
     if clip_len <= 0:
@@ -7730,6 +8159,25 @@ def _download_preview_clip_segments(
     else:
         fractions = [0.10 + (0.80 * index / float(windows - 1)) for index in range(windows)]
     work_dir.mkdir(parents=True, exist_ok=True)
+    base_command = [
+        ytdlp,
+        "--no-warnings",
+        "--no-playlist",
+        "--no-progress",
+        "--no-part",
+        "--socket-timeout",
+        "15",
+        "--retries",
+        "1",
+    ]
+    if ffmpeg and (Path(ffmpeg).exists() or os.path.sep in str(ffmpeg)):
+        parent = Path(ffmpeg).parent
+        if str(parent) not in ("", "."):
+            base_command += ["--ffmpeg-location", str(parent)]
+    base_command += [
+        "-f",
+        "bestvideo[height<=480][ext=mp4]/bestvideo[height<=480]/best[height<=480][ext=mp4]/best[height<=480]/worstvideo[height<=480]/worst",
+    ]
     specs: list[dict] = []
     for index, fraction in enumerate(fractions[:windows]):
         center = span_start + fraction * span
@@ -7737,36 +8185,12 @@ def _download_preview_clip_segments(
         clip_end = min(span_end, clip_start + clip_len)
         if clip_end <= clip_start:
             continue
-        command = [
-            ytdlp,
-            "--no-warnings",
-            "--no-playlist",
-            "--no-progress",
-            "--no-part",
-            "--socket-timeout",
-            "15",
-            "--retries",
-            "1",
-        ]
-        if ffmpeg and (Path(ffmpeg).exists() or os.path.sep in str(ffmpeg)):
-            parent = Path(ffmpeg).parent
-            if str(parent) not in ("", "."):
-                command += ["--ffmpeg-location", str(parent)]
-        command += [
-            "-f",
-            "bestvideo[height<=480][ext=mp4]/bestvideo[height<=480]/best[height<=480][ext=mp4]/best[height<=480]/worstvideo[height<=480]/worst",
-            "--download-sections",
-            f"*{clip_start:.2f}-{clip_end:.2f}",
-            "--force-keyframes-at-cuts",
-            "--merge-output-format",
-            "mp4",
-            "-o",
-            str(work_dir / f"window-{index}.%(ext)s"),
-            url,
-        ]
         segment_timeout = max(15, min(45, int(timeout)))
         proc = None
         failure: Optional[str] = None
+        used_start = clip_start
+        used_end = clip_end
+        succeeded_attempt = 0
 
         def _clear_window_files() -> None:
             # A failed ffmpeg cut can leave a partial/empty window file; never use it.
@@ -7779,6 +8203,22 @@ def _download_preview_clip_segments(
 
         for attempt in range(2):
             _clear_window_files()
+            if attempt == 0:
+                window_start = clip_start
+            else:
+                window_start = _shifted_preview_window(clip_start, clip_len, span_start, span_end)
+            used_start = window_start
+            used_end = min(span_end, window_start + clip_len)
+            command = base_command + [
+                "--download-sections",
+                f"*{window_start:.2f}-{used_end:.2f}",
+                "--force-keyframes-at-cuts",
+                "--merge-output-format",
+                "mp4",
+                "-o",
+                str(work_dir / f"window-{index}.%(ext)s"),
+                url,
+            ]
             try:
                 proc = subprocess.run(
                     command,
@@ -7797,13 +8237,17 @@ def _download_preview_clip_segments(
                 proc = None
                 break
             if proc.returncode == 0:
+                succeeded_attempt = attempt
                 break
             failure = (
                 f"segment {index + 1} failed: "
                 + _summarize_ytdlp_error(proc.stderr or "", proc.stdout or "", proc.returncode)
             )
             if attempt == 0:
-                eprint(f"[sa] preview segment {index + 1} failed transiently; retrying once ...")
+                eprint(
+                    f"[sa] preview segment {index + 1} failed transiently; retrying once "
+                    f"at shifted offset {window_start:.2f}s ..."
+                )
         if proc is None or proc.returncode != 0:
             _clear_window_files()
             errors.append(failure or f"segment {index + 1} failed")
@@ -7823,7 +8267,7 @@ def _download_preview_clip_segments(
         except Exception as exc:  # noqa: BLE001
             errors.append(f"segment {index + 1} probe failed: {_summarize_exception(exc, 160)}")
             continue
-        clip_duration = clip_probe.get("duration") or (clip_end - clip_start)
+        clip_duration = clip_probe.get("duration") or (used_end - used_start)
         if not clip_duration or float(clip_duration) <= 0:
             errors.append(f"segment {index + 1} had no readable duration")
             continue
@@ -7832,13 +8276,14 @@ def _download_preview_clip_segments(
                 "path": str(clip_path),
                 "start": 0.0,
                 "end": float(clip_duration),
-                "offset": round(clip_start, 3),
-                "sample_count": 1,  # one frame per segment, even if other segments fail
-                "label": f"preview {clip_start:.1f}-{clip_end:.1f}s",
+                "offset": round(used_start, 3),
+                "sample_count": PREVIEW_SEGMENT_CANDIDATE_FRAMES,
+                "best_per_source": True,
+                "retry_shifted": succeeded_attempt > 0,
+                "label": f"preview {used_start:.1f}-{used_end:.1f}s",
             }
         )
     return specs, errors
-
 
 def _preview_remote_target(
     target: str,
@@ -7863,6 +8308,7 @@ def _preview_remote_target(
         "visual": None,
         "contact_sheet": None,
         "attached_to_manifest": None,
+        "segment_errors": [],
         "error": None,
     }
     parsed = urllib.parse.urlsplit(target)
@@ -7981,9 +8427,11 @@ def _preview_remote_target(
                     )
                     if thumb_info:
                         evidence["thumbnail"] = visual._rel_path(Path(thumb_info["path"]), out_dir)
+                    evidence["segment_errors"] = list(clip_errors[:5])
                     result["visual"] = evidence
                     sheet = _resolve_visual_path(out_dir, evidence.get("contact_sheet"))
                     result["contact_sheet"] = str(sheet) if sheet else None
+                    result["segment_errors"] = list(clip_errors[:5])
                     if clip_errors:
                         result["preview_segment_errors"] = clip_errors[:3]
                     return result
@@ -8019,9 +8467,11 @@ def _preview_remote_target(
                 source_metadata=source_metadata,
             )
             evidence["thumbnail"] = visual._rel_path(Path(thumb_info["path"]), out_dir)
+            evidence["segment_errors"] = list(clip_errors[:5])
             result["visual"] = evidence
             sheet = _resolve_visual_path(out_dir, evidence.get("contact_sheet"))
             result["contact_sheet"] = str(sheet) if sheet else None
+            result["segment_errors"] = list(clip_errors[:5])
             if clip_errors:
                 result["preview_segment_errors"] = clip_errors[:3]
             return result
@@ -8364,6 +8814,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "prompt": guidance.get("prompt"),
         }
         payload["stock"] = stock_payload
+    search_payload: Optional[dict] = None
+    if bool(getattr(args, "check_search", False)):
+        search_payload = discover.search_provider_status()
+        search_payload["env_file"] = env_info
+        payload["search"] = search_payload
     if args.json:
         print_json(payload)
         return 0
@@ -8396,6 +8851,28 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             lines.append(f"- {stock_payload['note']}")
         lines.append("")
         lines.append(f"Prompt: {stock_payload.get('prompt')}")
+    if search_payload is not None:
+        lines.append("")
+        lines.append("### Search providers (open web)")
+        lines.append("")
+        lines.append(
+            f"- Selection: {search_payload.get('selection') or 'auto'} · active: "
+            f"{search_payload.get('active') or 'none'}"
+        )
+        if search_payload.get("error"):
+            lines.append(f"- Provider error: {search_payload['error']}")
+        for name, meta in (search_payload.get("providers") or {}).items():
+            status = "configured" if meta.get("configured") else "unconfigured"
+            env_names = "; ".join(meta.get("env") or [])
+            note = f" ({meta['note']})" if meta.get("note") else ""
+            lines.append(f"- {name}: {status} — {env_names}{note}")
+        lines.append(f"- {search_payload.get('note')}")
+        if env_info.get("exists"):
+            loaded = env_info.get("loaded") or []
+            loaded_text = ", ".join(loaded) if loaded else "no new search-provider keys"
+            lines.append(f"- Project .env: {env_info.get('path')} (loaded: {loaded_text})")
+        else:
+            lines.append("- Project .env: not found in the current directory (optional)")
     print("\n".join(lines))
     return 0
 
@@ -8579,8 +9056,18 @@ def build_parser() -> argparse.ArgumentParser:
             "result URLs from your agent's own web search (--url/--url-file). Fetches a bounded set of HTML pages, "
             "feeds and sitemaps (separate budgets; robots.txt respected), applies page/link/image topic gating, "
             "extracts embedded/direct media (JSON-LD VideoObject, video/source, HLS/DASH, players, oEmbed, feeds, "
-            "video sitemaps, relevant images), validates direct candidates and returns video-first ranked candidates."
+            "video sitemaps, relevant images), validates direct/stream and iframe/player candidates and returns "
+            "video-first ranked candidates. Feed/sitemap links declared by a page are fetched independent of --depth."
         ),
+        epilog=(
+            "Search provider env vars (environment or project .env):\n"
+            + "\n".join(
+                f"  {name:<12} " + "; ".join(env_names)
+                for name, env_names in discover.SEARCH_PROVIDER_ENV.items()
+            )
+            + "\n\nRun `sa.py doctor --check-search` to see configured/unconfigured providers."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p_discover.add_argument("query", nargs="*", metavar="QUERY", help="subject or query to search and rank against")
     p_discover.add_argument("--url", action="append", default=[], metavar="URL", help="seed page or media URL from your agent's own web search (repeatable)")
@@ -8600,6 +9087,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_discover.add_argument("--before", metavar="DATE", default=None, help="provider query recipe: append before:DATE (e.g. 2026-12-31; provider-dependent)")
     p_discover.add_argument("--lang", metavar="CODE", default=None, help="provider query recipe: append lang:CODE (e.g. fr; provider-dependent)")
     p_discover.add_argument("--aggressive", action="store_true", help="opt-in HTML search fallback when no provider is configured (best-effort public search-result HTML; may conflict with a search engine's terms; never bypasses challenges/logins; default off)")
+    p_discover.add_argument("--preview", type=int, default=0, metavar="N", help="one-command handoff: after discovery, extract contact sheets for the top N eligible video/stream candidates (0-10; default: 0)")
+    p_discover.add_argument("--download", type=int, default=0, metavar="N", help="one-command handoff: after discovery, download the top N eligible video/stream candidates (0-10; default: 0)")
+    p_discover.add_argument("--out", metavar="DIR", default=None, help="handoff output directory for --preview/--download (default: ./discover-out; previews under previews/, downloads under downloads/)")
     p_discover.add_argument("--timeout", type=float, default=discover.DEFAULT_TIMEOUT, metavar="SECONDS", help=f"per-request timeout in seconds (default: {discover.DEFAULT_TIMEOUT:g})")
     p_discover.add_argument("--delay", type=float, default=discover.DEFAULT_DELAY, metavar="SECONDS", help=f"minimum delay between requests to the same host; 0 disables (default: {discover.DEFAULT_DELAY:g})")
     p_discover.add_argument("--json", action="store_true", help="emit machine-readable JSON")
@@ -8647,9 +9137,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_review.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     p_review.set_defaults(func=cmd_review)
 
-    p_doctor = sub.add_parser("doctor", help="check Python, yt-dlp, ffmpeg and optional stock keys", description="Check the local toolchain and optional stock-key setup.")
+    p_doctor = sub.add_parser("doctor", help="check Python, yt-dlp, ffmpeg, optional stock keys and search providers", description="Check the local toolchain plus optional stock-key and search-provider configuration.")
     p_doctor.add_argument("--install", action="store_true", help="install yt-dlp into the cache if it is missing")
     p_doctor.add_argument("--check-stock", action="store_true", help="check optional stock provider keys (environment or project .env) and print the keyless stock-search prompt")
+    p_doctor.add_argument("--check-search", action="store_true", help="check optional open-web search provider env vars (environment or project .env) and list configured/unconfigured providers without printing secrets")
     p_doctor.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     p_doctor.set_defaults(func=cmd_doctor)
     return parser

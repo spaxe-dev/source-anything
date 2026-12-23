@@ -429,6 +429,101 @@ class BuildEvidenceTests(unittest.TestCase):
         self.assertEqual(kept["same_shot_pairs"][0]["signature_distance"], 14.0)
         self.assertIn("same-shot/similar frames kept", " ".join(kept["warnings"]))
 
+    def test_build_selects_best_frame_per_segment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            patches, calls = self._patch_build(probe_durations=[3.0])
+            for patcher in patches:
+                patcher.start()
+            metrics_sequence = [
+                {"mean_brightness": 14.0, "entropy": 2.0, "detail": 1.2, "laplacian_variance": 80.0},
+                {"mean_brightness": 110.0, "entropy": 4.2, "detail": 8.8, "laplacian_variance": 1200.0},
+                {"mean_brightness": 80.0, "entropy": 3.1, "detail": 4.4, "laplacian_variance": 600.0},
+            ]
+            idx = {"n": 0}
+
+            def metrics_for(dest, **kwargs):
+                data = metrics_sequence[idx["n"] % len(metrics_sequence)]
+                idx["n"] += 1
+                return {
+                    "available": True,
+                    "signature": [float(idx["n"])] * (visual.FRAME_SIGNATURE_GRID ** 2),
+                    "low_detail": bool(data["detail"] < 3.0),
+                    "severe_blank": False,
+                    **data,
+                }
+
+            try:
+                with mock.patch.object(visual, "analyze_frame_image", side_effect=metrics_for) as analyzer:
+                    result = visual.build_visual_evidence(
+                        [{
+                            "path": "seg-a.mp4", "start": 0.0, "end": 3.0, "offset": 10.0,
+                            "label": "preview 10-13s", "sample_count": 3, "best_per_source": True,
+                        }],
+                        base / "out",
+                        base_dir=base,
+                        samples=3,
+                    )
+            finally:
+                for patcher in reversed(patches):
+                    patcher.stop()
+            self.assertEqual(analyzer.call_count, 3)
+            self.assertEqual(result["frame_count"], 1)
+            frame = result["frames"][0]
+            self.assertEqual(frame["timestamp"], 11.5)
+            self.assertEqual(frame["metrics"]["detail"], 8.8)
+            self.assertEqual(Path(frame["path"]).name, "frame-01.jpg")
+            self.assertEqual(sorted(p.name for p in (base / "out").glob("frame-*.jpg")), ["frame-01.jpg"])
+            self.assertEqual(len(result["segment_frame_selection"]), 1)
+            selection = result["segment_frame_selection"][0]
+            self.assertEqual(selection["candidate_frames"], 3)
+            self.assertEqual(selection["selected_detail"], 8.8)
+            self.assertEqual(len(calls), 3)
+
+    def test_build_suppresses_same_shot_warning_only_for_distant_low_info_frames(self) -> None:
+        def run_offsets(offsets):
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                patches, _calls = self._patch_build(probe_durations=[3.0, 3.0])
+                for patcher in patches:
+                    patcher.start()
+                idx = {"n": 0}
+
+                def metrics_for(dest, **kwargs):
+                    value = 0.0 if idx["n"] == 0 else 14.0
+                    idx["n"] += 1
+                    return {
+                        "available": True, "mean_brightness": 15.0, "brightness_std": 12.0,
+                        "entropy": 2.2, "detail": 2.0, "laplacian_variance": 100.0,
+                        "signature": [value] * (visual.FRAME_SIGNATURE_GRID ** 2),
+                        "low_detail": True, "severe_blank": False,
+                    }
+
+                try:
+                    with mock.patch.object(visual, "analyze_frame_image", side_effect=metrics_for):
+                        result = visual.build_visual_evidence(
+                            [
+                                {"path": "seg-a.mp4", "start": 0.0, "end": 3.0, "offset": offsets[0], "label": "seg-a", "sample_count": 1, "best_per_source": True},
+                                {"path": "seg-b.mp4", "start": 0.0, "end": 3.0, "offset": offsets[1], "label": "seg-b", "sample_count": 1, "best_per_source": True},
+                            ],
+                            base / "out",
+                            base_dir=base,
+                            samples=2,
+                        )
+                finally:
+                    for patcher in reversed(patches):
+                        patcher.stop()
+                return result
+
+        distant = run_offsets([0.0, 31.0])
+        self.assertEqual(distant["frame_count"], 2)
+        self.assertEqual(distant["same_shot_pairs"], [])
+        self.assertNotIn("same-shot", " ".join(distant["warnings"]))
+        close = run_offsets([0.0, 2.0])
+        self.assertEqual(close["frame_count"], 2)
+        self.assertEqual(len(close["same_shot_pairs"]), 1)
+        self.assertIn("same-shot", " ".join(close["warnings"]))
+
     def test_build_thumbnail_only_warns_and_uses_single_image(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -854,7 +949,9 @@ class RemotePreviewHelperTests(unittest.TestCase):
         self.assertLess(offsets[0], 20.0)
         self.assertGreater(offsets[-1], 80.0)
         self.assertTrue(all(item["end"] == 2.5 and item["start"] == 0.0 for item in specs))
-        self.assertTrue(all(item.get("sample_count") == 1 for item in specs))
+        self.assertTrue(all(item.get("sample_count") == 3 for item in specs))
+        self.assertTrue(all(item.get("best_per_source") for item in specs))
+        self.assertFalse(any(item.get("retry_shifted") for item in specs))
         self.assertEqual(len(commands), 6)
         command = commands[0]
         self.assertIn("bestvideo[height<=480][ext=mp4]/bestvideo[height<=480]/best[height<=480][ext=mp4]/best[height<=480]/worstvideo[height<=480]/worst", command)
@@ -889,6 +986,11 @@ class RemotePreviewHelperTests(unittest.TestCase):
         self.assertEqual(len(specs), 6)
         self.assertEqual(len(calls), 7)  # six windows plus one retry of the transient failure
         self.assertIn("retrying once", err.getvalue())
+        self.assertTrue(specs[0].get("retry_shifted"))
+        first_section = calls[0][calls[0].index("--download-sections") + 1]
+        retry_section = calls[1][calls[1].index("--download-sections") + 1]
+        self.assertNotEqual(first_section, retry_section)
+        self.assertIn("shifted offset", err.getvalue())
 
     def test_download_preview_segments_reports_failure_and_rejects_bad_range(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
@@ -954,6 +1056,8 @@ class RemotePreviewHelperTests(unittest.TestCase):
             self.assertEqual(result["title"], "Clip title")
             self.assertEqual(result["visual"]["evidence_type"], "thumbnail_only")
             self.assertEqual(result["preview_segment_errors"], ["segment 1 failed: boom"])
+            self.assertEqual(result["segment_errors"], ["segment 1 failed: boom"])
+            self.assertEqual(result["visual"]["segment_errors"], ["segment 1 failed: boom"])
             kwargs = build.call_args.kwargs
             self.assertEqual(kwargs["evidence_type"], "thumbnail_only")
             self.assertTrue(any("preview segments failed" in item for item in kwargs["warnings"]))

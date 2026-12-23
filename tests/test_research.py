@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import copy
 import json
 import os
 import sys
@@ -2774,9 +2775,30 @@ class FindResearchTests(unittest.TestCase):
         fake = fake_research_payload()
         calls = []
 
+        def fake_resolve(candidate):
+            url = candidate["url"]
+            if url.endswith("/press-kit"):
+                resolved = dict(candidate)
+                resolved.update({
+                    "url": "https://official.demo.example/media/press-kit-reel.mp4",
+                    "kind": "media", "media_kind": "video", "download_mode": "auto",
+                    "resolved_from_page": url, "extension": ".mp4",
+                    "reason": "homepage link: matched press kit; resolved embedded media from page " + url,
+                })
+                return {"resolved": resolved, "reason": None}
+            if url.endswith("/broken"):
+                resolved = dict(candidate)
+                resolved.update({
+                    "url": "https://official.demo.example/media/broken-reel.mp4",
+                    "kind": "media", "media_kind": "video", "download_mode": "auto",
+                    "resolved_from_page": url, "extension": ".mp4",
+                })
+                return {"resolved": resolved, "reason": None}
+            return {"resolved": None, "reason": "not a page fixture"}
+
         def fake_download_any(url, out_dir, **kwargs):
             calls.append({"url": url, "out_dir": str(out_dir), "kwargs": kwargs})
-            if url.endswith("/broken"):
+            if url.endswith("/broken-reel.mp4"):
                 raise RuntimeError("embedded candidates failed: HTTP 403")
             name = Path(url).name or "index.html"
             return [{
@@ -2791,7 +2813,7 @@ class FindResearchTests(unittest.TestCase):
                     "license_url": None,
                     "rights_note": sa.RIGHTS_NOTE,
                     "section": None,
-                    "method": "embedded-direct" if kwargs.get("embedded") else "yt-dlp",
+                    "method": "direct" if kwargs.get("embedded") is False else "embedded-direct",
                     "downloaded_at": "2026-12-21T00:00:00Z",
                     "bytes": 100,
                 },
@@ -2802,20 +2824,23 @@ class FindResearchTests(unittest.TestCase):
             out_dir = Path(tmp) / "footage" / "apollo-11"
             with mock.patch.object(sa.scout, "scout", return_value=dict(OPEN_RESULT)), mock.patch.object(
                 sa.research, "research", return_value=fake
-            ), mock.patch.object(sa, "download_any", side_effect=fake_download_any):
+            ), mock.patch.object(sa, "download_any", side_effect=fake_download_any), mock.patch.object(
+                sa, "_resolve_research_page_candidate", side_effect=fake_resolve
+            ), mock.patch.object(
+                sa, "_probe_remote_size", return_value={"bytes": 100, "source": "HTTP Content-Length header"}
+            ):
                 payload = sa.run_find(
                     "Apollo 11", sources=["wikimedia"], allow_install=False,
-                    research_enabled=True, download_research_n=2, out_dir=str(out_dir),
+                    research_enabled=True, download_research_n=3, out_dir=str(out_dir),
                 )
-            # press-kit (embedded, ok), broken (embedded, fails), b-roll (auto, ok) -> stops at 2.
+            # Priority order: direct media b-roll first, then page press-kit (resolved
+            # to embedded media), then broken page (resolved, fails) -> 2 successes.
             self.assertEqual([call["url"] for call in calls], [
-                "https://official.demo.example/press-kit",
-                "https://official.demo.example/broken",
                 "https://official.demo.example/media/b-roll.mp4",
+                "https://official.demo.example/media/press-kit-reel.mp4",
+                "https://official.demo.example/media/broken-reel.mp4",
             ])
-            self.assertTrue(calls[0]["kwargs"]["embedded"])
-            self.assertTrue(calls[1]["kwargs"]["embedded"])
-            self.assertFalse(calls[2]["kwargs"]["embedded"])
+            self.assertTrue(all(call["kwargs"]["embedded"] is False for call in calls))
             self.assertEqual(calls[0]["kwargs"]["limit"], 1)
             self.assertEqual(calls[0]["kwargs"]["allow_install"], False)
             self.assertEqual(len(payload["downloads"]), 2)
@@ -2824,13 +2849,13 @@ class FindResearchTests(unittest.TestCase):
                 payload["download_summary"],
                 {
                     "youtube": 0, "open": 0, "research": 2, "total": 2,
-                    "requested": {"youtube_per_angle": 0, "open": 0, "research": 2},
+                    "requested": {"youtube_per_angle": 0, "open": 0, "research": 3},
                 },
             )
             research_errors = [item for item in payload["download_errors"] if item["source"] == "research"]
             self.assertEqual(len(research_errors), 1)
             err = research_errors[0]
-            self.assertEqual(err["url"], "https://official.demo.example/broken")
+            self.assertEqual(err["url"], "https://official.demo.example/media/broken-reel.mp4")
             self.assertIn("403", err["message"])
             manifest_path = Path(payload["manifest"])
             self.assertTrue(manifest_path.exists())
@@ -2839,22 +2864,121 @@ class FindResearchTests(unittest.TestCase):
             self.assertEqual(len(manifest["assets"]), 2)
             first, second = manifest["assets"]
             self.assertEqual(first["angle"], "research")
-            self.assertEqual(first["file"], "press-kit")
+            self.assertEqual(first["file"], "b-roll.mp4")
             self.assertEqual(first["research"]["subject"], "Apollo 11")
             self.assertEqual(first["research"]["entity"], "Apollo 11")
-            self.assertEqual(first["research"]["kind"], "page")
-            self.assertEqual(first["research"]["confidence"], 0.90)
-            self.assertEqual(first["research"]["reason"], "homepage link: matched press kit")
-            self.assertEqual(first["research"]["found_on"], "https://official.demo.example/")
+            self.assertEqual(first["research"]["kind"], "media")
+            self.assertEqual(first["research"]["confidence"], 0.86)
             self.assertTrue(first["research"]["official"])
+            self.assertEqual(second["file"], "press-kit-reel.mp4")
             self.assertEqual(second["research"]["kind"], "media")
-            self.assertEqual(second["file"], "b-roll.mp4")
+            self.assertEqual(second["research"]["resolved_from_page"], "https://official.demo.example/press-kit")
+            self.assertIn("resolved embedded media from page", second["research"]["reason"])
             self.assertIn("research", Path(payload["credits"]).read_text(encoding="utf-8"))
             self.assertEqual(payload["out_dir"], str(out_dir.resolve()))
             markdown = sa.render_find_markdown(payload)
             self.assertIn("### Downloaded (2)", markdown)
             self.assertIn("[research]", markdown)
             self.assertIn("research: embedded candidates failed: HTTP 403", markdown)
+
+    def test_find_research_dry_run_resolves_pages_prioritizes_media_and_probes_sizes(self):
+        def candidate(kind, media_kind, url, title, category="video", **extra):
+            data = {
+                "kind": kind, "category": category, "title": title, "url": url,
+                "confidence": 0.80, "score": 4.0, "reason": "fixture",
+                "found_on": "https://official.demo.example/", "source_type": "official_site",
+                "official": True, "downloadable": True, "download_mode": "auto" if kind != "page" else "embedded",
+                "media_kind": media_kind, "license_url": None, "note": None,
+                "site_source": "wikidata_p856", "page_title": "Apollo 11 Official Site",
+                "auto_download": True, "role": "download_candidate", "auto_download_reason": None,
+                "relevance": {"relevant": True, "matched_tokens": ["apollo"], "basis": "fixture"},
+            }
+            data.update(extra)
+            return data
+
+        fake = fake_research_payload()
+        main_url = "https://official.demo.example/media/main.mov"
+        image_url = "https://official.demo.example/media/insignia.jpg"
+        mission_url = "https://official.demo.example/mission"
+        duplicate_url = "https://official.demo.example/hd-videos"
+        gallery_url = "https://official.demo.example/gallery"
+        resolved_url = "https://official.demo.example/media/resolved.mp4"
+        fake["candidates"] = [
+            candidate("page", None, gallery_url, "Apollo 11 gallery page", category="gallery"),
+            candidate("page", None, duplicate_url, "Apollo 11 HD videos page", category="web"),
+            candidate("media", "image", image_url, "Apollo 11 image", category="image"),
+            candidate("page", None, mission_url, "Apollo 11 mission page", category="web"),
+            candidate("media", "video", main_url, "Apollo 11 Main .mov", category="video"),
+        ]
+        resolutions = {
+            mission_url: {
+                "resolved": candidate(
+                    "media", "video", resolved_url, "Apollo 11 mission page",
+                    resolved_from_page=mission_url,
+                    reason="fixture; resolved embedded media from page " + mission_url,
+                ),
+                "reason": None,
+            },
+            duplicate_url: {
+                "resolved": candidate(
+                    "media", "video", main_url, "Apollo 11 HD videos page",
+                    resolved_from_page=duplicate_url,
+                    reason="fixture; resolved duplicate media",
+                ),
+                "reason": None,
+            },
+            gallery_url: {"resolved": None, "reason": "no direct/stream embedded media found in page HTML"},
+        }
+        sizes = {
+            main_url: {"bytes": 30_000_000, "source": "HTTP Content-Length header"},
+            image_url: {"bytes": 1_000_000, "source": "HTTP Content-Length header"},
+            resolved_url: {"bytes": 5_000_000, "source": "HTTP-CR total"},
+        }
+
+        def run_plan(total_mb):
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+                sa.scout, "scout", return_value=dict(OPEN_RESULT)
+            ), mock.patch.object(sa.research, "research", return_value=copy.deepcopy(fake)), mock.patch.object(
+                sa, "_resolve_research_page_candidate", side_effect=lambda cand: resolutions[cand["url"]]
+            ) as resolver, mock.patch.object(
+                sa, "_probe_remote_size", side_effect=lambda url: sizes.get(url, {"bytes": None, "source": None})
+            ) as size_probe, mock.patch.object(sa, "download_any") as downloader:
+                payload = sa.run_find(
+                    "Apollo 11", sources=["wikimedia"], allow_install=False,
+                    research_enabled=True, download_research_n=5, dry_run=True,
+                    total_mb=total_mb, out_dir=str(Path(tmp) / "out"),
+                )
+            downloader.assert_not_called()
+            return payload, resolver, size_probe
+
+        payload, resolver, size_probe = run_plan(500)
+        plan = payload["plan"]
+        self.assertEqual([item["url"] for item in plan], [main_url, image_url, resolved_url])
+        self.assertEqual([item["projected_bytes"] for item in plan], [30_000_000, 1_000_000, 5_000_000])
+        self.assertEqual([item["estimated_size_source"] for item in plan], [
+            "HTTP Content-Length header", "HTTP Content-Length header", "HTTP-CR total",
+        ])
+        self.assertEqual(plan[0]["kind"], "media")
+        self.assertEqual(plan[2]["kind"], "media")
+        self.assertEqual(plan[2]["resolved_from_page"], mission_url)
+        self.assertEqual(plan[2]["original_kind"], "page")
+        self.assertEqual(payload["projected_total_bytes"], 36_000_000)
+        self.assertTrue(size_probe.called)
+        # Gallery page yield no embedded media; duplicate page resolved to already-listed main.mov.
+        unresolved = [item for item in payload["download_skips"] if item.get("reason") == "unresolved_page"]
+        self.assertEqual([item["url"] for item in unresolved], [gallery_url])
+        notes = " ".join(item.get("note") or "" for item in payload.get("download_notes") or [])
+        self.assertIn("skipped duplicate", notes)
+        self.assertIn("skipped for auto-download", notes)
+
+        # A small budget pre-skips the 30 MB .mov using the probed size and plans smaller media.
+        payload2, _resolver2, _probe2 = run_plan(10)
+        self.assertEqual([item["url"] for item in payload2["plan"]], [image_url, resolved_url])
+        self.assertEqual([item["projected_bytes"] for item in payload2["plan"]], [1_000_000, 5_000_000])
+        budget_skips = [item for item in payload2["download_skips"] if item.get("reason") == "total_budget"]
+        self.assertEqual(len(budget_skips), 1)
+        self.assertEqual(budget_skips[0]["url"], main_url)
+        self.assertEqual(budget_skips[0]["projected_bytes"], 30_000_000)
 
     def test_find_research_download_with_no_downloadable_candidates(self):
         fake = fake_research_payload()

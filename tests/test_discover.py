@@ -987,6 +987,105 @@ class CrawlDiscoveryTests(unittest.TestCase):
         self.assertIn("_No media candidates found._", empty)
 
 
+    def test_player_iframe_validation_nested_embed_and_video_ranking(self) -> None:
+        page = """<html><head><title>Rare rocket launch 1968 footage</title></head><body>
+        <p>Rare rocket launch 1968 restored footage with direct media and players.</p>
+        <video src="/media/direct.mp4"></video>
+        <iframe src="https://player.vimeo.com/video/555"></iframe>
+        <iframe src="https://example.org/embed/blocked/"></iframe>
+        <iframe src="https://example.org/embed/private/"></iframe>
+        <iframe src="https://example.org/embed/good/"></iframe>
+        </body></html>"""
+        blocked = """<html><head><title>Just a moment...</title></head><body>Checking your browser before accessing</body></html>"""
+        good = """<html><head><title>Rocket launch embed</title></head><body>
+        <video src="/media/nested.mp4"></video></body></html>"""
+        routes = [
+            ("https://example.org/rocket", response("https://example.org/rocket", page)),
+            (
+                "https://player.vimeo.com/video/555",
+                research.FetchError("HTTP 401 Unauthorized: login required", status=401),
+            ),
+            ("https://example.org/embed/blocked/", response("https://example.org/embed/blocked/", blocked)),
+            (
+                "https://example.org/embed/private/",
+                research.FetchError("HTTP 401 Unauthorized: login required", status=401),
+            ),
+            ("https://example.org/embed/good/", response("https://example.org/embed/good/", good)),
+        ]
+        payload, _transport = self._run(
+            routes,
+            query="rare rocket launch 1968",
+            seeds=["https://example.org/rocket"],
+            depth=0,
+            max_pages=2,
+        )
+        by_url = {item["url"]: item for item in payload["candidates"]}
+        direct = by_url["https://example.org/media/direct.mp4"]
+        self.assertTrue(direct["validation"]["ok"])
+        self.assertEqual(direct["kind"], "direct")
+        nested = by_url["https://example.org/media/nested.mp4"]
+        self.assertEqual(nested["discovered_via"], "embed_page")
+        self.assertEqual(nested["resolved_from_embed_page"], "https://example.org/embed/good/")
+        self.assertTrue(nested["validation"]["ok"])
+        for url, expected in (
+            ("https://player.vimeo.com/video/555", "login_gated"),
+            ("https://example.org/embed/blocked/", "blocked"),
+            ("https://example.org/embed/private/", "login_gated"),
+        ):
+            item = by_url[url]
+            self.assertEqual(item["availability"], expected)
+            self.assertEqual(item["validation"]["status"], expected)
+            self.assertFalse(item["validation"]["ok"])
+            self.assertFalse(item["downloadable"])
+            self.assertIn("kept as lead", item["note"])
+        good_iframe = by_url["https://example.org/embed/good/"]
+        self.assertEqual(good_iframe["availability"], "available")
+        self.assertTrue(good_iframe["validation"]["ok"])
+        self.assertTrue(by_url["https://example.org/embed/good/"]["downloadable"])
+        # Validated direct/stream media (including nested embed media) rank above iframes.
+        ordered_urls = [item["url"] for item in payload["candidates"]]
+        iframe_positions = [
+            i for i, url in enumerate(ordered_urls)
+            if by_url[url]["kind"] in ("iframe", "embed")
+        ]
+        validated_positions = [
+            i for i, url in enumerate(ordered_urls)
+            if by_url[url]["kind"] in ("direct", "stream") and (by_url[url].get("validation") or {}).get("ok")
+        ]
+        self.assertTrue(validated_positions and iframe_positions)
+        self.assertLess(max(validated_positions), min(iframe_positions), ordered_urls)
+        stats = payload["stats"]
+        self.assertEqual(stats["validated_player_candidates"], 4)
+        self.assertEqual(stats["player_validation_blocked"], 3)
+        self.assertEqual(stats["embed_pages_inspected"], 1)
+        self.assertEqual(stats["embed_page_candidates"], 1)
+
+    def test_explicit_feed_link_is_fetched_at_depth_zero(self) -> None:
+        page = """<html><head><title>Rare rocket launch 1968 footage</title>
+        <link rel="alternate" type="application/rss+xml" href="/feed.xml">
+        </head><body><p>Rare rocket launch 1968 restored footage.</p></body></html>"""
+        feed = """<?xml version="1.0"?><rss version="2.0"><channel><title>Rare rocket launch feed</title>
+        <item><title>Rare rocket launch 1968 film</title><link>https://example.org/rocket-item</link>
+        <enclosure url="https://cdn.example.org/rocket1968.mp4" type="video/mp4"/></item>
+        </channel></rss>"""
+        routes = [
+            ("https://example.org/home", response("https://example.org/home", page)),
+            ("https://example.org/feed.xml", response("https://example.org/feed.xml", feed, "application/rss+xml")),
+        ]
+        payload, _transport = self._run(
+            routes,
+            query="rare rocket launch 1968",
+            seeds=["https://example.org/home"],
+            depth=0,
+            max_pages=1,
+        )
+        self.assertEqual(payload["stats"]["feed_endpoints_fetched"], 1)
+        self.assertEqual(payload["stats"]["html_pages_fetched"], 1)
+        pages = {item["url"]: item for item in payload["pages"]}
+        self.assertIn("https://example.org/feed.xml", pages)
+        candidates = {item["url"] for item in payload["candidates"]}
+        self.assertIn("https://cdn.example.org/rocket1968.mp4", candidates)
+
 class DefaultTransportTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -1084,6 +1183,91 @@ class DiscoverCliTests(unittest.TestCase):
             code = sa.main(argv)
         return code, stdout.getvalue(), stderr.getvalue()
 
+    def test_search_provider_status_lists_env_names_without_secrets(self) -> None:
+        status = discover.search_provider_status({
+            "SOURCE_ANYTHING_GOOGLE_CSE_KEY": "secret-google",
+            "SOURCE_ANYTHING_GOOGLE_CSE_CX": "cx-value",
+            "SOURCE_ANYTHING_GDELT": "1",
+        })
+        self.assertEqual(status["active"], "google_cse")
+        self.assertIn("google_cse", status["configured"])
+        self.assertIn("gdelt", status["configured"])
+        self.assertIn("brave", status["unconfigured"])
+        self.assertNotIn("secret-google", json.dumps(status))
+        self.assertIn("SOURCE_ANYTHING_GOOGLE_CSE_CX", status["providers"]["google_cse"]["env"][1])
+        self.assertIn("SOURCE_ANYTHING_GDELT", status["providers"]["gdelt"]["env"][0])
+        aggressive = discover.search_provider_status({})
+        self.assertFalse(aggressive["providers"]["aggressive"]["configured"])
+        self.assertTrue(any("--aggressive" in item for item in aggressive["providers"]["aggressive"]["env"]))
+
+    def test_handoff_selection_and_mocked_preview_download(self) -> None:
+        payload = {
+            "query": "rare rocket launch",
+            "candidates": [
+                {"url": "https://example.org/blocked", "kind": "iframe", "media_kind": "video", "downloadable": False, "availability": "blocked", "validation": {"ok": False, "status": "blocked"}},
+                {"url": "https://example.org/vimeo", "kind": "iframe", "media_kind": "video", "downloadable": False, "availability": "login_gated", "validation": {"ok": False, "status": "login_gated"}},
+                {"url": "https://example.org/hls/index.m3u8", "kind": "stream", "media_kind": "video", "downloadable": True, "validation": {"ok": True, "status": "valid"}},
+                {"url": "https://example.org/clip.mp4", "kind": "direct", "media_kind": "video", "downloadable": True, "validation": {"ok": True, "status": "valid"}},
+                {"url": "https://example.org/still.jpg", "kind": "direct", "media_kind": "image", "downloadable": True, "validation": {"ok": True, "status": "valid"}},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = {"preview": [], "download": []}
+            def fake_preview(target, out_dir, **kwargs):
+                calls["preview"].append((target, Path(out_dir), kwargs))
+                return {"target": target, "kind": "direct_url", "visual": {"frame_count": 2}, "error": None, "contact_sheet": "sheet.jpg"}
+            def fake_download(url, out_dir, **kwargs):
+                calls["download"].append((url, Path(out_dir), kwargs))
+                path = Path(out_dir) / "clip.mp4"
+                path.write_bytes(b"media")
+                return [{"entry": {"file": "clip.mp4", "title": "Clip"}, "path": str(path)}]
+            with mock.patch.object(sa, "_preview_target", side_effect=fake_preview), mock.patch.object(
+                sa, "download_any", side_effect=fake_download
+            ), mock.patch.object(sa, "_attach_visual_evidence") as attach, mock.patch.object(
+                sa, "write_manifest", return_value=(Path(tmp) / "sources.json", Path(tmp) / "CREDITS.md")
+            ) as manifest, contextlib.redirect_stderr(io.StringIO()):
+                handoff = sa._run_discover_handoff(
+                    payload, preview_n=2, download_n=1, out_dir=tmp, query="rare rocket launch"
+                )
+            self.assertEqual([x[0] for x in calls["preview"]], [
+                "https://example.org/hls/index.m3u8", "https://example.org/clip.mp4",
+            ])
+            self.assertEqual([x[0] for x in calls["download"]], ["https://example.org/hls/index.m3u8"])
+            self.assertEqual([item["url"] for item in handoff["selected"]], [
+                "https://example.org/hls/index.m3u8", "https://example.org/clip.mp4",
+            ])
+            self.assertEqual(len(handoff["previews"]), 2)
+            self.assertEqual(len(handoff["downloads"]), 1)
+            self.assertEqual(handoff["errors"], [])
+            self.assertTrue(handoff["download_dir"].endswith("downloads"))
+            self.assertTrue(handoff["preview_dir"].endswith("previews"))
+            self.assertFalse(calls["download"][0][2]["embedded"])
+            attach.assert_called_once()
+            manifest.assert_called_once()
+
+    def test_cli_handoff_passthrough_and_validation(self) -> None:
+        fake_payload = {
+            "query": "q", "provider": {"name": None, "configured": False, "enabled": False, "errors": [], "queries": []},
+            "seeds": [{"url": "https://example.org"}], "pages": [{"url": "https://example.org", "title": "Q"}],
+            "candidates": [{"url": "https://example.org/clip.mp4", "kind": "direct", "media_kind": "video", "downloadable": True, "validation": {"ok": True, "status": "valid"}}],
+            "errors": [], "skipped": [], "stats": {},
+        }
+        with mock.patch.object(sa.discover, "provider_config", return_value={"name": "searxng", "base_url": "https://searx.example.org"}), mock.patch.object(
+            sa.discover, "discover_web", return_value=fake_payload
+        ) as run, mock.patch.object(sa, "_run_discover_handoff", return_value={"selected": [], "previews": [], "downloads": [], "errors": []}) as handoff:
+            code, stdout, _stderr = self._run_main([
+                "discover", "q", "--preview", "1", "--download", "1", "--out", "/tmp/handoff-test", "--json",
+            ])
+        self.assertEqual(code, 0)
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(json.loads(stdout)["handoff"]["selected"], [])
+        self.assertEqual((handoff.call_args.kwargs["preview_n"], handoff.call_args.kwargs["download_n"]), (1, 1))
+        self.assertEqual(handoff.call_args.kwargs["out_dir"], "/tmp/handoff-test")
+        with mock.patch.object(sa.discover, "discover_web") as not_run, contextlib.redirect_stderr(io.StringIO()):
+            code, _stdout, _stderr = self._run_main(["discover", "q", "--preview", "11"])
+        self.assertEqual(code, 2)
+        not_run.assert_not_called()
+
     def test_discover_help_and_parser_defaults(self) -> None:
         parser = sa.build_parser()
         args = parser.parse_args(["discover", "rare", "footage"])
@@ -1097,6 +1281,9 @@ class DiscoverCliTests(unittest.TestCase):
         self.assertFalse(args.render)
         self.assertFalse(args.no_provider)
         self.assertEqual(args.kind, "all")
+        self.assertEqual(args.preview, 0)
+        self.assertEqual(args.download, 0)
+        self.assertIsNone(args.out)
         self.assertEqual(parser.parse_args(["discover", "x", "--kind", "video"]).kind, "video")
         self.assertEqual(parser.parse_args(["discover", "x", "--media", "image"]).kind, "image")
         custom = parser.parse_args([
@@ -1104,7 +1291,8 @@ class DiscoverCliTests(unittest.TestCase):
             "--queries", "4", "--max-pages", "30", "--depth", "2", "--same-site", "--render",
             "--render-backend", "playwright", "--no-provider", "--timeout", "8", "--delay", "0",
             "--kind", "video", "--site", "archive.org", "--filetype", "mp4,webm",
-            "--after", "2020-01-01", "--before", "2026-12-31", "--lang", "fr", "--aggressive", "--json",
+            "--after", "2020-01-01", "--before", "2026-12-31", "--lang", "fr", "--aggressive",
+            "--preview", "2", "--download", "3", "--out", "handoff-out", "--json",
         ])
         self.assertEqual(custom.url, ["https://example.org/a"])
         self.assertEqual(custom.url_file, ["urls.txt"])
@@ -1116,6 +1304,7 @@ class DiscoverCliTests(unittest.TestCase):
         self.assertEqual(custom.filetype, ["mp4,webm"])
         self.assertEqual((custom.after, custom.before, custom.lang), ("2020-01-01", "2026-12-31", "fr"))
         self.assertTrue(custom.aggressive)
+        self.assertEqual((custom.preview, custom.download, custom.out), (2, 3, "handoff-out"))
 
     def test_cli_no_query_or_provider_exits_two_with_guidance(self) -> None:
         code, _stdout, stderr = self._run_main(["discover"])
@@ -1125,7 +1314,13 @@ class DiscoverCliTests(unittest.TestCase):
             code, _stdout, stderr = self._run_main(["discover", "rare", "film", "--json"])
         self.assertEqual(code, 2)
         self.assertIn("No search provider configured", stderr)
-        self.assertIn("SOURCE_ANYTHING_SEARXNG_URL", stderr)
+        for hint in (
+            "SOURCE_ANYTHING_SEARXNG_URL", "SOURCE_ANYTHING_GOOGLE_CSE_KEY",
+            "SOURCE_ANYTHING_GOOGLE_CSE_CX", "SOURCE_ANYTHING_COMMONCRAWL_INDEX",
+            "SOURCE_ANYTHING_GDELT=1", "SOURCE_ANYTHING_AGGRESSIVE_SEARCH_URL",
+            "doctor --check-search",
+        ):
+            self.assertIn(hint, stderr)
 
     def test_cli_file_urls_and_payload_passthrough(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
