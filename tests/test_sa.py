@@ -1702,7 +1702,9 @@ class StockFindTests(unittest.TestCase):
                 self.assertIn("SOURCE_ANYTHING_GOOGLE_CSE_CX", search["providers"]["google_cse"]["env"][1])
                 self.assertIn("SOURCE_ANYTHING_GDELT", search["providers"]["gdelt"]["env"][0])
                 self.assertFalse(search["providers"]["aggressive"]["configured"])
-                self.assertEqual(search["env_file"]["path"], str(Path(tmp, ".env")))
+                self.assertEqual(
+                    Path(search["env_file"]["path"]).resolve(), Path(tmp, ".env").resolve()
+                )
             finally:
                 os.chdir(cwd)
 
